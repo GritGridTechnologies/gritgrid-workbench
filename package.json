@@ -9,7 +9,7 @@
     "lint": "next lint",
     "test:auth": "node scripts/auth-smoke.mjs",
     "create-owner": "node scripts/create-owner.mjs",
-    "test:unit": "node --test tests/workbench-helpers.test.ts tests/ceo-centre.test.ts"
+    "test:unit": "node --test tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
