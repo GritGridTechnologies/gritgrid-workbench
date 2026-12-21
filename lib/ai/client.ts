@@ -16,23 +16,41 @@ import type {
   TaskRecord,
   CEOTaskRequest,
   CEOTaskResponse,
-  WorkforceMetrics,
   WorkforceStatus,
 } from "./types"
 
-const REQUEST_TIMEOUT_MS = 12_000
+import { normalizeBackendBaseUrl, type BackendTokenKind } from "../workbench-helpers.ts"
+
+// The browser talks only to the same-origin proxy; its timeout must exceed
+// the proxy's upstream timeout so the proxy diagnostic is not lost.
+const REQUEST_TIMEOUT_MS = 20_000
+const UPSTREAM_TIMEOUT_MS = 12_000
+
+export class BackendConfigError extends Error {
+  constructor(message: string) { super(message); this.name = "BackendConfigError" }
+}
+export class BackendTimeoutError extends Error {
+  constructor() { super("AI Workforce backend timed out"); this.name = "BackendTimeoutError" }
+}
+export class BackendUnreachableError extends Error {
+  constructor() { super("AI Workforce backend is unavailable"); this.name = "BackendUnreachableError" }
+}
 
 export class AiApiError extends Error {
-  constructor(message: string, public readonly status: number) {
+  readonly status: number
+  constructor(message: string, status: number) {
     super(message)
     this.name = "AiApiError"
+    this.status = status
   }
 }
 
 function apiUrl() {
-  const value = process.env.GRITGRID_AI_API_URL?.trim()
-  if (!value) throw new Error("GRITGRID_AI_API_URL is not configured")
-  return value.replace(/\/$/, "")
+  // Server-only. Normalised so a configured trailing "/api" or slashes do
+  // not 404 every root backend route. The configured value is never echoed.
+  const value = normalizeBackendBaseUrl(process.env.GRITGRID_AI_API_URL)
+  if (!value) throw new BackendConfigError("GRITGRID_AI_API_URL is not configured or is invalid")
+  return value
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -41,9 +59,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
-  const token = process.env.GRITGRID_AI_API_TOKEN?.trim()
-  if (token) headers.set("Authorization", `Bearer ${token}`)
-
+  // No credentials in browser code: the server-side proxy attaches the
+  // backend token. (A non-NEXT_PUBLIC_ env var is never exposed here.)
   try {
     const response = await fetch(`/api/ai${path}`, {
       ...init,
@@ -61,10 +78,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
     return payload as T
   } catch (error) {
+    if (error instanceof AiApiError) throw error
     if (error instanceof Error && error.name === "AbortError") {
-      throw new Error("AI Workforce backend timed out")
+      throw new AiApiError("AI Workforce backend timed out", 504)
     }
-    throw error
+    throw new AiApiError("AI Workforce backend is unavailable", 0)
   } finally {
     clearTimeout(timeout)
   }
@@ -92,7 +110,9 @@ export const aiClient = {
     )
   },
   getWorkforceStatus: () => request<WorkforceStatus>("/workforce/status"),
-  getWorkforceMetrics: () => request<WorkforceMetrics>("/workforce/metrics"),
+  // B4: canonical contract is GET /workforce/status; there is no
+  // /workforce/metrics backend route. Its payload carries the dashboard
+  // metrics (pending_approvals, artifact_count, task counts).
   getArtifacts: () => request<ArtifactRecord[]>("/artifacts"),
   getProviders: () => request<ProviderCatalog>("/providers"),
   createTask: (input: TaskCreateInput) =>
@@ -130,16 +150,31 @@ export const aiClient = {
     }),
 }
 
+/**
+ * Server-only upstream call. `tokenKind` is decided by the proxy route from
+ * the exact method/path: the approver credential is used solely for
+ * approval-decision POSTs and never falls back to the general token.
+ */
 export async function proxyAiRequest(
   path: string,
   init: RequestInit = {},
+  tokenKind: BackendTokenKind = "general",
 ): Promise<Response> {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
-  const token = process.env.GRITGRID_AI_API_TOKEN?.trim()
+  const token =
+    tokenKind === "approver"
+      ? process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
+      : process.env.GRITGRID_AI_API_TOKEN?.trim()
+  if (tokenKind === "approver" && !token) {
+    clearTimeout(timeout)
+    throw new BackendConfigError(
+      "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
+    )
+  }
   if (token) headers.set("Authorization", `Bearer ${token}`)
 
   try {
@@ -149,6 +184,10 @@ export async function proxyAiRequest(
       cache: "no-store",
       signal: controller.signal,
     })
+  } catch (error) {
+    if (error instanceof BackendConfigError) throw error
+    if (error instanceof Error && error.name === "AbortError") throw new BackendTimeoutError()
+    throw new BackendUnreachableError()
   } finally {
     clearTimeout(timeout)
   }

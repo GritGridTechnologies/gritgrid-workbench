@@ -1,21 +1,23 @@
 "use client"
 
 import * as React from "react"
-import { useRouter } from "next/navigation"
+import { useRouter, useSearchParams } from "next/navigation"
 import { ArrowRight, LoaderCircle, LockKeyhole } from "lucide-react"
 import { useAuth } from "@/lib/auth"
+import { safeNextPath } from "@/lib/workbench-helpers"
 
-export default function LoginPage() {
+function LoginForm() {
   const router = useRouter()
   const { user, loading, login } = useAuth()
+  const nextPath = safeNextPath(useSearchParams().get("next"))
   const [email, setEmail] = React.useState("")
   const [password, setPassword] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
 
   React.useEffect(() => {
-    if (!loading && user) router.replace("/")
-  }, [loading, router, user])
+    if (!loading && user) router.replace(nextPath)
+  }, [loading, nextPath, router, user])
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -23,7 +25,7 @@ export default function LoginPage() {
     setError(null)
     try {
       await login(email, password)
-      router.replace("/")
+      router.replace(nextPath)
     } catch (loginError) {
       setError(loginError instanceof Error ? loginError.message : "Unable to sign in")
     } finally {
@@ -48,5 +50,12 @@ export default function LoginPage() {
         <small className="loginSecurity">Sessions are encrypted, HTTP-only, and expire automatically.</small>
       </section>
     </main>
+  )
+}
+export default function LoginPage() {
+  return (
+    <React.Suspense fallback={null}>
+      <LoginForm />
+    </React.Suspense>
   )
 }
