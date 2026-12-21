@@ -20,21 +20,10 @@ export interface WorkforceStatus {
   running_tasks: number
   completed_tasks: number
   failed_tasks: number
+  pending_approvals: number
+  artifact_count: number
 }
 
-export interface WorkforceMetrics {
-  total_agents?: number
-  available_agents?: number
-  running_tasks?: number
-  pending_tasks?: number
-  waiting_tasks?: number
-  pending_approvals?: number
-  completed_tasks?: number
-  failed_tasks?: number
-  artifact_count?: number
-  available_providers?: number
-  [key: string]: number | undefined
-}
 
 export interface ProviderRecord {
   provider: string

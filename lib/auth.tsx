@@ -51,7 +51,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const logout = React.useCallback(async () => {
-    await fetch("/api/auth/logout", { method: "POST" })
+    const response = await fetch("/api/auth/logout", { method: "POST" })
+    if (!response.ok) {
+      // Keep client state consistent with the still-valid server session.
+      throw new Error("Unable to sign out. Please try again.")
+    }
     setUser(null)
   }, [])
 
