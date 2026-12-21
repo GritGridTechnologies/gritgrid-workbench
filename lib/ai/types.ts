@@ -20,21 +20,11 @@ export interface WorkforceStatus {
   running_tasks: number
   completed_tasks: number
   failed_tasks: number
+  pending_approvals: number
+  artifact_count: number
+  providers?: ProviderRecord[]
 }
 
-export interface WorkforceMetrics {
-  total_agents?: number
-  available_agents?: number
-  running_tasks?: number
-  pending_tasks?: number
-  waiting_tasks?: number
-  pending_approvals?: number
-  completed_tasks?: number
-  failed_tasks?: number
-  artifact_count?: number
-  available_providers?: number
-  [key: string]: number | undefined
-}
 
 export interface ProviderRecord {
   provider: string
@@ -133,7 +123,30 @@ export interface TaskCreateInput {
   input_data?: Record<string, unknown>
 }
 
+export interface WorkflowResult {
+  workflow_id: string
+  run_id?: string
+  goal?: string | null
+  summary?: string | null
+  status: string
+  task_count?: number
+  counts?: Record<string, number>
+  tasks?: Record<string, unknown>[]
+  failures?: { task_id: string; agent?: string | null; error?: string | null }[]
+  [key: string]: unknown
+}
+
+/** POST /orchestrator/run (plan + execute) response. */
 export interface ObjectiveResult {
+  run_id?: string
+  workflow_id?: string
+  status?: string
+  goal?: string
+  summary?: string
+  missing_information?: string[]
+  tasks?: TaskRecord[]
+  execution?: Record<string, unknown>[]
+  workflow_result?: WorkflowResult
   [key: string]: unknown
 }
 
@@ -167,9 +180,18 @@ export interface CEOTaskRequest {
   goal: string
 }
 
+/** POST /api/agents/ceo/tasks (plan only) and workflow resume responses. */
 export interface CEOTaskResponse {
+  run_id?: string
+  workflow_id?: string
+  status?: string
+  goal?: string
+  summary?: string
+  missing_information?: string[]
   task?: TaskRecord
   tasks?: TaskRecord[]
+  execution?: Record<string, unknown>[]
+  workflow_result?: WorkflowResult
   plan?: Record<string, unknown> | null
   [key: string]: unknown
 }

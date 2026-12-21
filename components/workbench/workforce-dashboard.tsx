@@ -14,7 +14,9 @@ import {
   Play,
   RefreshCw,
   ShieldCheck,
+  ScrollText,
   Users,
+  Workflow,
   X,
   XCircle,
   Zap,
@@ -26,33 +28,36 @@ import type {
   ArtifactRecord,
   ApprovalRecord,
   CEOTaskResponse,
+  EventRecord,
   ProviderRecord,
+  RunRecord,
   TaskRecord,
-  WorkforceMetrics,
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
+import { canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
+import {
+  agentAvailability,
+  ceoSubmission,
+  dependencyState,
+  groupWorkflows,
+  providerRoutingRows,
+  safeArtifactUrl,
+  summarizeCeoResult,
+  type CeoMode,
+} from "@/lib/ceo-centre"
 
-type View = "Dashboard" | "Agents" | "Tasks" | "Approvals" | "Artifacts" | "Providers"
+type View = "Dashboard" | "Agents" | "Tasks" | "Workflows" | "Approvals" | "Artifacts" | "Providers"
 const views: { label: View; icon: typeof Gauge }[] = [
   { label: "Dashboard", icon: Gauge },
   { label: "Agents", icon: Users },
   { label: "Tasks", icon: ClipboardList },
+  { label: "Workflows", icon: Workflow },
   { label: "Approvals", icon: ShieldCheck },
   { label: "Artifacts", icon: FileBox },
   { label: "Providers", icon: Zap },
 ]
 const taskStatuses = ["all", "running", "pending", "waiting", "waiting_for_approval", "completed", "failed"]
-
-type Availability = "available" | "unavailable" | "unknown"
-
-function agentAvailability(agent: AgentSummary): Availability {
-  const value = agent.availability ?? agent.status ?? (typeof agent.available === "boolean" ? (agent.available ? "available" : "unavailable") : undefined)
-  if (!value) return "unknown"
-  if (/^(available|online|ready)$/i.test(value)) return "available"
-  if (/^(unavailable|offline|disabled)$/i.test(value)) return "unavailable"
-  return "unknown"
-}
 
 function labelize(value: string) {
   return value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
@@ -73,19 +78,15 @@ function StatusBadge({ value }: { value: string }) {
 }
 function errorMessage(error: unknown, fallback: string) {
   if (!(error instanceof AiApiError)) return fallback
-  if (error.status === 401) return "Authentication required to access this data."
-  if (error.status === 403) return "You are not authorized to access this data."
-  if (error.status === 404) return "This backend operation is unavailable."
   if (error.status === 409) return "The backend rejected this state transition."
   if (error.status === 422) return "The backend rejected the request data."
-  if (error.status >= 500) return "The backend encountered an error."
-  return fallback
+  return classifyBackendFailure(error.status, error.message).message
 }
 function Empty({ title, detail }: { title: string; detail: string }) {
   return <div className="emptyState"><Activity className="size-5" /><strong>{title}</strong><p>{detail}</p></div>
 }
 export function WorkforceDashboard() {
-  const { user, logout } = useAuth()
+  const { user, loading: authLoading, logout, refresh } = useAuth()
   const router = useRouter()
   const [view, setView] = React.useState<View>("Dashboard")
   const [menuOpen, setMenuOpen] = React.useState(false)
@@ -95,8 +96,11 @@ export function WorkforceDashboard() {
   const [allApprovals, setAllApprovals] = React.useState<ApprovalRecord[]>([])
   const [artifacts, setArtifacts] = React.useState<ArtifactRecord[]>([])
   const [providers, setProviders] = React.useState<ProviderRecord[]>([])
+  const [providerRouting, setProviderRouting] = React.useState<Record<string, string | null>>({})
+  const [runs, setRuns] = React.useState<RunRecord[]>([])
+  const [events, setEvents] = React.useState<EventRecord[]>([])
+  const [ceoMode, setCeoMode] = React.useState<CeoMode>("plan")
   const [status, setStatus] = React.useState<WorkforceStatus | null>(null)
-  const [metrics, setMetrics] = React.useState<WorkforceMetrics | null>(null)
   const [taskFilter, setTaskFilter] = React.useState("all")
   const [query, setQuery] = React.useState("")
   const [goal, setGoal] = React.useState("")
@@ -106,25 +110,37 @@ export function WorkforceDashboard() {
   const [busyId, setBusyId] = React.useState<string | number | null>(null)
   const [notice, setNotice] = React.useState<string | null>(null)
   const [error, setError] = React.useState<string | null>(null)
-  const [resourceErrors, setResourceErrors] = React.useState({ agents: false, tasks: false, providers: false })
+  const [resourceErrors, setResourceErrors] = React.useState({ agents: false, tasks: false, providers: false, approvals: false, artifacts: false, runs: false, events: false })
+  const [profileOpen, setProfileOpen] = React.useState(false)
 
   const loadData = React.useCallback(async (quiet = false) => {
     quiet ? setRefreshing(true) : setLoading(true)
     setError(null)
     const results = await Promise.allSettled([
-      aiClient.getAgents(), aiClient.getTasks(), aiClient.getApprovals("pending"), aiClient.getApprovals("approved"), aiClient.getApprovals("rejected"),
-      aiClient.getArtifacts(), aiClient.getProviders(), aiClient.getWorkforceStatus(),
+      aiClient.getHealth(), aiClient.getAgents(), aiClient.getTasks(), aiClient.getApprovals("pending"), aiClient.getApprovals("approved"), aiClient.getApprovals("rejected"),
+      aiClient.getArtifacts(), aiClient.getProviders(), aiClient.getWorkforceStatus(), aiClient.getRuns(50), aiClient.getEvents(50),
     ])
-    const [agentsResult, tasksResult, approvalsResult, approvedResult, rejectedResult, artifactsResult, providersResult, statusResult] = results
-    setResourceErrors({ agents: agentsResult.status === "rejected", tasks: tasksResult.status === "rejected", providers: providersResult.status === "rejected" })
+    const [healthResult, agentsResult, tasksResult, approvalsResult, approvedResult, rejectedResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
+    setResourceErrors({ agents: agentsResult.status === "rejected", tasks: tasksResult.status === "rejected", providers: providersResult.status === "rejected", approvals: approvalsResult.status === "rejected", artifacts: artifactsResult.status === "rejected", runs: runsResult.status === "rejected", events: eventsResult.status === "rejected" })
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
     if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
     if (approvalsResult.status === "fulfilled") setApprovals(approvalsResult.value)
     if (approvedResult.status === "fulfilled" && rejectedResult.status === "fulfilled") setAllApprovals([...(approvalsResult.status === "fulfilled" ? approvalsResult.value : []), ...approvedResult.value, ...rejectedResult.value])
     if (artifactsResult.status === "fulfilled") setArtifacts(artifactsResult.value)
-    if (providersResult.status === "fulfilled") setProviders(providersResult.value.providers)
+    if (providersResult.status === "fulfilled") { setProviders(providersResult.value.providers); setProviderRouting(providersResult.value.routing ?? {}) }
+    if (runsResult.status === "fulfilled") setRuns(runsResult.value)
+    if (eventsResult.status === "fulfilled") setEvents(eventsResult.value)
     if (statusResult.status === "fulfilled") setStatus(statusResult.value)
-    if (results.every((result) => result.status === "rejected")) setError("Backend unavailable. Check the API connection.")
+    const resourceResults = results.slice(1)
+    if (healthResult.status === "rejected") {
+      // Classify precisely: auth/config/contract failures are not downtime.
+      setError(errorMessage(healthResult.reason, "Backend unavailable. Check the API connection."))
+    } else if (resourceResults.every((result) => result.status === "rejected")) {
+      const first = resourceResults[0]
+      setError(first.status === "rejected" ? errorMessage(first.reason, "Backend data could not be loaded.") : "Backend data could not be loaded.")
+    } else if (resourceResults.some((result) => result.status === "rejected")) {
+      setError("Some workforce data could not be loaded; the sections marked unavailable failed while the backend health check passed.")
+    }
     setLoading(false)
     setRefreshing(false)
   }, [])
@@ -139,19 +155,48 @@ export function WorkforceDashboard() {
     return () => window.clearInterval(interval)
   }, [loadData])
 
-  async function mutate(id: string | number, action: () => Promise<unknown>, message: string) {
-    if (!user) { setNotice("Sign in to change workforce state."); return }
+  async function handleActionError(error: unknown, fallback: string) {
+    if (error instanceof AiApiError && error.status === 401) {
+      await refresh()
+      setNotice("Your session has expired. Sign in again to continue.")
+      router.push("/login?next=/")
+      return
+    }
+    setNotice(errorMessage(error, fallback))
+  }
+  async function mutate(id: string | number, action: () => Promise<unknown>, message: string, decision = false) {
+    if (!user) { router.push("/login?next=/"); return }
+    if (decision && !canDecideApproval(user.role)) { setNotice("Approval decisions are restricted to the owner."); return }
+    if (!decision && !canMutate(user.role)) { setNotice("Your role cannot change workforce state."); return }
     setBusyId(id)
     try { await action(); setNotice(message); await loadData(true) }
-    catch (error) { setNotice(errorMessage(error, "The backend could not complete that action.")) }
+    catch (error) { await handleActionError(error, "The backend could not complete that action.") }
     finally { setBusyId(null) }
   }
   async function createTask(event: React.FormEvent) {
     event.preventDefault()
-    if (!goal.trim() || !user) { setNotice(user ? "Enter a goal first." : "Sign in to create an AI task."); return }
+    if (!user) { router.push("/login?next=/"); return }
+    if (!canMutate(user.role)) { setNotice("Your role cannot create AI tasks."); return }
+    const submission = ceoSubmission(ceoMode, goal)
+    if (!submission) { setNotice("Enter a goal first (maximum 10,000 characters)."); return }
     setBusyId("ceo")
-    try { const result = await aiClient.createCeoTask({ goal: goal.trim() }); setCeoResult(result); setGoal(""); setNotice("AI task created by the CEO backend."); await loadData(true) }
-    catch (error) { setNotice(errorMessage(error, "AI task could not be created.")) }
+    try {
+      const result = submission.path === "/agents/ceo/tasks"
+        ? await aiClient.createCeoTask(submission.body as { goal: string })
+        : await aiClient.runObjective((submission.body as { objective: string }).objective)
+      setCeoResult(result); setGoal("")
+      setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : "CEO objective executed by the backend.")
+      await loadData(true)
+    }
+    catch (error) { await handleActionError(error, "AI task could not be created.") }
+    finally { setBusyId(null) }
+  }
+  async function resumeWorkflow(workflowId: string) {
+    if (!user) { router.push("/login?next=/"); return }
+    if (!canMutate(user.role)) { setNotice("Your role cannot resume workflows."); return }
+    setBusyId(`resume:${workflowId}`)
+    try { const result = await aiClient.resumeWorkflow(workflowId); setCeoResult(result); setNotice(`Workflow ${workflowId} resume requested.`); await loadData(true) }
+    catch (error) { await handleActionError(error, "Workflow could not be resumed.") }
     finally { setBusyId(null) }
   }
   const filteredTasks = tasks.filter((task) => {
@@ -168,39 +213,90 @@ export function WorkforceDashboard() {
       <div className="sidebarFoot"><div className="secureLine"><ShieldCheck className="size-3.5" /> Server-side AI gateway</div><div className="userLine"><div className="userAvatar">{user ? user.name.slice(0, 2).toUpperCase() : "--"}</div><div><strong>{user?.name ?? "Guest session"}</strong><small>{user ? `${user.role} access` : "Read-only until sign in"}</small></div></div></div>
     </aside>
     {menuOpen && <button className="workbenchOverlay" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
-    <section className="workbenchContent"><header className="workbenchTopbar"><button className="mobileMenuButton" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu className="size-5" /></button><div><span className="workbenchEyebrow">AI WORKFORCE / CONTROL</span><h1>{title}</h1></div><div className="topbarActions"><div className={cn("systemStatus", error && "systemStatusWarn")}><span />{error ? "Backend attention" : "Systems ready"}</div><button className="profileButton" title={user ? "Sign out" : "Sign in required"} onClick={() => user && void logout()}>{user ? user.name.slice(0, 2).toUpperCase() : "GG"}</button></div></header>
+    <section className="workbenchContent"><header className="workbenchTopbar"><button className="mobileMenuButton" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu className="size-5" /></button><div><span className="workbenchEyebrow">AI WORKFORCE / CONTROL</span><h1>{title}</h1></div><div className="topbarActions"><div className={cn("systemStatus", error && "systemStatusWarn")}><span />{error ? "Backend attention" : "Systems ready"}</div>{authLoading ? <button className="profileButton" disabled aria-label="Checking session">GG</button> : user ? <span className="profileWrap"><button className="profileButton" title="Open account menu" aria-haspopup="menu" aria-expanded={profileOpen} onClick={() => setProfileOpen((open) => !open)}>{user.name.slice(0, 2).toUpperCase()}</button>{profileOpen && <div className="profileMenu" role="menu"><strong>{user.name}</strong><span>{user.email}</span><span className="profileRole">{user.role} access</span><button role="menuitem" onClick={async () => { try { await logout(); setProfileOpen(false); router.replace("/login?next=/") } catch { setNotice("Unable to sign out. Please try again.") } }}>Sign out</button></div>}</span> : <button className="primaryButton signInButton" onClick={() => router.push("/login?next=/")}>Sign in</button>}</div></header>
       <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => void loadData(true)} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
         {notice && <div className="actionNotice" role="status"><CheckCircle2 className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
         {error && <div className="errorBanner" role="alert"><XCircle className="size-4" /><div><strong>Unable to load some workforce data.</strong><span>{error}</span></div></div>}
-        {view === "Dashboard" && <Dashboard status={status} metrics={metrics} agents={agents} agentsError={resourceErrors.agents} tasks={tasks} approvals={approvals} artifacts={artifacts} providers={providers} providersError={resourceErrors.providers} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo"} result={ceoResult} onNavigate={setView} />}
+        {view === "Dashboard" && <Dashboard status={status} agents={agents} agentsError={resourceErrors.agents} tasks={tasks} approvals={approvals} artifacts={artifacts} providers={providers} providersError={resourceErrors.providers} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo"} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={setView} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}
         {view === "Agents" && <Agents agents={agents} loading={loading} error={resourceErrors.agents} />}
-        {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} error={resourceErrors.tasks} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
-        {view === "Approvals" && <Approvals approvals={approvals} loading={loading} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`)} busyId={busyId} />}
-        {view === "Artifacts" && <Artifacts artifacts={artifacts} loading={loading} />}
-        {view === "Providers" && <Providers providers={providers} loading={loading} error={resourceErrors.providers} />}
+        {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} error={resourceErrors.tasks} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role)} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
+        {view === "Workflows" && <Workflows tasks={tasks} runs={runs} events={events} loading={loading} tasksError={resourceErrors.tasks} runsError={resourceErrors.runs} eventsError={resourceErrors.events} canAct={canMutate(user?.role)} busyId={busyId} onResume={(id) => void resumeWorkflow(id)} onSelectTask={openTask} />}
+        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")}  loading={loading} error={resourceErrors.approvals} canDecide={canDecideApproval(user?.role)} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true)} busyId={busyId} />}
+        {view === "Artifacts" && <Artifacts artifacts={artifacts} loading={loading} error={resourceErrors.artifacts} />}
+        {view === "Providers" && <Providers providers={providers} routing={providerRouting} loading={loading} error={resourceErrors.providers} />}
         <footer className="workbenchFooter">GritGrid Technologies · AI Workforce Control Center · <span>Server-side API gateway</span></footer>
       </div>
     </section>
   </main>
 }
 
-function Dashboard({ status, metrics, agents, agentsError, tasks, approvals, artifacts, providers, providersError, loading, onCreate, goal, setGoal, busy, result, onNavigate }: { status: WorkforceStatus | null; metrics: WorkforceMetrics | null; agents: AgentSummary[]; agentsError: boolean; tasks: TaskRecord[]; approvals: ApprovalRecord[]; artifacts: ArtifactRecord[]; providers: ProviderRecord[]; providersError: boolean; loading: boolean; onCreate: (event: React.FormEvent) => void; goal: string; setGoal: (value: string) => void; busy: boolean; result: CEOTaskResponse | null; onNavigate: (view: View) => void }) {
-  const value = (metric: keyof WorkforceMetrics, fallback?: number) => loading ? "..." : metrics?.[metric] ?? fallback ?? "—"
+function Dashboard({ status, agents, agentsError, tasks, approvals, artifacts, providers, providersError, loading, onCreate, goal, setGoal, busy, result, mode, setMode, onResume, resumeBusyId, onNavigate, canAct, signedIn }: { status: WorkforceStatus | null; agents: AgentSummary[]; agentsError: boolean; tasks: TaskRecord[]; approvals: ApprovalRecord[]; artifacts: ArtifactRecord[]; providers: ProviderRecord[]; providersError: boolean; loading: boolean; onCreate: (event: React.FormEvent) => void; goal: string; setGoal: (value: string) => void; busy: boolean; result: CEOTaskResponse | null; mode: CeoMode; setMode: (mode: CeoMode) => void; onResume: (workflowId: string) => void; resumeBusyId: string | number | null; onNavigate: (view: View) => void; canAct: boolean; signedIn: boolean }) {
+  // B4: dashboard metrics come from canonical GET /workforce/status.
+  const value = (metric: number | undefined, fallback?: number) => loading ? "..." : metric ?? fallback ?? "—"
   const catalogTotal = agentsError ? "—" : agents.length
   const catalogAvailable = agentsError ? "—" : agents.filter((agent) => agentAvailability(agent) === "available").length
   const providerCount = providers.length
-  const cards = [["Total agents", loading ? "..." : catalogTotal, Users], ["Available agents", loading ? "..." : catalogAvailable, CheckCircle2], ["Running tasks", value("running_tasks", status?.running_tasks), ClipboardList], ["Pending approvals", value("pending_approvals", approvals.length), ShieldCheck], ["Completed tasks", value("completed_tasks", status?.completed_tasks), CheckCircle2], ["Failed tasks", value("failed_tasks", status?.failed_tasks), XCircle], ["Artifacts", value("artifact_count", artifacts.length), FileBox], ["Providers reported", loading ? "..." : providersError ? "—" : providerCount, Zap]] as const
-  return <><section className="overviewHero"><div><span className="workbenchEyebrow cyanEyebrow">GRITGRID AI WORKFORCE</span><h3>Human judgment, <em>machine momentum.</em></h3><p>Track the agents, tasks, approvals, and artifacts that the backend is coordinating right now.</p></div><div className="heroSignal"><div className="signalCore"><Activity className="size-6" /></div><span>Backend state</span><small>{status?.status ? labelize(status.status) : "Awaiting data"}</small></div></section><div className="metricGrid">{cards.map(([label, count, Icon]) => <article className="metricCard" key={label}><div className="metricTop"><span>{label}</span><Icon className="size-4" /></div><strong>{count}</strong><small>Reported by backend</small></article>)}</div><div className="contentGrid"><section className="surfacePanel commandPanel"><span className="workbenchEyebrow">CEO TASK CREATION</span><h3>Create AI Task</h3><p>Describe a goal. The backend decides the plan, agents, dependencies, and approvals.</p><form onSubmit={onCreate}><textarea aria-label="AI task goal" value={goal} onChange={(event) => setGoal(event.target.value)} placeholder="Create a campaign proposal for the Hyderabad student market." rows={4} /><button className="primaryButton" disabled={busy || !goal.trim()}><Play className="size-4" />{busy ? "Creating task" : "Create AI Task"}</button></form>{result && <pre className="jsonBlock">{JSON.stringify(result, null, 2)}</pre>}</section><section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">CONTROL SURFACES</span><h3>Open a view</h3></div></div><div className="quickActions">{(["Agents", "Tasks", "Approvals", "Artifacts", "Providers"] as View[]).map((item) => <button key={item} onClick={() => onNavigate(item)}><ChevronRight className="size-4" /><span><strong>{item}</strong><small>Inspect current backend data</small></span></button>)}</div></section></div></>
+  const cards = [["Total agents", loading ? "..." : catalogTotal, Users], ["Available agents", loading ? "..." : catalogAvailable, CheckCircle2], ["Running tasks", value(status?.running_tasks), ClipboardList], ["Pending tasks", value(status?.pending_tasks), ClipboardList], ["Pending approvals", value(status?.pending_approvals, approvals.length), ShieldCheck], ["Completed tasks", value(status?.completed_tasks), CheckCircle2], ["Failed tasks", value(status?.failed_tasks), XCircle], ["Artifacts", value(status?.artifact_count, artifacts.length), FileBox], ["Providers reported", loading ? "..." : providersError ? "—" : providerCount, Zap]] as const
+  return <><section className="overviewHero"><div><span className="workbenchEyebrow cyanEyebrow">GRITGRID AI WORKFORCE</span><h3>Human judgment, <em>machine momentum.</em></h3><p>Track the agents, tasks, approvals, and artifacts that the backend is coordinating right now.</p></div><div className="heroSignal"><div className="signalCore"><Activity className="size-6" /></div><span>Backend state</span><small>{status?.status ? labelize(status.status) : "Awaiting data"}</small></div></section><div className="metricGrid">{cards.map(([label, count, Icon]) => <article className="metricCard" key={label}><div className="metricTop"><span>{label}</span><Icon className="size-4" /></div><strong>{count}</strong><small>Reported by backend</small></article>)}</div><div className="contentGrid"><section className="surfacePanel commandPanel"><span className="workbenchEyebrow">CEO CONTROL CENTRE</span><h3>Submit a goal to the CEO</h3><p>Describe a goal. The backend decides the plan, agents, dependencies, and approvals.</p><div className="modeToggle" role="group" aria-label="CEO submission mode"><button type="button" className={cn("filterButton", mode === "plan" && "filterButtonActive")} aria-pressed={mode === "plan"} onClick={() => setMode("plan")}>Plan only</button><button type="button" className={cn("filterButton", mode === "execute" && "filterButtonActive")} aria-pressed={mode === "execute"} onClick={() => setMode("execute")}>Plan + execute</button></div><p><small>{mode === "plan" ? "Plan only persists the CEO plan and its tasks; nothing is executed until tasks are run or the workflow is resumed." : "Plan + execute runs eligible tasks immediately; approval-gated tasks still wait for an owner decision."}</small></p><form onSubmit={onCreate}><textarea aria-label="AI task goal" value={goal} maxLength={10000} onChange={(event) => setGoal(event.target.value)} placeholder="Create a campaign proposal for the Hyderabad student market." rows={4} /><button className="primaryButton" disabled={busy || !goal.trim() || !canAct}><Play className="size-4" />{busy ? "Submitting goal" : mode === "plan" ? "Create CEO plan" : "Run CEO objective"}</button>{!canAct && <small>{signedIn ? "Your role cannot submit CEO goals." : "Sign in to submit a CEO goal."}</small>}</form>{result && <CeoResultPanel result={result} canAct={canAct} busyId={resumeBusyId} onResume={onResume} />}</section><section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">CONTROL SURFACES</span><h3>Open a view</h3></div></div><div className="quickActions">{(["Agents", "Tasks", "Workflows", "Approvals", "Artifacts", "Providers"] as View[]).map((item) => <button key={item} onClick={() => onNavigate(item)}><ChevronRight className="size-4" /><span><strong>{item}</strong><small>Inspect current backend data</small></span></button>)}</div></section></div></>
 }
 
-function Agents({ agents, loading, error }: { agents: AgentSummary[]; loading: boolean; error: boolean }) { return <section className="agentGrid">{loading ? <div className="loadingBox">Loading agent registry...</div> : error ? <Empty title="Unable to load agents." detail="Agent data is unavailable from the backend." /> : agents.length ? agents.map((agent) => { const availability = agentAvailability(agent); return <article className="agentCard" key={agent.id}><div className="agentCardTop"><span className="agentMark">{(agent.display_name ?? agent.name).slice(0, 2).toUpperCase()}</span><StatusBadge value={availability} /></div><strong>{agent.display_name ?? labelize(agent.name)}</strong><small>{agent.description ?? agent.role ?? "Registered workforce agent"}</small><div className="tagList">{agent.capabilities?.length ? agent.capabilities.map((item, index) => <span key={`${item}-${index}`}>{labelize(item)}</span>) : <span>Capabilities unavailable</span>}</div></article> }) : <Empty title="No agents are currently registered." detail="The backend returned an empty agent catalog." />}</section> }
+function Agents({ agents, loading, error }: { agents: AgentSummary[]; loading: boolean; error: boolean }) { return <section className="agentGrid">{loading ? <div className="loadingBox">Loading agent registry...</div> : error ? <Empty title="Unable to load agents." detail="Agent data is unavailable from the backend." /> : agents.length ? agents.map((agent) => { const availability = agentAvailability(agent); return <article className="agentCard" key={agent.id}><div className="agentCardTop"><span className="agentMark">{(agent.display_name ?? agent.name).slice(0, 2).toUpperCase()}</span><StatusBadge value={availability} /></div><strong>{agent.display_name ?? labelize(agent.name)}</strong><small>{agent.description ?? agent.role ?? "Registered workforce agent"}</small><div className="tagList">{agent.capabilities?.length ? agent.capabilities.map((item, index) => <span key={`${item}-${index}`}>{labelize(item)}</span>) : <span>Capabilities unavailable</span>}</div>{agent.permissions?.length ? <p><small>Permissions: {agent.permissions.map(labelize).join(", ")}</small></p> : null}{agent.required_model_capabilities?.length ? <p><small>Requires model: {agent.required_model_capabilities.map(labelize).join(", ")}</small></p> : null}</article> }) : <Empty title="No agents are currently registered." detail="The backend returned an empty agent catalog." />}</section> }
 
-function Tasks({ tasks, loading, error, filter, setFilter, query, setQuery, onSelect, onControl, busyId, approvals }: { tasks: TaskRecord[]; loading: boolean; error: boolean; filter: string; setFilter: (value: string) => void; query: string; setQuery: (value: string) => void; onSelect: (task: TaskRecord) => void; onControl: (task: TaskRecord, action: "execute" | "cancel") => void; busyId: string | number | null; approvals: ApprovalRecord[] }) { return <section className="surfacePanel tablePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">TASK MONITOR</span><h3>{error ? "Task data unavailable" : tasks.length ? `${tasks.length} loaded tasks` : "No AI tasks yet."}</h3></div></div><div className="filterRow"><input className="taskSearch" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search task, ID, or agent" aria-label="Search tasks" />{taskStatuses.map((value) => <button key={value} className={cn("filterButton", filter === value && "filterButtonActive")} onClick={() => setFilter(value)}>{labelize(value)}</button>)}</div>{loading ? <div className="loadingBox">Loading tasks...</div> : error ? <Empty title="Unable to load tasks." detail="Task data is unavailable from the backend." /> : tasks.length ? <div className="dataTableWrap"><table className="dataTable"><thead><tr><th>Task</th><th>Agent</th><th>Status</th><th>Approval</th><th>Updated</th><th /></tr></thead><tbody>{tasks.map((task) => { const taskApprovals = approvals.filter((approval) => approval.task_id === task.id); const approval = taskApprovals[0]; return <tr key={task.id}><td><button className="tableLink" onClick={() => onSelect(task)}><strong>{task.task_id}</strong><span>{task.title}</span></button></td><td>{labelize(task.assigned_agent)}</td><td><StatusBadge value={task.status || "unknown"} /></td><td>{approval ? <StatusBadge value={approval.status} /> : task.status === "waiting_for_approval" ? <StatusBadge value="pending" /> : "Not required"}</td><td>{formatDate(task.completed_at ?? task.started_at ?? task.created_at)}</td><td><div className="tableActions"><button className="iconButton" aria-label={`View task ${task.task_id}`} title="Open task details" onClick={() => onSelect(task)}><ChevronRight className="size-4" /></button>{task.status === "pending" && <button className="iconButton" aria-label={`Execute task ${task.task_id}`} title="Execute task" disabled={busyId === task.task_id} onClick={() => onControl(task, "execute")}><Play className="size-4" /></button>}{["pending", "blocked"].includes(task.status) && <button className="iconButton" aria-label={`Cancel task ${task.task_id}`} title="Cancel task" disabled={busyId === task.task_id} onClick={() => onControl(task, "cancel")}><X className="size-4" /></button>}</div></td></tr> })}</tbody></table></div> : <Empty title="No AI tasks yet." detail="Create an AI task from the Dashboard to start a backend workflow." />}</section> }
+function Tasks({ tasks, loading, error, filter, setFilter, query, setQuery, onSelect, onControl, busyId, approvals, canAct }: { tasks: TaskRecord[]; loading: boolean; error: boolean; filter: string; setFilter: (value: string) => void; query: string; setQuery: (value: string) => void; onSelect: (task: TaskRecord) => void; onControl: (task: TaskRecord, action: "execute" | "cancel") => void; busyId: string | number | null; approvals: ApprovalRecord[]; canAct: boolean }) { return <section className="surfacePanel tablePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">TASK MONITOR</span><h3>{error ? "Task data unavailable" : tasks.length ? `${tasks.length} loaded tasks` : "No AI tasks yet."}</h3></div></div><div className="filterRow"><input className="taskSearch" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search task, ID, or agent" aria-label="Search tasks" />{taskStatuses.map((value) => <button key={value} className={cn("filterButton", filter === value && "filterButtonActive")} onClick={() => setFilter(value)}>{labelize(value)}</button>)}</div>{loading ? <div className="loadingBox">Loading tasks...</div> : error ? <Empty title="Unable to load tasks." detail="Task data is unavailable from the backend." /> : tasks.length ? <div className="dataTableWrap"><table className="dataTable"><thead><tr><th>Task</th><th>Agent</th><th>Status</th><th>Workflow</th><th>Dependencies</th><th>Approval</th><th>Updated</th><th /></tr></thead><tbody>{tasks.map((task) => { const taskApprovals = approvals.filter((approval) => approval.task_id === task.id); const approval = taskApprovals[0]; return <tr key={task.id}><td><button className="tableLink" onClick={() => onSelect(task)}><strong>{task.task_id}</strong><span>{task.title}</span></button></td><td>{labelize(task.assigned_agent)}</td><td><StatusBadge value={task.status || "unknown"} /></td><td>{task.workflow_id ?? "—"}</td><td>{task.depends_on?.length ? <>{task.depends_on.join(", ")} <StatusBadge value={dependencyState(task, tasks)} /></> : "None"}</td><td>{approval ? <StatusBadge value={approval.status} /> : task.status === "waiting_for_approval" ? <StatusBadge value="pending" /> : "Not required"}</td><td>{formatDate(task.completed_at ?? task.started_at ?? task.created_at)}</td><td><div className="tableActions"><button className="iconButton" aria-label={`View task ${task.task_id}`} title="Open task details" onClick={() => onSelect(task)}><ChevronRight className="size-4" /></button>{task.status === "pending" && <button className="iconButton" aria-label={`Execute task ${task.task_id}`} title="Execute task" disabled={busyId === task.task_id || !canAct} onClick={() => onControl(task, "execute")}><Play className="size-4" /></button>}{["pending", "blocked"].includes(task.status) && <button className="iconButton" aria-label={`Cancel task ${task.task_id}`} title="Cancel task" disabled={busyId === task.task_id || !canAct} onClick={() => onControl(task, "cancel")}><X className="size-4" /></button>}</div></td></tr> })}</tbody></table></div> : <Empty title="No AI tasks yet." detail="Create an AI task from the Dashboard to start a backend workflow." />}</section> }
 
 export function TaskDetail({ task, loading, error, onClose }: { task: TaskRecord; loading?: boolean; error?: string | null; onClose: () => void }) { const approval = task.approvals?.[0]; return <aside className="taskDetail surfacePanel"><button className="closeDetail" onClick={onClose} aria-label="Back to tasks"><X /></button><span className="workbenchEyebrow">TASK DETAIL</span><h3>{task.title}</h3><StatusBadge value={task.status || "unknown"} /><dl className="detailList"><div><dt>Task ID</dt><dd>{task.task_id}</dd></div><div><dt>Agent</dt><dd>{labelize(task.assigned_agent)}</dd></div><div><dt>Priority</dt><dd>{labelize(task.priority)}</dd></div><div><dt>Created</dt><dd>{formatDate(task.created_at)}</dd></div><div><dt>Updated</dt><dd>{formatDate(task.completed_at ?? task.started_at ?? task.created_at)}</dd></div><div><dt>Approval</dt><dd>{approval ? labelize(approval.status) : "Not required"}</dd></div><div><dt>Dependencies</dt><dd>{task.depends_on?.length ? task.depends_on.join(" → ") : "None reported"}</dd></div><div><dt>Artifacts</dt><dd>{task.artifacts?.length ?? 0}</dd></div></dl><section className="detailSection"><h4>Description</h4><p>{task.description || "No description provided."}</p></section><section className="detailSection"><h4>Input</h4>{Object.keys(task.input_data ?? {}).length ? <pre className="jsonBlock">{JSON.stringify(task.input_data, null, 2)}</pre> : <p>No input data provided.</p>}</section>{loading && <div className="loadingBox">Loading full task details...</div>}{error && <div className="detailError">{error}</div>}{task.error && <div className="detailError">{task.error}</div>}{task.artifacts?.length ? <div className="detailArtifacts">{task.artifacts.map((artifact) => <span key={artifact.artifact_id}>{artifact.artifact_type}</span>)}</div> : <section className="detailSection"><h4>Artifacts</h4><p>No artifacts reported.</p></section>}{task.output_data ? <section className="detailSection"><h4>Output</h4><pre className="jsonBlock">{JSON.stringify(task.output_data, null, 2)}</pre></section> : <section className="detailSection"><h4>Output</h4><p>No output reported.</p></section>}</aside> }
 
-function Approvals({ approvals, loading, onDecision, busyId }: { approvals: ApprovalRecord[]; loading: boolean; onDecision: (approval: ApprovalRecord, decision: "approve" | "reject") => void; busyId: string | number | null }) { return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">HUMAN GATE</span><h3>Approval center</h3></div><StatusBadge value={`${approvals.length} pending`} /></div>{loading ? <div className="loadingBox">Loading approvals...</div> : approvals.length ? <div className="approvalList">{approvals.map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalIcon"><ShieldCheck className="size-5" /></div><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Task {approval.task_id ?? "not reported"} · {formatDate(approval.created_at)}</small></div><div className="approvalActions"><button className="approveButton" disabled={busyId === approval.id} onClick={() => onDecision(approval, "approve")}><Check className="size-4" />Approve</button><button className="rejectButton" disabled={busyId === approval.id} onClick={() => onDecision(approval, "reject")}><X className="size-4" />Reject</button></div></article>)}</div> : <Empty title="No approvals require your attention." detail="The backend has no pending approval decisions." />}</section> }
+function Approvals({ approvals, history, loading, error, canDecide, signedIn, onDecision, busyId }: { approvals: ApprovalRecord[]; history: ApprovalRecord[]; loading: boolean; error: boolean; canDecide: boolean; signedIn: boolean; onDecision: (approval: ApprovalRecord, decision: "approve" | "reject") => void; busyId: string | number | null }) { return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">HUMAN GATE</span><h3>Approval center</h3></div><StatusBadge value={`${approvals.length} pending`} /></div>{!canDecide && <p>{signedIn ? "Approval decisions are restricted to the owner." : "Sign in as the owner to decide approvals."}</p>}{loading ? <div className="loadingBox">Loading approvals...</div> : error ? <Empty title="Unable to load approvals." detail="Approval data is unavailable from the backend." /> : approvals.length ? <div className="approvalList">{approvals.map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalIcon"><ShieldCheck className="size-5" /></div><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Task {approval.task_id ?? "not reported"} · Requested by {approval.requested_by || "not reported"} · {formatDate(approval.created_at)}</small></div><div className="approvalActions"><button className="approveButton" disabled={busyId === approval.id || !canDecide} onClick={() => onDecision(approval, "approve")}><Check className="size-4" />Approve</button><button className="rejectButton" disabled={busyId === approval.id || !canDecide} onClick={() => onDecision(approval, "reject")}><X className="size-4" />Reject</button></div></article>)}</div> : <Empty title="No approvals require your attention." detail="The backend has no pending approval decisions." />}{history.length > 0 && <><div className="panelHeader"><div><span className="workbenchEyebrow">DECISION HISTORY</span><h3>Recent decisions</h3></div></div><div className="approvalList">{history.slice(0, 20).map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Requested by {approval.requested_by || "not reported"}{approval.approved_by ? ` · Decided by ${approval.approved_by}` : ""} · {formatDate(approval.resolved_at ?? approval.created_at)}</small></div><StatusBadge value={approval.status} /></article>)}</div></>}</section> }
 
-function Artifacts({ artifacts, loading }: { artifacts: ArtifactRecord[]; loading: boolean }) { return <section className="artifactGrid">{loading ? <div className="loadingBox">Loading artifacts...</div> : artifacts.length ? artifacts.map((artifact) => <article className="surfacePanel artifactCard" key={artifact.artifact_id}><div className="artifactTop"><FileBox className="size-5" /><StatusBadge value={artifact.status ?? "reported"} /></div><strong>{labelize(artifact.artifact_type)}</strong><small>Artifact {artifact.artifact_id} · Task {artifact.task_id ?? "not reported"}</small><p>{artifact.provider ?? "Provider not reported"}</p>{artifact.location && /^https?:\/\/[^\s]+$/i.test(artifact.location) && /image/i.test(artifact.artifact_type) ? <img src={artifact.location} alt={`Artifact ${artifact.artifact_id}`} /> : <code>{artifact.location ?? "Location unavailable"}</code>}</article>) : <Empty title="No artifacts have been created yet." detail="Artifacts will appear when backend tasks produce them." />}</section> }
+function Artifacts({ artifacts, loading, error }: { artifacts: ArtifactRecord[]; loading: boolean; error: boolean }) {
+  const [selected, setSelected] = React.useState<ArtifactRecord | null>(null)
+  const [detailLoading, setDetailLoading] = React.useState(false)
+  const [detailError, setDetailError] = React.useState<string | null>(null)
+  async function openDetail(artifact: ArtifactRecord) {
+    setSelected(artifact); setDetailError(null); setDetailLoading(true)
+    try { setSelected(await aiClient.getArtifact(artifact.artifact_id)) }
+    catch (requestError) { setDetailError(errorMessage(requestError, "Artifact detail could not be loaded; showing the list record.")) }
+    finally { setDetailLoading(false) }
+  }
+  const selectedUrl = selected ? safeArtifactUrl(selected.location) : null
+  return <><section className="artifactGrid">{loading ? <div className="loadingBox">Loading artifacts...</div> : error ? <Empty title="Unable to load artifacts." detail="Artifact data is unavailable from the backend." /> : artifacts.length ? artifacts.map((artifact) => { const url = safeArtifactUrl(artifact.location); return <article className="surfacePanel artifactCard" key={artifact.artifact_id}><div className="artifactTop"><FileBox className="size-5" /><StatusBadge value={artifact.status ?? "reported"} /></div><strong>{labelize(artifact.artifact_type)}</strong><small>Artifact {artifact.artifact_id} · Task {artifact.task_id ?? "not reported"}</small><p>{artifact.provider ?? "Provider not reported"}</p>{url && /image/i.test(artifact.artifact_type) ? <img src={url} alt={`Artifact ${artifact.artifact_id}`} /> : <code>{artifact.location ?? "Location unavailable"}</code>}<button className="outlineButton" onClick={() => void openDetail(artifact)}>View detail</button></article> }) : <Empty title="No artifacts have been created yet." detail="Artifacts will appear when backend tasks produce them." />}</section>
+  {selected && <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">ARTIFACT DETAIL</span><h3>{labelize(selected.artifact_type)}</h3></div><button className="outlineButton" onClick={() => setSelected(null)}>Close</button></div>
+  {detailLoading && <div className="loadingBox">Loading artifact detail...</div>}
+  {detailError && <div className="detailError">{detailError}</div>}
+  <dl className="detailList"><div><dt>Artifact ID</dt><dd>{selected.artifact_id}</dd></div><div><dt>Status</dt><dd>{selected.status ?? "Not reported"}</dd></div><div><dt>Task</dt><dd>{selected.task_id ?? "Not reported"}</dd></div><div><dt>Provider</dt><dd>{selected.provider ?? "Not reported"}</dd></div><div><dt>Created</dt><dd>{formatDate(selected.created_at)}</dd></div><div><dt>Location</dt><dd>{selectedUrl ? <a href={selectedUrl} target="_blank" rel="noreferrer">{selected.location}</a> : selected.location ?? "Location unavailable"}</dd></div></dl>
+  <section className="detailSection"><h4>Metadata</h4>{selected.metadata && Object.keys(selected.metadata).length ? <pre className="jsonBlock">{JSON.stringify(selected.metadata, null, 2)}</pre> : <p>No metadata reported.</p>}</section></section>}</>
+}
 
-function Providers({ providers, loading, error }: { providers: ProviderRecord[]; loading: boolean; error: boolean }) { return <section className="providerGrid">{loading ? <div className="loadingBox">Loading providers...</div> : error ? <Empty title="Unable to load providers." detail="Provider data is unavailable from the backend." /> : providers.length ? providers.map((provider) => <article className="surfacePanel providerCard" key={provider.provider}><div className="artifactTop"><strong>{provider.provider}</strong><StatusBadge value={provider.status ?? "unknown"} /></div><small>Provider status reported by backend</small><div className="tagList">{(provider.capabilities ?? []).map((item) => <span key={item}>{labelize(item)}</span>)}</div></article>) : <Empty title="No provider data returned." detail="The backend returned no provider records." />}</section> }
+function Providers({ providers, routing, loading, error }: { providers: ProviderRecord[]; routing: Record<string, string | null>; loading: boolean; error: boolean }) { return <section className="providerGrid">{loading ? <div className="loadingBox">Loading providers...</div> : error ? <Empty title="Unable to load providers." detail="Provider data is unavailable from the backend." /> : providers.length ? providers.map((provider) => <article className="surfacePanel providerCard" key={provider.provider}><div className="artifactTop"><strong>{provider.provider}</strong><StatusBadge value={provider.status ?? "unknown"} /></div><small>Provider status reported by backend</small><div className="tagList">{provider.capabilities?.length ? provider.capabilities.map((item) => <span key={item}>{labelize(item)}</span>) : <span>Capabilities not reported</span>}</div>{provider.error ? <p><small>Reported error: {provider.error}</small></p> : null}</article>) : <Empty title="No provider data returned." detail="The backend returned no provider records." />}{!loading && !error && providerRoutingRows(routing).length > 0 && <section className="surfacePanel tablePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">CAPABILITY ROUTING</span><h3>Provider routing reported by backend</h3></div></div><div className="dataTableWrap"><table className="dataTable"><thead><tr><th>Capability</th><th>Routed provider</th></tr></thead><tbody>{providerRoutingRows(routing).map((row) => <tr key={row.capability}><td>{labelize(row.capability)}</td><td>{row.provider ?? "Not routed"}</td></tr>)}</tbody></table></div></section>}</section> }
+
+function CeoResultPanel({ result, canAct, busyId, onResume }: { result: CEOTaskResponse; canAct: boolean; busyId: string | number | null; onResume: (workflowId: string) => void }) {
+  const summary = summarizeCeoResult(result)
+  return <section className="detailSection" aria-label="CEO workflow result">
+    <div className="panelHeader"><div><span className="workbenchEyebrow">WORKFLOW RESULT</span><h3>{summary.workflowId ?? "Workflow not reported"}</h3></div>{summary.status && <StatusBadge value={summary.status} />}</div>
+    {summary.goal && <p><strong>Goal:</strong> {summary.goal}</p>}
+    {summary.summary && <p>{summary.summary}</p>}
+    {summary.missingInformation.length > 0 && <div className="detailError">Missing information reported by the CEO: {summary.missingInformation.join("; ")}</div>}
+    {Object.keys(summary.counts).length > 0 && <div className="tagList">{Object.entries(summary.counts).map(([status, count]) => <span key={status}>{labelize(status)}: {count}</span>)}</div>}
+    {summary.tasks.length > 0 ? <div className="dataTableWrap"><table className="dataTable"><thead><tr><th>Task</th><th>Agent</th><th>Status</th><th>Dependencies</th></tr></thead><tbody>{summary.tasks.map((task) => <tr key={task.taskId}><td><strong>{task.taskId}</strong>{task.title ? <span> {task.title}</span> : null}{task.error ? <div className="detailError">{task.error}</div> : null}</td><td>{task.agent ? labelize(task.agent) : "Not reported"}</td><td><StatusBadge value={task.status} /></td><td>{task.dependsOn.length ? task.dependsOn.join(", ") : "None"}</td></tr>)}</tbody></table></div> : <p>No tasks were reported in this result.</p>}
+    {summary.failures.length > 0 && <div className="detailError">Failures: {summary.failures.map((f) => `${f.taskId}${f.error ? ` (${f.error})` : ""}`).join("; ")}</div>}
+    {summary.workflowId && <button className="outlineButton" disabled={!canAct || busyId === `resume:${summary.workflowId}`} onClick={() => onResume(summary.workflowId as string)}><Play className="size-4" />{busyId === `resume:${summary.workflowId}` ? "Resuming" : "Resume workflow"}</button>}
+    {!canAct && summary.workflowId ? <small> Sign in with a manager or owner role to resume this workflow.</small> : null}
+  </section>
+}
+
+function Workflows({ tasks, runs, events, loading, tasksError, runsError, eventsError, canAct, busyId, onResume, onSelectTask }: { tasks: TaskRecord[]; runs: RunRecord[]; events: EventRecord[]; loading: boolean; tasksError: boolean; runsError: boolean; eventsError: boolean; canAct: boolean; busyId: string | number | null; onResume: (workflowId: string) => void; onSelectTask: (task: TaskRecord) => void }) {
+  const groups = groupWorkflows(tasks)
+  return <>
+    <section className="surfacePanel tablePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">WORKFLOWS</span><h3>{tasksError ? "Workflow data unavailable" : groups.length ? `${groups.length} workflows in loaded tasks` : "No workflows yet."}</h3></div></div>
+    <p><small>Grouped from the backend task list by workflow ID; the status shown is derived from loaded task statuses, not a separate backend field.</small></p>
+    {loading ? <div className="loadingBox">Loading workflows...</div> : tasksError ? <Empty title="Unable to load workflows." detail="Task data is unavailable from the backend." /> : groups.length ? groups.map((group) => <article key={group.workflowId} className="detailSection"><div className="panelHeader"><div><strong>{group.workflowId}</strong> <StatusBadge value={group.derivedStatus} /></div><button className="outlineButton" disabled={!canAct || busyId === `resume:${group.workflowId}`} onClick={() => onResume(group.workflowId)}><Play className="size-4" />{busyId === `resume:${group.workflowId}` ? "Resuming" : "Resume"}</button></div>
+      <div className="tagList">{Object.entries(group.counts).map(([status, count]) => <span key={status}>{labelize(status)}: {count}</span>)}</div>
+      <div className="dataTableWrap"><table className="dataTable"><thead><tr><th>Task</th><th>Agent</th><th>Status</th><th>Dependencies</th></tr></thead><tbody>{group.tasks.map((task) => <tr key={task.id}><td><button className="tableLink" onClick={() => onSelectTask(task)}><strong>{task.task_id}</strong><span>{task.title}</span></button>{task.error ? <div className="detailError">{task.error}</div> : null}</td><td>{labelize(task.assigned_agent)}</td><td><StatusBadge value={task.status || "unknown"} /></td><td>{task.depends_on?.length ? <>{task.depends_on.join(", ")} <StatusBadge value={dependencyState(task, tasks)} /></> : "None"}</td></tr>)}</tbody></table></div></article>) : <Empty title="No workflows yet." detail="Submit a goal to the CEO from the Dashboard to create a workflow." />}</section>
+    <div className="contentGrid">
+      <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">AGENT RUNS</span><h3>Recent runs</h3></div><ScrollText className="size-4" /></div>
+      {loading ? <div className="loadingBox">Loading runs...</div> : runsError ? <Empty title="Runs unavailable." detail="Run data could not be loaded from the backend." /> : runs.length ? <div className="approvalList">{runs.slice(0, 20).map((run) => <article className="approvalItem" key={run.id}><div className="approvalBody"><div className="approvalTop"><strong>{labelize(run.agent_name)}</strong><span>#{run.id}</span></div><small>{run.model ?? "Model not reported"} · Task {run.task_id ?? "not reported"} · {formatDate(run.completed_at ?? run.started_at)}</small>{run.error ? <div className="detailError">{run.error}</div> : null}</div><StatusBadge value={run.status || "unknown"} /></article>)}</div> : <Empty title="No agent runs reported." detail="Runs will appear when backend tasks execute." />}</section>
+      <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">EVENTS</span><h3>Recent events</h3></div><Activity className="size-4" /></div>
+      {loading ? <div className="loadingBox">Loading events...</div> : eventsError ? <Empty title="Events unavailable." detail="Event data could not be loaded from the backend." /> : events.length ? <div className="approvalList">{events.slice(0, 20).map((event) => <article className="approvalItem" key={event.id}><div className="approvalBody"><div className="approvalTop"><strong>{labelize(event.event_type)}</strong><span>#{event.id}</span></div><small>{event.source_agent ? labelize(event.source_agent) : "Source not reported"}{event.target_agent ? ` → ${labelize(event.target_agent)}` : ""} · {formatDate(event.created_at)}</small></div></article>)}</div> : <Empty title="No events reported." detail="Workflow and workforce events will appear here." />}</section>
+    </div>
+  </>
+}
