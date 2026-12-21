@@ -87,11 +87,13 @@ test("B4 contract: caller uses /workforce/status, never /workforce/metrics", () 
   const client = read("../lib/ai/client.ts")
   const route = read("../app/api/ai/[...path]/route.ts")
   const dashboard = read("../components/workbench/workforce-dashboard.tsx")
+  const allowlist = read("../lib/ceo-centre.ts")
   assert.match(client, /getWorkforceStatus: \(\) => request<WorkforceStatus>\("\/workforce\/status"\)/)
   for (const source of [client, route, dashboard]) {
     assert.doesNotMatch(source, /request<[^>]*>\("\/workforce\/metrics"\)|workforce\\\/metrics|getWorkforceMetrics/)
   }
-  assert.match(route, /workforce\\\/status/)
+  assert.match(allowlist, /workforce\\\/status/)
+  assert.match(route, /isAllowedAiPath\(path\)/)
 })
 
 test("B3 proxy: missing approver token fails closed, never forwards or falls back", async () => {
