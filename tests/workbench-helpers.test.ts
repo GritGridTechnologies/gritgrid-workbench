@@ -6,6 +6,7 @@ import {
   classifyBackendFailure,
   isApprovalDecisionRequest,
   normalizeBackendBaseUrl,
+  proxyAuthRoles,
   safeNextPath,
   selectBackendTokenKind,
 } from "../lib/workbench-helpers.ts"
@@ -148,8 +149,33 @@ test("browser code never reads backend tokens", () => {
 
 test("B3 proxy route: OWNER-only decision guard runs before upstream, query rejected", () => {
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
-  assert.match(route, /requireRole\(decision \? \["OWNER"\] : \["OWNER", "MANAGER"\]\)/)
+  assert.match(route, /proxyAuthRoles\(request\.method, path\)/)
+  assert.match(route, /await requireRole\(authRoles\)/)
+  assert.doesNotMatch(route, /request\.method !== "GET"/)
   assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
   assert.match(route, /decision && request\.nextUrl\.search/)
   assert.match(route, /selectBackendTokenKind\(request\.method, path\)/)
+})
+
+test("P1: protected GETs require a session; only health is public", () => {
+  assert.equal(proxyAuthRoles("GET", "health"), null)
+  for (const path of ["agents", "agents/ceo", "tasks", "tasks/1", "approvals", "artifacts", "artifacts/abc", "events", "runs", "memory", "memory/1", "providers", "workforce/status"]) {
+    assert.deepEqual(proxyAuthRoles("GET", path), ["OWNER", "MANAGER", "EMPLOYEE"], path)
+  }
+  // Near-miss health variants are not public.
+  for (const path of ["health/extra", "Health", "health "]) {
+    assert.notEqual(proxyAuthRoles("GET", path), null, path)
+  }
+  // Mutations and decisions keep their stricter policies, health included.
+  assert.deepEqual(proxyAuthRoles("POST", "health"), ["OWNER", "MANAGER"])
+  assert.deepEqual(proxyAuthRoles("POST", "tasks"), ["OWNER", "MANAGER"])
+  assert.deepEqual(proxyAuthRoles("DELETE", "tasks/1"), ["OWNER", "MANAGER"])
+  assert.deepEqual(proxyAuthRoles("POST", "approvals/1/approve"), ["OWNER"])
+  assert.deepEqual(proxyAuthRoles("get", "tasks"), ["OWNER", "MANAGER", "EMPLOYEE"])
+})
+
+test("P1: auth guard runs before upstream proxying in route source", () => {
+  const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
+  assert.ok(route.indexOf("proxyAuthRoles") < route.indexOf("proxyAiRequest("))
+  assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
 })

@@ -44,6 +44,24 @@ export function selectBackendTokenKind(method: string, path: string): BackendTok
 }
 
 /**
+ * Workbench session roles required before the proxy may attach the
+ * server-side backend credential. Returns null only for the deliberately
+ * public health read; every other allowlisted path is protected,
+ * including GETs (agents/tasks/approvals/artifacts/events/runs/memory/
+ * providers/workforce status), because the proxy supplies the backend
+ * token itself. Read policy: any authenticated role (OWNER, MANAGER,
+ * EMPLOYEE) may read; mutations stay OWNER/MANAGER; approval decisions
+ * stay OWNER-only (B3).
+ */
+export function proxyAuthRoles(method: string, path: string): readonly WorkbenchRole[] | null {
+  const verb = method.toUpperCase()
+  if (verb === "GET" && path === "health") return null
+  if (isApprovalDecisionRequest(verb, path)) return ["OWNER"]
+  if (verb === "GET") return ["OWNER", "MANAGER", "EMPLOYEE"]
+  return ["OWNER", "MANAGER"]
+}
+
+/**
  * Normalise the server-configured backend base URL. Backend routes live at
  * the root (`/health`, `/agents`, ...; CEO tasks are the `/api/...`
  * exception handled by the proxy), so a configured trailing `/api` segment

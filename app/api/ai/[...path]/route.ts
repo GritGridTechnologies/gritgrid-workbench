@@ -6,7 +6,7 @@ import {
   proxyAiRequest,
 } from "@/lib/ai/client"
 import { AuthError, requireRole } from "@/lib/auth-server"
-import { isApprovalDecisionRequest, selectBackendTokenKind } from "@/lib/workbench-helpers"
+import { isApprovalDecisionRequest, proxyAuthRoles, selectBackendTokenKind } from "@/lib/workbench-helpers"
 import { isAllowedAiPath } from "@/lib/ceo-centre"
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0" }
@@ -27,11 +27,14 @@ async function handle(
     // before auth/upstream so it can never select the approver token.
     return NextResponse.json({ detail: "Approval decision route does not accept a query string" }, { status: 400, headers: noStore })
   }
-  if (request.method !== "GET") {
+  const authRoles = proxyAuthRoles(request.method, path)
+  if (authRoles) {
     try {
-      // B3 owner decision: approval decisions are OWNER-only; MANAGER and
-      // EMPLOYEE are rejected here, before any upstream request is made.
-      await requireRole(decision ? ["OWNER"] : ["OWNER", "MANAGER"])
+      // Every protected path requires a Workbench session before the
+      // proxy attaches the server-side backend credential — including
+      // GETs. Only GET health is public. Approval decisions remain
+      // OWNER-only (B3); reads allow OWNER/MANAGER/EMPLOYEE.
+      await requireRole(authRoles)
     } catch (error) {
       if (error instanceof AuthError) {
         return NextResponse.json({ detail: error.message }, { status: error.status, headers: noStore })
