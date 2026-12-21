@@ -114,6 +114,8 @@ export const aiClient = {
   // /workforce/metrics backend route. Its payload carries the dashboard
   // metrics (pending_approvals, artifact_count, task counts).
   getArtifacts: () => request<ArtifactRecord[]>("/artifacts"),
+  getArtifact: (artifactId: string) =>
+    request<ArtifactRecord>(`/artifacts/${encodeURIComponent(artifactId)}`),
   getProviders: () => request<ProviderCatalog>("/providers"),
   createTask: (input: TaskCreateInput) =>
     request<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }),
@@ -138,11 +140,19 @@ export const aiClient = {
     request<ApprovalRecord[]>(status ? `/approvals?status=${status}` : "/approvals"),
   decideApproval: (approvalId: number, decision: "approve" | "reject") =>
     request<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }),
+  // Plan + execute: POST /orchestrator/run {objective}.
   runObjective: (objective: string) =>
     request<ObjectiveResult>("/orchestrator/run", {
       method: "POST",
       body: JSON.stringify({ objective }),
     }),
+  // Resume a persisted workflow: POST /orchestrator/workflows/{id}/resume.
+  resumeWorkflow: (workflowId: string) =>
+    request<CEOTaskResponse>(
+      `/orchestrator/workflows/${encodeURIComponent(workflowId)}/resume`,
+      { method: "POST" },
+    ),
+  // Plan only: POST /api/agents/ceo/tasks {goal} (proxied as agents/ceo/tasks).
   createCeoTask: (input: CEOTaskRequest) =>
     request<CEOTaskResponse>("/agents/ceo/tasks", {
       method: "POST",

@@ -7,25 +7,7 @@ import {
 } from "@/lib/ai/client"
 import { AuthError, requireRole } from "@/lib/auth-server"
 import { isApprovalDecisionRequest, selectBackendTokenKind } from "@/lib/workbench-helpers"
-
-const ALLOWED_PATHS = [
-  /^health$/,
-  /^agents(?:\/[^/]+)?$/,
-  /^agents\/ceo\/tasks$/,
-  /^workforce\/status$/,
-  /^tasks(?:\/[^/]+)?(?:\/execute|\/cancel)?$/,
-  /^orchestrator\/run$/,
-  /^artifacts$/,
-  /^providers$/,
-  /^memory(?:\/\d+)?$/,
-  /^approvals(?:\/\d+\/(?:approve|reject))?$/,
-  /^events$/,
-  /^runs$/,
-]
-
-function isAllowed(path: string) {
-  return ALLOWED_PATHS.some((pattern) => pattern.test(path))
-}
+import { isAllowedAiPath } from "@/lib/ceo-centre"
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0" }
 
@@ -35,7 +17,7 @@ async function handle(
 ) {
   const { path: segments } = await context.params
   const path = segments.map((segment) => encodeURIComponent(segment)).join("/")
-  if (!isAllowed(path)) {
+  if (!isAllowedAiPath(path)) {
     return NextResponse.json({ detail: "AI endpoint is not available" }, { status: 404, headers: noStore })
   }
 
