@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto"
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto"
 
 /** Pure, unit-testable helpers for sign-up approval + email OTP. No secrets here. */
 
@@ -15,8 +15,9 @@ export function validateSignup(name: string, email: string, password: string): s
   if (!name.trim() || name.trim().length > 120) return "Enter your name."
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 254)
     return "Enter a valid email address."
-  if (password.length < 10 || password.length > 200)
-    return "Password must be at least 10 characters."
+  // bcrypt truncates past 72 bytes; reject longer instead of silently weakening.
+  if (password.length < 10 || Buffer.byteLength(password, "utf8") > 72)
+    return "Password must be 10-72 characters."
   return null
 }
 
@@ -68,18 +69,23 @@ export function verifyApprovalToken(
 export const OTP_TTL_MS = 10 * 60 * 1000
 export const OTP_MAX_ATTEMPTS = 5
 export const OTP_RESEND_COOLDOWN_MS = 60 * 1000
+export const OTP_MAX_RESENDS = 3
 
 export function generateOtp(): string {
   return String(randomInt(0, 1_000_000)).padStart(6, "0")
 }
 
-/** OTPs are stored only as a salted hash (salt = challenge id). */
-export function hashOtp(challengeId: string, code: string): string {
-  return createHash("sha256").update(`${challengeId}:${code}`).digest("hex")
+/**
+ * OTPs are stored only as HMAC-SHA256 keyed by the server secret, so a
+ * database leak alone cannot brute-force the 6-digit space offline.
+ */
+export function hashOtp(challengeId: string, code: string, secret: string): string {
+  return createHmac("sha256", secret).update(`otp:${challengeId}:${code}`).digest("hex")
 }
 
-export function otpMatches(challengeId: string, code: string, storedHash: string): boolean {
-  const given = Buffer.from(hashOtp(challengeId, code), "hex")
+export function otpMatches(challengeId: string, code: string, storedHash: string, secret: string): boolean {
+  if (!secret) return false
+  const given = Buffer.from(hashOtp(challengeId, code, secret), "hex")
   const expected = Buffer.from(storedHash, "hex")
   return given.length === expected.length && timingSafeEqual(given, expected)
 }
@@ -100,6 +106,9 @@ export function otpRejection(state: OtpState, nowMs: number = Date.now()): strin
 /** Basic in-memory fixed-window rate limiter (per server instance). */
 const buckets = new Map<string, { count: number; resetAt: number }>()
 export function rateLimited(key: string, limit: number, windowMs: number, nowMs: number = Date.now()): boolean {
+  if (buckets.size > 10_000) {
+    for (const [k, v] of buckets) if (v.resetAt <= nowMs) buckets.delete(k)
+  }
   const bucket = buckets.get(key)
   if (!bucket || bucket.resetAt <= nowMs) {
     buckets.set(key, { count: 1, resetAt: nowMs + windowMs })
@@ -107,4 +116,35 @@ export function rateLimited(key: string, limit: number, windowMs: number, nowMs:
   }
   bucket.count += 1
   return bucket.count > limit
+}
+
+/**
+ * Client IP for rate limiting. On Vercel, `x-vercel-forwarded-for` and
+ * `x-real-ip` are set by the platform edge and overwrite client-supplied
+ * values, so they are trusted; a raw client `x-forwarded-for` is NOT
+ * trusted (spoofable off-platform). Unknown collapses to one bucket.
+ */
+export function clientIp(headers: { get(name: string): string | null }): string {
+  const vercel = headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim()
+  if (vercel) return vercel
+  const real = headers.get("x-real-ip")?.trim()
+  if (real) return real
+  return "unknown"
+}
+
+/** Strip CR/LF/control chars so a signup name cannot inject email headers/body lines. */
+export function sanitizeDisplayName(name: string): string {
+  return name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)
+}
+
+/** CSRF defence-in-depth: if Origin is present it must match Host. */
+export function originAllowed(headers: { get(name: string): string | null }): boolean {
+  const origin = headers.get("origin")
+  if (!origin) return true
+  const host = headers.get("host")
+  try {
+    return Boolean(host) && new URL(origin).host === host
+  } catch {
+    return false
+  }
 }

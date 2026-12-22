@@ -2,12 +2,14 @@ import { NextResponse } from "next/server"
 export const dynamic = "force-dynamic"
 export const revalidate = 0
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0" }
-function clientKey(request: Request) {
-  return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown"
-}
-import { verifyOtpAndLogin } from "@/lib/auth-server"
+import { dbRateLimited, verifyOtpAndLogin } from "@/lib/auth-server"
+import { clientIp, originAllowed } from "@/lib/auth-flow"
 
 export async function POST(request: Request) {
+  if (!originAllowed(request.headers))
+    return NextResponse.json({ detail: "Forbidden" }, { status: 403, headers: noStoreHeaders })
+  if (await dbRateLimited(`otp-verify:${clientIp(request.headers)}`, 30, 900))
+    return NextResponse.json({ detail: "Too many attempts. Try again later." }, { status: 429, headers: noStoreHeaders })
   const body = await request.json().catch(() => ({}))
   const challenge = typeof body.challenge === "string" ? body.challenge : ""
   const code = typeof body.code === "string" ? body.code : ""

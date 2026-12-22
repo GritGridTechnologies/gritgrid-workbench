@@ -2,19 +2,21 @@ import { NextResponse } from "next/server"
 export const dynamic = "force-dynamic"
 export const revalidate = 0
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0" }
-function clientKey(request: Request) {
-  return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown"
-}
-import { beginLogin } from "@/lib/auth-server"
-import { rateLimited } from "@/lib/auth-flow"
+import { beginLogin, dbRateLimited } from "@/lib/auth-server"
+import { clientIp, originAllowed } from "@/lib/auth-flow"
 
 export async function POST(request: Request) {
+  if (!originAllowed(request.headers))
+    return NextResponse.json({ detail: "Forbidden" }, { status: 403, headers: noStoreHeaders })
   const body = await request.json().catch(() => ({}))
   const email = typeof body.email === "string" ? body.email : ""
   const password = typeof body.password === "string" ? body.password : ""
   if (!email || !password)
     return NextResponse.json({ detail: "Email and password are required" }, { status: 400, headers: noStoreHeaders })
-  if (rateLimited(`login:${clientKey(request)}:${email.trim().toLowerCase()}`, 10, 15 * 60 * 1000))
+  const ip = clientIp(request.headers)
+  if ((await dbRateLimited(`login-ip:${ip}`, 30, 900)) ||
+      (await dbRateLimited(`login:${ip}:${email.trim().toLowerCase()}`, 10, 900)) ||
+      (await dbRateLimited(`login-email:${email.trim().toLowerCase()}`, 20, 900)))
     return NextResponse.json({ detail: "Too many attempts. Try again later." }, { status: 429, headers: noStoreHeaders })
   try {
     const result = await beginLogin(email, password)

@@ -25,6 +25,10 @@ if (passwords.some((p) => !p || p.length < 10)) {
   console.error("Set OWNER_SEED_PASSWORD_1..N (each at least 10 chars, unique per owner).")
   process.exit(1)
 }
+if (new Set(emails).size !== emails.length) {
+  console.error("OWNER_SEED_EMAILS contains duplicates; refusing to seed.")
+  process.exit(1)
+}
 if (new Set(passwords).size !== passwords.length) {
   console.error("Owner passwords must be unique per owner; refusing to seed a shared password.")
   process.exit(1)
@@ -36,7 +40,13 @@ await sql`CREATE UNIQUE INDEX IF NOT EXISTS workbench_users_email_lower_idx ON w
 await sql`ALTER TABLE workbench_users DROP CONSTRAINT IF EXISTS workbench_users_status_check`
 await sql`ALTER TABLE workbench_users ADD CONSTRAINT workbench_users_status_check CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected'))`
 
+const allowPromote = process.env.OWNER_SEED_ALLOW_PROMOTE === "1"
 for (let i = 0; i < emails.length; i++) {
+  const existing = await sql`SELECT role, status FROM workbench_users WHERE LOWER(email) = ${emails[i]} LIMIT 1`
+  if (existing.length > 0 && (existing[0].role !== "OWNER" || existing[0].status !== "Active") && !allowPromote) {
+    console.error(`Account #${i + 1} exists as ${existing[0].role}/${existing[0].status}; refusing silent promotion. Set OWNER_SEED_ALLOW_PROMOTE=1 to override deliberately.`)
+    process.exit(1)
+  }
   const passwordHash = await bcrypt.hash(passwords[i], 12)
   const id = `USR-${randomUUID()}`
   await sql`INSERT INTO workbench_users (id, name, email, password_hash, role, status)

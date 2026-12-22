@@ -1,14 +1,16 @@
 import { NextResponse } from "next/server"
 export const dynamic = "force-dynamic"
 export const revalidate = 0
-const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0" }
-function clientKey(request: Request) {
-  return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown"
-}
-import { decideByToken } from "@/lib/auth-server"
+const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0", "Referrer-Policy": "no-referrer" }
+import { dbRateLimited, decideByToken } from "@/lib/auth-server"
+import { clientIp, originAllowed } from "@/lib/auth-flow"
 
 /** POST only, so email link scanners (GET prefetch) cannot consume the token. */
 export async function POST(request: Request) {
+  if (!originAllowed(request.headers))
+    return NextResponse.json({ detail: "Forbidden" }, { status: 403, headers: noStoreHeaders })
+  if (await dbRateLimited(`approve:${clientIp(request.headers)}`, 20, 900))
+    return NextResponse.json({ detail: "Too many attempts. Try again later." }, { status: 429, headers: noStoreHeaders })
   const body = await request.json().catch(() => ({}))
   const token = typeof body.token === "string" ? body.token : ""
   if (!token) return NextResponse.json({ detail: "Missing approval token." }, { status: 400, headers: noStoreHeaders })

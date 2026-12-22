@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
-  canLogin, generateOtp, hashOtp, otpMatches, otpRejection, rateLimited,
-  signApprovalToken, validateSignup, verifyApprovalToken,
-  SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS,
+  canLogin, clientIp, generateOtp, hashOtp, originAllowed, otpMatches, otpRejection,
+  rateLimited, sanitizeDisplayName, signApprovalToken, validateSignup,
+  verifyApprovalToken, SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS,
 } from "../lib/auth-flow.ts"
 
 const secret = "test-secret-not-a-real-credential"
@@ -31,11 +31,15 @@ test("only Active accounts can log in", () => {
 test("OTP is 6 digits, hashed, and matches only the right code/challenge", () => {
   const code = generateOtp()
   assert.match(code, /^\d{6}$/)
-  const hash = hashOtp("challenge-1", code)
+  const hash = hashOtp("challenge-1", code, secret)
   assert.notEqual(hash, code)
-  assert.equal(otpMatches("challenge-1", code, hash), true)
-  assert.equal(otpMatches("challenge-2", code, hash), false)
-  assert.equal(otpMatches("challenge-1", code === "000000" ? "000001" : "000000", hash), false)
+  assert.equal(otpMatches("challenge-1", code, hash, secret), true)
+  assert.equal(otpMatches("challenge-2", code, hash, secret), false)
+  assert.equal(otpMatches("challenge-1", code === "000000" ? "000001" : "000000", hash, secret), false)
+  // DB leak alone cannot verify guesses: wrong/absent server secret fails.
+  assert.equal(otpMatches("challenge-1", code, hash, "attacker-guessed-secret"), false)
+  assert.equal(otpMatches("challenge-1", code, hash, ""), false)
+  assert.notEqual(hashOtp("challenge-1", code, secret), hashOtp("challenge-1", code, "other-secret"))
 })
 
 test("OTP expiry, attempts, and single-use rejection", () => {
@@ -59,4 +63,25 @@ test("rate limiter blocks after the limit within the window", () => {
   assert.equal(rateLimited(key, 2, 60_000), false)
   assert.equal(rateLimited(key, 2, 60_000), false)
   assert.equal(rateLimited(key, 2, 60_000), true)
+})
+
+test("clientIp trusts platform headers, not spoofable x-forwarded-for", () => {
+  const h = (map: Record<string, string>) => ({ get: (n: string) => map[n] ?? null })
+  assert.equal(clientIp(h({ "x-vercel-forwarded-for": "1.2.3.4, 5.6.7.8", "x-forwarded-for": "9.9.9.9" })), "1.2.3.4")
+  assert.equal(clientIp(h({ "x-real-ip": "1.2.3.4", "x-forwarded-for": "9.9.9.9" })), "1.2.3.4")
+  assert.equal(clientIp(h({ "x-forwarded-for": "9.9.9.9" })), "unknown")
+  assert.equal(clientIp(h({})), "unknown")
+})
+
+test("sanitizeDisplayName strips newline/header injection; origin check", () => {
+  assert.equal(sanitizeDisplayName("Evil\r\nBcc: x@y.z"), "Evil Bcc: x@y.z")
+  const h = (map: Record<string, string>) => ({ get: (n: string) => map[n] ?? null })
+  assert.equal(originAllowed(h({ origin: "https://workbench.example.test", host: "workbench.example.test" })), true)
+  assert.equal(originAllowed(h({ origin: "https://evil.example.test", host: "workbench.example.test" })), false)
+  assert.equal(originAllowed(h({ host: "workbench.example.test" })), true)
+})
+
+test("passwords over bcrypt 72-byte limit are rejected", () => {
+  assert.ok(validateSignup("A", "a@example.com", "x".repeat(73)))
+  assert.equal(validateSignup("A", "a@example.com", "x".repeat(72)), null)
 })

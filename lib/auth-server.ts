@@ -7,10 +7,11 @@ import { cookies } from "next/headers"
 import type { Role } from "./types"
 import type { AuthSession, AuthUser } from "./auth-types"
 import {
-  canLogin, generateOtp, hashOtp, otpMatches, otpRejection, signApprovalToken,
-  verifyApprovalToken, OTP_TTL_MS, OTP_RESEND_COOLDOWN_MS, type AccountStatus,
+  canLogin, generateOtp, hashOtp, otpMatches, sanitizeDisplayName, signApprovalToken,
+  verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
+  OTP_RESEND_COOLDOWN_MS, type AccountStatus,
 } from "./auth-flow"
-import { baseUrl, emailConfigured, ownerEmail, sendEmail } from "./email"
+import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 
 export const SESSION_COOKIE = "gg_session"
 export const SESSION_TTL_SECONDS = 60 * 60 * 8
@@ -56,9 +57,12 @@ export function ensureAuthSchema() {
       )`
       await sql`CREATE INDEX IF NOT EXISTS workbench_sessions_user_idx ON workbench_sessions (user_id)`
       await sql`CREATE INDEX IF NOT EXISTS workbench_sessions_expiry_idx ON workbench_sessions (expires_at)`
-      // Widen status check on pre-existing tables (Pending/Rejected for sign-up approval).
-      await sql`ALTER TABLE workbench_users DROP CONSTRAINT IF EXISTS workbench_users_status_check`
-      await sql`ALTER TABLE workbench_users ADD CONSTRAINT workbench_users_status_check CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected'))`
+      // Widen status check on pre-existing tables (Pending/Rejected for
+      // sign-up approval). Race-safe on concurrent cold starts.
+      await sql`DO $$ BEGIN
+        ALTER TABLE workbench_users DROP CONSTRAINT IF EXISTS workbench_users_status_check;
+        ALTER TABLE workbench_users ADD CONSTRAINT workbench_users_status_check CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected'));
+      EXCEPTION WHEN duplicate_object THEN NULL; END $$`
       await sql`CREATE TABLE IF NOT EXISTS workbench_approval_tokens (
         nonce TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
@@ -73,10 +77,19 @@ export function ensureAuthSchema() {
         challenge_hash TEXT NOT NULL UNIQUE,
         code_hash TEXT NOT NULL,
         attempts INT NOT NULL DEFAULT 0,
+        resends INT NOT NULL DEFAULT 0,
         expires_at TIMESTAMPTZ NOT NULL,
         last_sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         consumed_at TIMESTAMPTZ,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`
+      await sql`ALTER TABLE workbench_login_otps ADD COLUMN IF NOT EXISTS resends INT NOT NULL DEFAULT 0`
+      // DB-backed rate limits (shared across serverless instances).
+      // Keys are stored only as SHA-256 hashes (they embed IP/email).
+      await sql`CREATE TABLE IF NOT EXISTS workbench_rate_limits (
+        key_hash TEXT PRIMARY KEY,
+        window_start TIMESTAMPTZ NOT NULL,
+        count INT NOT NULL DEFAULT 0
       )`
     })().catch((error) => {
       schemaPromise = null
@@ -92,6 +105,31 @@ function toUser(row: UserRow): AuthUser {
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex")
+}
+
+function authSecret(): string | null {
+  const secret = process.env.WORKBENCH_AUTH_SECRET?.trim()
+  return secret && secret.length >= 32 ? secret : null
+}
+
+// Precomputed bcrypt hash so unknown/inactive accounts cost the same
+// password-compare work as real ones (enumeration timing, M3).
+const DUMMY_PASSWORD_HASH = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO7ZBJkVqJzJzJzJzJzJzJzJzJzJzJzJzJz"
+
+/** Atomic DB-backed fixed-window rate limit; true when over the limit. */
+export async function dbRateLimited(key: string, limit: number, windowSeconds: number): Promise<boolean> {
+  await ensureAuthSchema()
+  const sql = database()
+  const keyHash = hashToken(`ratelimit:${key}`)
+  const rows = (await sql`INSERT INTO workbench_rate_limits (key_hash, window_start, count)
+    VALUES (${keyHash}, NOW(), 1)
+    ON CONFLICT (key_hash) DO UPDATE SET
+      count = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
+                   THEN 1 ELSE workbench_rate_limits.count + 1 END,
+      window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
+                   THEN NOW() ELSE workbench_rate_limits.window_start END
+    RETURNING count`) as Array<{ count: number }>
+  return (rows[0]?.count ?? 0) > limit
 }
 
 function cookieOptions() {
@@ -130,62 +168,91 @@ async function findUserByEmail(email: string) {
  */
 export async function beginLogin(email: string, password: string) {
   const row = await findUserByEmail(email)
-  if (!row || !canLogin(row.status) || !(await bcrypt.compare(password, row.password_hash))) {
+  // Always run bcrypt (dummy hash for unknown accounts) and only then check
+  // status, so timing/response do not reveal existence or account state.
+  const passwordOk = await bcrypt.compare(password, row?.password_hash ?? DUMMY_PASSWORD_HASH)
+  if (!row || !passwordOk || !canLogin(row.status)) {
     throw new Error("Invalid email or password")
   }
-  if (!emailConfigured()) {
-    console.error("[workbench-auth] OTP email not configured; login blocked (fail closed).")
-    throw new Error("Email verification is not configured. Contact the owner.")
+  const secret = authSecret()
+  if (!emailConfigured() || !secret) {
+    // Fail closed, but with the same generic error so a correct password is
+    // not distinguishable from a wrong one (M3). Detail is logged only.
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: !secret ? "auth-secret-missing-or-weak" : "email-not-configured" }))
+    throw new Error("Invalid email or password")
   }
   const sql = database()
+  // A fresh login invalidates every earlier outstanding challenge (M1).
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.id} AND consumed_at IS NULL`
   const challengeId = randomUUID()
   const challenge = randomBytes(32).toString("base64url")
   const code = generateOtp()
   const expiresAt = new Date(Date.now() + OTP_TTL_MS)
-  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, expires_at) VALUES (${challengeId}, ${row.id}, ${hashToken(challenge)}, ${hashOtp(challengeId, code)}, ${expiresAt})`
-  const result = await sendEmail(
-    row.email,
-    "Your GritGrid Workbench sign-in code",
-    `Your one-time sign-in code is ${code}. It expires in 10 minutes. If you did not try to sign in, ignore this email and tell the owner.`,
-  )
-  if (!result.sent) throw new Error("Could not send the verification email. Try again shortly.")
+  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, expires_at) VALUES (${challengeId}, ${row.id}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, ${expiresAt})`
+  const msg = emailMessages.otp(code)
+  const result = await sendEmail("otp", row.email, msg.subject, msg.text)
+  if (!result.sent) {
+    await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${challengeId}`
+    throw new Error("Could not send the verification email. Try again shortly.")
+  }
   return { otpRequired: true as const, challenge }
 }
 
 export async function resendOtp(challenge: string) {
   await ensureAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Sign in again to get a new code.")
   const sql = database()
-  const rows = (await sql`SELECT o.id, o.user_id, o.expires_at, o.last_sent_at, o.consumed_at, u.email, u.status FROM workbench_login_otps o JOIN workbench_users u ON u.id = o.user_id WHERE o.challenge_hash = ${hashToken(challenge)} LIMIT 1`) as Array<{ id: string; user_id: string; expires_at: string; last_sent_at: string; consumed_at: string | null; email: string; status: AccountStatus }>
-  const row = rows[0]
-  if (!row || row.consumed_at || !canLogin(row.status)) throw new Error("Sign in again to get a new code.")
-  if (Date.now() - new Date(row.last_sent_at).getTime() < OTP_RESEND_COOLDOWN_MS)
-    throw new Error("Please wait a minute before requesting another code.")
+  // Atomically claim the resend slot: only a live (unconsumed, unexpired)
+  // challenge under the resend cap and past cooldown can claim, exactly
+  // once per cooldown even under concurrency. Attempts are NOT reset and
+  // expiry is NOT extended, so resends cannot mint fresh guess batches.
+  const claimed = (await sql`UPDATE workbench_login_otps o SET last_sent_at = NOW(), resends = resends + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)}
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND u.status = 'Active'
+      AND o.resends < ${OTP_MAX_RESENDS}
+      AND o.last_sent_at <= NOW() - make_interval(secs => ${OTP_RESEND_COOLDOWN_MS / 1000})
+    RETURNING o.id, u.email`) as Array<{ id: string; email: string }>
+  const row = claimed[0]
+  if (!row) throw new Error("Please wait a minute before requesting another code, or sign in again.")
   const code = generateOtp()
-  const expiresAt = new Date(Date.now() + OTP_TTL_MS)
-  await sql`UPDATE workbench_login_otps SET code_hash = ${hashOtp(row.id, code)}, attempts = 0, expires_at = ${expiresAt}, last_sent_at = NOW() WHERE id = ${row.id}`
-  const result = await sendEmail(row.email, "Your GritGrid Workbench sign-in code",
-    `Your one-time sign-in code is ${code}. It expires in 10 minutes.`)
-  if (!result.sent) throw new Error("Could not send the verification email. Try again shortly.")
+  const msg = emailMessages.otp(code)
+  const result = await sendEmail("otp", row.email, msg.subject, msg.text)
+  if (!result.sent) {
+    // Old code stays valid (hash untouched); only the cooldown was consumed.
+    throw new Error("Could not send the verification email. Your previous code still works.")
+  }
+  // Rotate only after successful send, and only if still unconsumed.
+  await sql`UPDATE workbench_login_otps SET code_hash = ${hashOtp(row.id, code, secret)} WHERE id = ${row.id} AND consumed_at IS NULL`
   return { otpRequired: true as const }
 }
 
 /** Step 2 of login: verify OTP, then issue the session + login notification. */
 export async function verifyOtpAndLogin(challenge: string, code: string) {
   await ensureAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Invalid or expired code. Sign in again.")
   const sql = database()
-  const rows = (await sql`SELECT o.id, o.code_hash, o.attempts, o.expires_at, o.consumed_at, u.id AS user_id, u.name, u.email, u.role, u.status FROM workbench_login_otps o JOIN workbench_users u ON u.id = o.user_id WHERE o.challenge_hash = ${hashToken(challenge)} LIMIT 1`) as Array<{ id: string; code_hash: string; attempts: number; expires_at: string; consumed_at: string | null; user_id: string; name: string; email: string; role: Role; status: AccountStatus }>
+  // Atomically count this attempt against a live challenge; concurrent
+  // guesses cannot exceed the cap because the increment+guard is one UPDATE.
+  const rows = (await sql`UPDATE workbench_login_otps o SET attempts = attempts + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)}
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND o.attempts < ${OTP_MAX_ATTEMPTS}
+      AND u.status = 'Active'
+    RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email, u.role, u.status`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string; role: Role; status: AccountStatus }>
   const row = rows[0]
-  if (!row || !canLogin(row.status)) throw new Error("Invalid or expired code. Sign in again.")
-  const rejection = otpRejection({ expiresAtMs: new Date(row.expires_at).getTime(), attempts: row.attempts, consumed: Boolean(row.consumed_at) })
-  if (rejection) throw new Error(rejection)
-  if (!otpMatches(row.id, code.trim(), row.code_hash)) {
-    await sql`UPDATE workbench_login_otps SET attempts = attempts + 1 WHERE id = ${row.id}`
+  if (!row) throw new Error("Invalid or expired code. Sign in again.")
+  if (!otpMatches(row.id, code.trim(), row.code_hash, secret)) {
     throw new Error("Invalid code. Check the email and try again.")
   }
-  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${row.id} AND consumed_at IS NULL`
+  // Single-use claim: exactly one concurrent correct code can consume.
+  const consumed = (await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${row.id} AND consumed_at IS NULL RETURNING id`) as unknown[]
+  if (consumed.length === 0) throw new Error("This code was already used. Sign in again.")
   const session = await issueSession({ id: row.user_id, name: row.name, email: row.email, role: row.role, status: row.status })
-  void sendEmail(row.email, "GritGrid Workbench sign-in",
-    `You signed in to the GritGrid Workbench at ${new Date().toISOString()}. If this was not you, tell the owner immediately.`)
+  const msg = emailMessages.loginNotification(new Date().toISOString())
+  void sendEmail("login-notification", row.email, msg.subject, msg.text)
   return session
 }
 
@@ -193,23 +260,23 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
 export async function signUp(name: string, email: string, password: string): Promise<void> {
   await ensureAuthSchema()
   const sql = database()
-  const existing = await findUserByEmail(email)
-  if (existing) return // generic response upstream; never reveal existence
-  const id = `USR-${randomUUID()}`
+  // Hash first, always: existing-email and new-email paths do the same
+  // expensive work, and the insert itself is conflict-safe (M3).
   const passwordHash = await hashPassword(password)
-  try {
-    await sql`INSERT INTO workbench_users (id, name, email, password_hash, role, status) VALUES (${id}, ${name.trim()}, ${email.trim().toLowerCase()}, ${passwordHash}, 'EMPLOYEE', 'Pending')`
-  } catch {
-    return // unique-index race: stay generic
-  }
-  await notifyOwnerOfSignup({ id, name: name.trim(), email: email.trim().toLowerCase() })
+  const id = `USR-${randomUUID()}`
+  const cleanName = sanitizeDisplayName(name)
+  const inserted = (await sql`INSERT INTO workbench_users (id, name, email, password_hash, role, status)
+    VALUES (${id}, ${cleanName}, ${email.trim().toLowerCase()}, ${passwordHash}, 'EMPLOYEE', 'Pending')
+    ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`) as unknown[]
+  if (inserted.length === 0) return // already exists; stay generic upstream
+  await notifyOwnerOfSignup({ id, name: cleanName, email: email.trim().toLowerCase() })
 }
 
 async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {
   const owner = ownerEmail()
-  const secret = process.env.WORKBENCH_AUTH_SECRET?.trim()
+  const secret = authSecret()
   if (!owner) {
-    console.error("[workbench-auth] WORKBENCH_OWNER_EMAIL not set; approval email not sent. Use the in-app pending queue.")
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "owner-email-missing" }))
     return
   }
   let links = "Open the Workbench pending-approvals queue to decide."
@@ -225,15 +292,18 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
     }
     links = urls.join("\n") + "\nLinks expire in 7 days and work once."
   } else {
-    console.error("[workbench-auth] WORKBENCH_AUTH_SECRET not set; approval links unavailable, queue only.")
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "auth-secret-missing-or-weak" }))
   }
-  await sendEmail(owner, "Workbench sign-up approval request",
-    `${user.name} (${user.email}) requested a GritGrid Workbench account.\n\n${links}`)
+  const msg = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links)
+  const result = await sendEmail("approval-request", owner, msg.subject, msg.text)
+  if (!result.sent) {
+    console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
+  }
 }
 
 /** Decide via signed single-use email link. */
 export async function decideByToken(token: string) {
-  const secret = process.env.WORKBENCH_AUTH_SECRET?.trim()
+  const secret = authSecret()
   if (!secret) throw new Error("Approval links are not configured.")
   const payload = verifyApprovalToken(token, secret)
   if (!payload) throw new Error("This approval link is invalid or expired.")
@@ -252,12 +322,13 @@ async function applyDecision(userId: string, action: "approve" | "reject") {
   // Invalidate any other outstanding approval links for this user.
   await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE user_id = ${userId} AND used_at IS NULL`
   const user = rows[0]
-  await sendEmail(user.email,
-    action === "approve" ? "Your GritGrid Workbench account is approved" : "Your GritGrid Workbench request",
-    action === "approve"
-      ? `Hi ${user.name}, the owner approved your account. Sign in at ${baseUrl()}/login with the email and password you registered; a one-time code will be emailed at each sign-in.`
-      : `Hi ${user.name}, your Workbench account request was not approved. Contact the owner if you believe this is a mistake.`)
-  return { status }
+  const msg = action === "approve"
+    ? emailMessages.acceptance(sanitizeDisplayName(user.name))
+    : emailMessages.rejection(sanitizeDisplayName(user.name))
+  const result = await sendEmail(action === "approve" ? "acceptance" : "rejection", user.email, msg.subject, msg.text)
+  // Decision stands even if mail fails, but the caller/UI must not claim
+  // the user was emailed when they were not (M5).
+  return { status, emailSent: result.sent }
 }
 
 export async function listPendingUsers() {

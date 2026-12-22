@@ -2,10 +2,8 @@ import { NextResponse } from "next/server"
 export const dynamic = "force-dynamic"
 export const revalidate = 0
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0" }
-function clientKey(request: Request) {
-  return request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown"
-}
-import { AuthError, decidePendingUser, listPendingUsers, requireRole } from "@/lib/auth-server"
+import { AuthError, dbRateLimited, decidePendingUser, listPendingUsers, requireRole } from "@/lib/auth-server"
+import { clientIp, originAllowed } from "@/lib/auth-flow"
 
 export async function GET() {
   try {
@@ -18,6 +16,10 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  if (!originAllowed(request.headers))
+    return NextResponse.json({ detail: "Forbidden" }, { status: 403, headers: noStoreHeaders })
+  if (await dbRateLimited(`pending-decide:${clientIp(request.headers)}`, 60, 900))
+    return NextResponse.json({ detail: "Too many attempts. Try again later." }, { status: 429, headers: noStoreHeaders })
   try {
     await requireRole(["OWNER"])
   } catch (error) {

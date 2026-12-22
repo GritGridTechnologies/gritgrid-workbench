@@ -18,9 +18,9 @@ function ApproveForm() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ token }),
       })
-      const payload = (await response.json().catch(() => null)) as { status?: string; detail?: string } | null
+      const payload = (await response.json().catch(() => null)) as { status?: string; emailSent?: boolean; detail?: string } | null
       if (!response.ok) throw new Error(payload?.detail ?? "Unable to process this link")
-      setMessage(payload?.status === "Active" ? "Account approved. The user was emailed." : "Request rejected. The user was emailed.")
+      setMessage((payload?.status === "Active" ? "Account approved." : "Request rejected.") + (payload?.emailSent ? " The user was emailed." : " Email notification FAILED — tell the user directly."))
     } catch (e) {
       setError(e instanceof Error ? e.message : "Unable to process this link")
     } finally {
