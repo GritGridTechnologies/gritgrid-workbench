@@ -120,6 +120,13 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
         "The backend rejected the Workbench service credential. This is a configuration problem, not downtime — check the server-side API token settings.",
     }
   }
+  if (status === 503 && text.includes("principal token configuration")) {
+    return {
+      kind: "config",
+      message:
+        "The backend principal-token configuration is invalid (API_PRINCIPAL_TOKENS on the backend). Health checks pass, but protected data fails closed until it is fixed.",
+    }
+  }
   if (status === 503 && (text.includes("not configured") || text.includes("configuration"))) {
     return {
       kind: "config",

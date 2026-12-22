@@ -511,3 +511,21 @@
 
 /* W6 CEO control centre */
 .modeToggle { display: flex; gap: 8px; margin: 12px 0 4px; }
+
+/* Issue #8 Phase 1: login polish, focus visibility, 404 links */
+.loginField { display: grid; gap: 6px; }
+.loginField label { color: var(--foreground); font-size: 11px; font-weight: 600; }
+.loginPasswordWrap { position: relative; }
+.loginPasswordWrap input { padding-right: 42px; }
+.loginPasswordToggle { position: absolute; top: 50%; right: 6px; transform: translateY(-50%); display: grid; place-items: center; width: 32px; height: 32px; color: var(--muted-foreground); border: 0; border-radius: 5px; background: transparent; cursor: pointer; }
+.loginPasswordToggle:hover { color: var(--foreground); }
+.loginFieldError { margin: 0; color: #b91c1c; font-size: 11px; }
+.loginForm input[aria-invalid="true"] { border-color: #dc2626; }
+.loginSecurity a { color: var(--brand-blue, var(--primary)); font-weight: 600; }
+.notFoundLinks { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.notFoundLinks a { text-decoration: none; }
+a.workforceNavItem { text-decoration: none; }
+.workforceNavItem:focus-visible, .primaryButton:focus-visible, .outlineButton:focus-visible,
+.loginPasswordToggle:focus-visible, .loginSecurity a:focus-visible, .notFoundLinks a:focus-visible {
+  outline: 2px solid var(--ring); outline-offset: 2px;
+}

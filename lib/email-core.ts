@@ -1,0 +1,111 @@
+/**
+ * Email via Resend HTTP API, server-side only (Vercel app), configured by env:
+ *   RESEND_API_KEY, WORKBENCH_EMAIL_FROM (sender on the verified gritgrid.in
+ *   domain in Resend), WORKBENCH_OWNER_EMAIL, WORKBENCH_BASE_URL.
+ * Credentials never live in GitHub/Render/code. If unconfigured we fail
+ * closed: structured log, sent:false, never fake-send.
+ *
+ * Failure semantics (M5): one bounded retry on provider 5xx/network error.
+ * Secret-bearing mail (OTP, approval links) is deliberately NOT queued in a
+ * DB outbox (that would store live secrets at rest); failures are surfaced to
+ * the caller and logged as structured events with kind/reason only — never
+ * the API key, OTP, token, recipient, or body.
+ */
+export type EmailKind =
+  | "approval-request"
+  | "acceptance"
+  | "rejection"
+  | "otp"
+  | "login-notification"
+
+export type EmailResult = { sent: boolean; reason?: string }
+
+export function emailConfigured(): boolean {
+  return Boolean(process.env.RESEND_API_KEY?.trim() && process.env.WORKBENCH_EMAIL_FROM?.trim())
+}
+
+function logEmailFailure(kind: EmailKind, reason: string) {
+  console.error(JSON.stringify({ event: "workbench-email-failed", kind, reason }))
+}
+
+export type SendDeps = {
+  fetchFn?: typeof fetch
+  sleep?: (ms: number) => Promise<void>
+}
+
+export async function sendEmail(
+  kind: EmailKind,
+  to: string,
+  subject: string,
+  text: string,
+  deps: SendDeps = {},
+): Promise<EmailResult> {
+  const apiKey = process.env.RESEND_API_KEY?.trim()
+  const from = process.env.WORKBENCH_EMAIL_FROM?.trim()
+  if (!apiKey || !from) {
+    logEmailFailure(kind, "email-not-configured")
+    return { sent: false, reason: "email-not-configured" }
+  }
+  const fetchFn = deps.fetchFn ?? fetch
+  const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
+  let lastReason = "provider-unreachable"
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await sleep(500)
+    try {
+      const response = await fetchFn("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ from, to: [to], subject, text }),
+      })
+      if (response.ok) return { sent: true }
+      lastReason = `provider-${response.status}`
+      if (response.status < 500) break // 4xx will not succeed on retry
+    } catch {
+      lastReason = "provider-unreachable"
+    }
+  }
+  logEmailFailure(kind, lastReason)
+  return { sent: false, reason: lastReason }
+}
+
+export function ownerEmail(): string | null {
+  return process.env.WORKBENCH_OWNER_EMAIL?.trim().toLowerCase() || null
+}
+
+export function baseUrl(): string {
+  return (process.env.WORKBENCH_BASE_URL?.trim() || "https://workbench.gritgrid.in").replace(/\/$/, "")
+}
+
+/** Message builders (pure; unit-tested with mocked fetch). */
+export const emailMessages = {
+  approvalRequest(name: string, email: string, links: string) {
+    return {
+      subject: "Workbench sign-up approval request",
+      text: `${name} (${email}) requested a GritGrid Workbench account.\n\n${links}`,
+    }
+  },
+  acceptance(name: string) {
+    return {
+      subject: "Your GritGrid Workbench account is approved",
+      text: `Hi ${name}, the owner approved your account. Sign in at ${baseUrl()}/login with the email and password you registered; a one-time code will be emailed at each sign-in.`,
+    }
+  },
+  rejection(name: string) {
+    return {
+      subject: "Your GritGrid Workbench request",
+      text: `Hi ${name}, your Workbench account request was not approved. Contact the owner if you believe this is a mistake.`,
+    }
+  },
+  otp(code: string) {
+    return {
+      subject: "Your GritGrid Workbench sign-in code",
+      text: `Your one-time sign-in code is ${code}. It expires in 10 minutes. If you did not try to sign in, ignore this email and tell the owner.`,
+    }
+  },
+  loginNotification(atIso: string) {
+    return {
+      subject: "GritGrid Workbench sign-in",
+      text: `You signed in to the GritGrid Workbench at ${atIso}. If this was not you, tell the owner immediately.`,
+    }
+  },
+}

@@ -22,3 +22,49 @@ pnpm create-owner
 ```
 
 Sign in at `/login`. Passwords are bcrypt-hashed, and sessions use opaque HTTP-only cookies with an eight-hour expiry. Sign out deletes the database session and clears the cookie. The AI proxy validates that session server-side and allows ordinary workforce mutations only for `OWNER` and `MANAGER` accounts, and approval decisions only for `OWNER` accounts (MANAGER/EMPLOYEE are rejected before any upstream request). The canonical workforce metrics contract is `GET /workforce/status`; there is no `/workforce/metrics` route.
+
+## Sign-up, owner approval, and email OTP
+
+- `/signup` creates a `Pending` EMPLOYEE account. The response is always
+  generic (it never reveals whether an email already exists). Pending and
+  Rejected accounts cannot sign in.
+- The owner is emailed signed, single-use, 7-day approve/reject links, and can
+  also decide in-app at `/pending` (OWNER session required). Approval emails
+  the user; rejection emails the user too.
+- Every sign-in for an Active account requires password **plus** a 6-digit
+  code emailed to the user (HMAC-hashed at rest with the server secret,
+  10-minute expiry, max 5 attempts counted atomically, max 3 resends that
+  neither reset attempts nor extend expiry, 60-second resend cooldown). A login notification email is sent after a
+  successful sign-in. If email is not configured, sign-in fails closed.
+
+Required server-only env vars (set in the production Vercel project that hosts
+`workbench.gritgrid.in`, Production environment; never commit values, never
+put Resend credentials in GitHub or Render — email is sent server-side by
+this Vercel app only):
+
+- `RESEND_API_KEY` — Resend API key with **sending access only**, restricted
+  to the `gritgrid.in` domain if the Resend plan supports domain restriction.
+- `WORKBENCH_EMAIL_FROM` — sender on the verified `gritgrid.in` domain in
+  Resend, e.g. `GritGrid Workbench <no-reply@gritgrid.in>` or
+  `GritGrid Workbench <auth@gritgrid.in>` (owner chooses the exact address).
+  Domain verification: in the Resend dashboard confirm `gritgrid.in` shows
+  Verified; if not, add the SPF/DKIM DNS records Resend lists for the domain
+  at the DNS host and wait for verification before relying on delivery.
+- `WORKBENCH_OWNER_EMAIL` (where approval requests are sent)
+- `WORKBENCH_AUTH_SECRET` (at least 32 random characters; signs approval
+  links and keys the OTP HMAC — rotating it invalidates outstanding links/codes)
+- `WORKBENCH_BASE_URL` (e.g. `https://workbench.gritgrid.in`)
+
+Email failure semantics: one bounded retry on provider 5xx/network errors;
+failures are logged as structured events (kind/reason only — never API keys,
+OTPs, tokens, recipients, or bodies) and surfaced to the caller. Secret-bearing
+mail is not queued in the database (no live secrets at rest).
+
+Owner accounts are seeded from env only (idempotent, unique password per
+owner, rotate anything ever shared in chat):
+
+```bash
+DATABASE_URL=... OWNER_SEED_EMAILS="a@example.com,b@example.com" \
+OWNER_SEED_PASSWORD_1=... OWNER_SEED_PASSWORD_2=... \
+node scripts/seed-owners.mjs
+```

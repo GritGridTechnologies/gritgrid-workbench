@@ -1,0 +1,150 @@
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto"
+
+/** Pure, unit-testable helpers for sign-up approval + email OTP. No secrets here. */
+
+export type AccountStatus = "Active" | "Pending" | "Rejected" | "Disabled"
+
+export const SIGNUP_GENERIC_MESSAGE =
+  "If this email can be registered, your request is now pending owner approval. You will be emailed once a decision is made."
+
+export function canLogin(status: string): boolean {
+  return status === "Active"
+}
+
+export function validateSignup(name: string, email: string, password: string): string | null {
+  if (!name.trim() || name.trim().length > 120) return "Enter your name."
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 254)
+    return "Enter a valid email address."
+  // bcrypt truncates past 72 bytes; reject longer instead of silently weakening.
+  if (password.length < 10 || Buffer.byteLength(password, "utf8") > 72)
+    return "Password must be 10-72 characters."
+  return null
+}
+
+function b64url(buf: Buffer): string {
+  return buf.toString("base64url")
+}
+
+/** Signed approval token: payload.signature, HMAC-SHA256. Single-use is enforced in DB. */
+export function signApprovalToken(
+  payload: { userId: string; action: "approve" | "reject"; nonce: string; exp: number },
+  secret: string,
+): string {
+  const body = b64url(Buffer.from(JSON.stringify(payload), "utf8"))
+  const sig = b64url(createHmac("sha256", secret).update(body).digest())
+  return `${body}.${sig}`
+}
+
+export function verifyApprovalToken(
+  token: string,
+  secret: string,
+  nowMs: number = Date.now(),
+): { userId: string; action: "approve" | "reject"; nonce: string; exp: number } | null {
+  const [body, sig, extra] = token.split(".")
+  if (!body || !sig || extra !== undefined || !secret) return null
+  const expected = createHmac("sha256", secret).update(body).digest()
+  let given: Buffer
+  try {
+    given = Buffer.from(sig, "base64url")
+  } catch {
+    return null
+  }
+  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
+  try {
+    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"))
+    if (
+      typeof payload.userId !== "string" ||
+      (payload.action !== "approve" && payload.action !== "reject") ||
+      typeof payload.nonce !== "string" ||
+      typeof payload.exp !== "number" ||
+      payload.exp <= nowMs
+    )
+      return null
+    return payload
+  } catch {
+    return null
+  }
+}
+
+export const OTP_TTL_MS = 10 * 60 * 1000
+export const OTP_MAX_ATTEMPTS = 5
+export const OTP_RESEND_COOLDOWN_MS = 60 * 1000
+export const OTP_MAX_RESENDS = 3
+
+export function generateOtp(): string {
+  return String(randomInt(0, 1_000_000)).padStart(6, "0")
+}
+
+/**
+ * OTPs are stored only as HMAC-SHA256 keyed by the server secret, so a
+ * database leak alone cannot brute-force the 6-digit space offline.
+ */
+export function hashOtp(challengeId: string, code: string, secret: string): string {
+  return createHmac("sha256", secret).update(`otp:${challengeId}:${code}`).digest("hex")
+}
+
+export function otpMatches(challengeId: string, code: string, storedHash: string, secret: string): boolean {
+  if (!secret) return false
+  const given = Buffer.from(hashOtp(challengeId, code, secret), "hex")
+  const expected = Buffer.from(storedHash, "hex")
+  return given.length === expected.length && timingSafeEqual(given, expected)
+}
+
+export type OtpState = {
+  expiresAtMs: number
+  attempts: number
+  consumed: boolean
+}
+
+export function otpRejection(state: OtpState, nowMs: number = Date.now()): string | null {
+  if (state.consumed) return "This code was already used. Sign in again."
+  if (state.expiresAtMs <= nowMs) return "This code has expired. Sign in again."
+  if (state.attempts >= OTP_MAX_ATTEMPTS) return "Too many attempts. Sign in again."
+  return null
+}
+
+/** Basic in-memory fixed-window rate limiter (per server instance). */
+const buckets = new Map<string, { count: number; resetAt: number }>()
+export function rateLimited(key: string, limit: number, windowMs: number, nowMs: number = Date.now()): boolean {
+  if (buckets.size > 10_000) {
+    for (const [k, v] of buckets) if (v.resetAt <= nowMs) buckets.delete(k)
+  }
+  const bucket = buckets.get(key)
+  if (!bucket || bucket.resetAt <= nowMs) {
+    buckets.set(key, { count: 1, resetAt: nowMs + windowMs })
+    return false
+  }
+  bucket.count += 1
+  return bucket.count > limit
+}
+
+/**
+ * Client IP for rate limiting. On Vercel, `x-vercel-forwarded-for` and
+ * `x-real-ip` are set by the platform edge and overwrite client-supplied
+ * values, so they are trusted; a raw client `x-forwarded-for` is NOT
+ * trusted (spoofable off-platform). Unknown collapses to one bucket.
+ */
+export function clientIp(headers: { get(name: string): string | null }): string {
+  const vercel = headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim()
+  if (vercel) return vercel
+  const real = headers.get("x-real-ip")?.trim()
+  if (real) return real
+  return "unknown"
+}
+
+/** Strip CR/LF/control chars so a signup name cannot inject email headers/body lines. */
+export function sanitizeDisplayName(name: string): string {
+  return name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)
+}
+
+/** CSRF defence-in-depth: if Origin is present it must match Host. */
+export function originAllowed(headers: { get(name: string): string | null }): boolean {
+  const origin = headers.get("origin")
+  if (!origin) return true
+  const host = headers.get("host")
+  try {
+    return Boolean(host) && new URL(origin).host === host
+  } catch {
+    return false
+  }
+}

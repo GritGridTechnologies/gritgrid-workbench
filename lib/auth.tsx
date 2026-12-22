@@ -6,7 +6,9 @@ import type { AuthUser } from "./auth-types"
 interface AuthContextValue {
   user: AuthUser | null
   loading: boolean
-  login: (email: string, password: string) => Promise<AuthUser>
+  login: (email: string, password: string) => Promise<{ otpRequired: true; challenge: string }>
+  verifyOtp: (challenge: string, code: string) => Promise<AuthUser>
+  resendOtp: (challenge: string) => Promise<void>
   logout: () => Promise<void>
   refresh: () => Promise<void>
 }
@@ -41,13 +43,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify({ email, password }),
     })
     const payload = (await response.json().catch(() => null)) as
+      | { otpRequired?: boolean; challenge?: string; detail?: string }
+      | null
+    if (!response.ok || !payload?.otpRequired || !payload.challenge) {
+      throw Object.assign(new Error("Unable to sign in"), { status: response.status })
+    }
+    return { otpRequired: true as const, challenge: payload.challenge }
+  }, [])
+
+  const verifyOtp = React.useCallback(async (challenge: string, code: string) => {
+    const response = await fetch("/api/auth/login/otp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challenge, code }),
+    })
+    const payload = (await response.json().catch(() => null)) as
       | { user?: AuthUser; detail?: string }
       | null
-    if (!response.ok || !payload?.user) {
-      throw new Error(payload?.detail ?? "Unable to sign in")
-    }
+    if (!response.ok || !payload?.user) throw Object.assign(new Error("Unable to verify code"), { status: response.status })
     setUser(payload.user)
     return payload.user
+  }, [])
+
+  const resendOtp = React.useCallback(async (challenge: string) => {
+    const response = await fetch("/api/auth/login/otp/resend", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challenge }),
+    })
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => null)) as { detail?: string } | null
+      throw Object.assign(new Error("Unable to resend code"), { status: response.status })
+    }
   }, [])
 
   const logout = React.useCallback(async () => {
@@ -60,8 +87,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const value = React.useMemo(
-    () => ({ user, loading, login, logout, refresh }),
-    [user, loading, login, logout, refresh],
+    () => ({ user, loading, login, verifyOtp, resendOtp, logout, refresh }),
+    [user, loading, login, verifyOtp, resendOtp, logout, refresh],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
