@@ -72,6 +72,30 @@ test("failure classification never labels auth/config/contract as downtime", () 
     "backend-auth",
   )
   assert.equal(classifyBackendFailure(503, "GRITGRID_AI_API_URL is not configured").kind, "config")
+  // Regression (2026-12-22 production): upstream backend 503 config errors
+  // pass through the proxy unchanged and were misreported as a Workbench
+  // server problem even though every Workbench env name was present.
+  const backendConfig = classifyBackendFailure(503, "API principal token configuration is invalid")
+  assert.equal(backendConfig.kind, "backend-config")
+  assert.match(backendConfig.message, /API_PRINCIPAL_TOKENS/)
+  assert.match(backendConfig.message, /Workbench environment variables cannot fix this/)
+  assert.equal(
+    classifyBackendFailure(503, "API authentication is not configured").kind,
+    "backend-config",
+  )
+  const urlConfig = classifyBackendFailure(
+    503,
+    "GRITGRID_AI_API_URL is not configured or is invalid",
+  )
+  assert.equal(urlConfig.kind, "config")
+  assert.match(urlConfig.message, /GRITGRID_AI_API_URL/)
+  assert.match(urlConfig.message, /not the backend/)
+  const approverConfig = classifyBackendFailure(
+    503,
+    "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
+  )
+  assert.equal(approverConfig.kind, "config")
+  assert.match(approverConfig.message, /GRITGRID_AI_APPROVER_TOKEN/)
   assert.equal(classifyBackendFailure(404).kind, "contract")
   assert.equal(classifyBackendFailure(504).kind, "timeout")
   assert.equal(classifyBackendFailure(502, "AI Workforce backend is unavailable").kind, "unreachable")
