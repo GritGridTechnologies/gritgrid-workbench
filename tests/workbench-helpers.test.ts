@@ -1,0 +1,181 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import {
+  canDecideApproval,
+  canMutate,
+  classifyBackendFailure,
+  isApprovalDecisionRequest,
+  normalizeBackendBaseUrl,
+  proxyAuthRoles,
+  safeNextPath,
+  selectBackendTokenKind,
+} from "../lib/workbench-helpers.ts"
+
+test("safeNextPath accepts internal paths only", () => {
+  assert.equal(safeNextPath("/"), "/")
+  assert.equal(safeNextPath("/tasks/42?x=1"), "/tasks/42?x=1")
+  for (const bad of [null, undefined, "", "https://evil.example", "//evil.example", "/\\evil", "javascript:alert(1)", "/\n/evil"]) {
+    assert.equal(safeNextPath(bad), "/", String(bad))
+  }
+})
+
+test("mutation and approval-decision roles (B3: OWNER-only decisions)", () => {
+  assert.equal(canMutate("OWNER"), true)
+  assert.equal(canMutate("MANAGER"), true)
+  assert.equal(canMutate("EMPLOYEE"), false)
+  assert.equal(canMutate(null), false)
+  assert.equal(canDecideApproval("OWNER"), true)
+  assert.equal(canDecideApproval("MANAGER"), false)
+  assert.equal(canDecideApproval("EMPLOYEE"), false)
+  assert.equal(canDecideApproval(undefined), false)
+})
+
+test("approver token is selected only for exact decision POST routes", () => {
+  assert.equal(selectBackendTokenKind("POST", "approvals/12/approve"), "approver")
+  assert.equal(selectBackendTokenKind("POST", "approvals/12/reject"), "approver")
+  const general: Array<[string, string]> = [
+    ["GET", "approvals/12/approve"],
+    ["PUT", "approvals/12/approve"],
+    ["DELETE", "approvals/12/reject"],
+    ["POST", "approvals"],
+    ["POST", "approvals/12"],
+    ["POST", "approvals/12/approve/"],
+    ["POST", "approvals/12/approve/extra"],
+    ["POST", "approvals/12/approve?x=1"],
+    ["POST", "approvals/abc/approve"],
+    ["POST", "approvals%2F12%2Fapprove"],
+    ["POST", "tasks/12/approve"],
+    ["POST", "health"],
+  ]
+  for (const [method, path] of general) {
+    assert.equal(isApprovalDecisionRequest(method, path), false, `${method} ${path}`)
+    assert.equal(selectBackendTokenKind(method, path), "general", `${method} ${path}`)
+  }
+})
+
+test("backend base URL normalisation", () => {
+  assert.equal(normalizeBackendBaseUrl("http://127.0.0.1:8000"), "http://127.0.0.1:8000")
+  assert.equal(normalizeBackendBaseUrl("https://api.example.com/"), "https://api.example.com")
+  assert.equal(normalizeBackendBaseUrl("https://api.example.com/api"), "https://api.example.com")
+  assert.equal(normalizeBackendBaseUrl("https://api.example.com/api///"), "https://api.example.com")
+  assert.equal(normalizeBackendBaseUrl(" https://api.example.com/base/ "), "https://api.example.com/base")
+  for (const bad of [null, undefined, "", "not a url", "ftp://x.example", "https://user:pass@x.example", "https://x.example/?q=1"]) {
+    assert.equal(normalizeBackendBaseUrl(bad), null, String(bad))
+  }
+})
+
+test("failure classification never labels auth/config/contract as downtime", () => {
+  assert.equal(classifyBackendFailure(401).kind, "session")
+  assert.equal(classifyBackendFailure(403).kind, "forbidden")
+  assert.equal(
+    classifyBackendFailure(502, "AI backend authentication failed; check GRITGRID_AI_API_TOKEN").kind,
+    "backend-auth",
+  )
+  assert.equal(classifyBackendFailure(503, "GRITGRID_AI_API_URL is not configured").kind, "config")
+  assert.equal(classifyBackendFailure(404).kind, "contract")
+  assert.equal(classifyBackendFailure(504).kind, "timeout")
+  assert.equal(classifyBackendFailure(502, "AI Workforce backend is unavailable").kind, "unreachable")
+  assert.equal(classifyBackendFailure(503, "AI Workforce backend is unavailable").kind, "unreachable")
+  assert.equal(classifyBackendFailure(500).kind, "server")
+  assert.match(classifyBackendFailure(502, "authentication failed").message, /not downtime/)
+})
+
+import { readFileSync } from "node:fs"
+import { BackendConfigError, proxyAiRequest } from "../lib/ai/client.ts"
+
+test("B4 contract: caller uses /workforce/status, never /workforce/metrics", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8")
+  const client = read("../lib/ai/client.ts")
+  const route = read("../app/api/ai/[...path]/route.ts")
+  const dashboard = read("../components/workbench/workforce-dashboard.tsx")
+  const allowlist = read("../lib/ceo-centre.ts")
+  assert.match(client, /getWorkforceStatus: \(\) => request<WorkforceStatus>\("\/workforce\/status"\)/)
+  for (const source of [client, route, dashboard]) {
+    assert.doesNotMatch(source, /request<[^>]*>\("\/workforce\/metrics"\)|workforce\\\/metrics|getWorkforceMetrics/)
+  }
+  assert.match(allowlist, /workforce\\\/status/)
+  assert.match(route, /isAllowedAiPath\(path\)/)
+})
+
+test("B3 proxy: missing approver token fails closed, never forwards or falls back", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "http://127.0.0.1:9"
+  process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  let fetchCalls = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => { fetchCalls += 1; return new Response("{}") }) as typeof fetch
+  try {
+    await assert.rejects(
+      proxyAiRequest("/approvals/1/approve", { method: "POST" }, "approver"),
+      (error: unknown) => error instanceof BackendConfigError
+        && !String((error as Error).message).includes("general-dummy"),
+    )
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("B3 proxy: approver token only on decision kind, general token otherwise, no leakage", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "http://127.0.0.1:9"
+  process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+  process.env.GRITGRID_AI_APPROVER_TOKEN = "approver-dummy"
+  const seen: string[] = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    seen.push(new Headers(init?.headers).get("Authorization") ?? "")
+    return new Response("{}", { status: 200 })
+  }) as typeof fetch
+  try {
+    await proxyAiRequest("/approvals/1/approve", { method: "POST" }, selectBackendTokenKind("POST", "approvals/1/approve"))
+    await proxyAiRequest("/tasks", { method: "POST" }, selectBackendTokenKind("POST", "tasks"))
+    await proxyAiRequest("/approvals", {}, selectBackendTokenKind("GET", "approvals"))
+    assert.deepEqual(seen, ["Bearer approver-dummy", "Bearer general-dummy", "Bearer general-dummy"])
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("browser code never reads backend tokens", () => {
+  const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
+  const browserSection = client.slice(0, client.indexOf("export async function proxyAiRequest"))
+  assert.doesNotMatch(browserSection, /GRITGRID_AI_(API|APPROVER)_TOKEN/)
+  assert.doesNotMatch(client, /NEXT_PUBLIC_.*TOKEN/)
+})
+
+test("B3 proxy route: OWNER-only decision guard runs before upstream, query rejected", () => {
+  const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
+  assert.match(route, /proxyAuthRoles\(request\.method, path\)/)
+  assert.match(route, /await requireRole\(authRoles\)/)
+  assert.doesNotMatch(route, /request\.method !== "GET"/)
+  assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
+  assert.match(route, /decision && request\.nextUrl\.search/)
+  assert.match(route, /selectBackendTokenKind\(request\.method, path\)/)
+})
+
+test("P1: protected GETs require a session; only health is public", () => {
+  assert.equal(proxyAuthRoles("GET", "health"), null)
+  for (const path of ["agents", "agents/ceo", "tasks", "tasks/1", "approvals", "artifacts", "artifacts/abc", "events", "runs", "memory", "memory/1", "providers", "workforce/status"]) {
+    assert.deepEqual(proxyAuthRoles("GET", path), ["OWNER", "MANAGER", "EMPLOYEE"], path)
+  }
+  // Near-miss health variants are not public.
+  for (const path of ["health/extra", "Health", "health "]) {
+    assert.notEqual(proxyAuthRoles("GET", path), null, path)
+  }
+  // Mutations and decisions keep their stricter policies, health included.
+  assert.deepEqual(proxyAuthRoles("POST", "health"), ["OWNER", "MANAGER"])
+  assert.deepEqual(proxyAuthRoles("POST", "tasks"), ["OWNER", "MANAGER"])
+  assert.deepEqual(proxyAuthRoles("DELETE", "tasks/1"), ["OWNER", "MANAGER"])
+  assert.deepEqual(proxyAuthRoles("POST", "approvals/1/approve"), ["OWNER"])
+  assert.deepEqual(proxyAuthRoles("get", "tasks"), ["OWNER", "MANAGER", "EMPLOYEE"])
+})
+
+test("P1: auth guard runs before upstream proxying in route source", () => {
+  const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
+  assert.ok(route.indexOf("proxyAuthRoles") < route.indexOf("proxyAiRequest("))
+  assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
+})

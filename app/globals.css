@@ -508,3 +508,6 @@
   .artifactGrid, .providerGrid { grid-template-columns: 1fr; }
   .taskDetail { top: 82px; right: 17px; }
 }
+
+/* W6 CEO control centre */
+.modeToggle { display: flex; gap: 8px; margin: 12px 0 4px; }
