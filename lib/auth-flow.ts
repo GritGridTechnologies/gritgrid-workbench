@@ -148,3 +148,28 @@ export function originAllowed(headers: { get(name: string): string | null }): bo
     return false
   }
 }
+
+export const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000
+
+/** Permanent-password policy for the forced first-login reset. */
+export function validateNewPassword(password: string): string | null {
+  if (password.length < 12 || Buffer.byteLength(password, "utf8") > 72)
+    return "New password must be 12-72 characters."
+  return null
+}
+
+export type PasswordResetState = {
+  expiresAtMs: number
+  used: boolean
+  mustChangePassword: boolean
+  status: string
+}
+
+/** Pure gate for consuming a forced-reset challenge. */
+export function passwordResetRejection(state: PasswordResetState, nowMs: number = Date.now()): string | null {
+  if (state.used) return "This password-change link was already used. Sign in again."
+  if (state.expiresAtMs <= nowMs) return "This password-change step expired. Sign in again."
+  if (!state.mustChangePassword || state.status !== "Active")
+    return "Password change is not required for this account. Sign in again."
+  return null
+}

@@ -60,11 +60,28 @@ failures are logged as structured events (kind/reason only — never API keys,
 OTPs, tokens, recipients, or bodies) and surfaced to the caller. Secret-bearing
 mail is not queued in the database (no live secrets at rest).
 
-Owner accounts are seeded from env only (idempotent, unique password per
-owner, rotate anything ever shared in chat):
+Owner provisioning is insert-only and idempotent. The existing owner
+account is preserved exactly: reruns never reset/overwrite any existing
+account's password, role, or status, never promote, and never silently
+rotate credentials — an existing email is a safe conflict/skip requiring
+a separate explicit recovery procedure. Each NEW owner account (emails
+from env only, never committed) gets a separate cryptographically random
+temporary password generated during the seed, stored only as a bcrypt
+hash with `must_change_password = TRUE`. At first login (temporary
+password + emailed OTP) no session is issued until the owner sets their
+own permanent password (12-72 chars, different from the temporary one);
+the temporary password then stops working.
+
+Secure one-time handoff — run ONLY in an owner-controlled local terminal
+(never CI or a logged/shared shell). Temporary passwords for newly
+created accounts print once to that terminal; hand each to its owner
+privately and clear the scrollback. Reruns print no passwords.
 
 ```bash
-DATABASE_URL=... OWNER_SEED_EMAILS="a@example.com,b@example.com" \
-OWNER_SEED_PASSWORD_1=... OWNER_SEED_PASSWORD_2=... \
+DATABASE_URL=<redacted> \
+OWNER_SEED_EMAILS="owner-a@example.com,owner-b@example.com" \
 node scripts/seed-owners.mjs
 ```
+
+Do not run the production seed until seed-safety/migration blockers are
+reviewed and the owner-approved secure procedure is ready.

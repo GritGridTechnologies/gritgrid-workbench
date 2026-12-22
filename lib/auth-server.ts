@@ -9,7 +9,8 @@ import type { AuthSession, AuthUser } from "./auth-types"
 import {
   canLogin, generateOtp, hashOtp, otpMatches, sanitizeDisplayName, signApprovalToken,
   verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
-  OTP_RESEND_COOLDOWN_MS, type AccountStatus,
+  OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
+  validateNewPassword, type AccountStatus,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 
@@ -43,11 +44,23 @@ export function ensureAuthSchema() {
         password_hash TEXT NOT NULL,
         role TEXT NOT NULL CHECK (role IN ('OWNER', 'MANAGER', 'EMPLOYEE')),
         status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected')),
+        must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         last_login_at TIMESTAMPTZ
       )`
       await sql`CREATE UNIQUE INDEX IF NOT EXISTS workbench_users_email_lower_idx ON workbench_users (LOWER(email))`
+      // Forced first-login password change for provisioned owners.
+      // Existing rows default FALSE, so the current owner is untouched.
+      await sql`ALTER TABLE workbench_users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE`
+      await sql`CREATE TABLE IF NOT EXISTS workbench_password_resets (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )`
       await sql`CREATE TABLE IF NOT EXISTS workbench_sessions (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
@@ -157,7 +170,7 @@ async function issueSession(row: UserRow) {
 async function findUserByEmail(email: string) {
   await ensureAuthSchema()
   const sql = database()
-  const rows = (await sql`SELECT id, name, email, password_hash, role, status FROM workbench_users WHERE LOWER(email) = LOWER(${email.trim()}) LIMIT 1`) as Array<UserRow & { password_hash: string }>
+  const rows = (await sql`SELECT id, name, email, password_hash, role, status, must_change_password FROM workbench_users WHERE LOWER(email) = LOWER(${email.trim()}) LIMIT 1`) as Array<UserRow & { password_hash: string; must_change_password: boolean }>
   return rows[0] ?? null
 }
 
@@ -241,7 +254,7 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
     WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)}
       AND o.consumed_at IS NULL AND o.expires_at > NOW() AND o.attempts < ${OTP_MAX_ATTEMPTS}
       AND u.status = 'Active'
-    RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email, u.role, u.status`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string; role: Role; status: AccountStatus }>
+    RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email, u.role, u.status, u.must_change_password`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string; role: Role; status: AccountStatus; must_change_password: boolean }>
   const row = rows[0]
   if (!row) throw new Error("Invalid or expired code. Sign in again.")
   if (!otpMatches(row.id, code.trim(), row.code_hash, secret)) {
@@ -250,6 +263,14 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
   // Single-use claim: exactly one concurrent correct code can consume.
   const consumed = (await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${row.id} AND consumed_at IS NULL RETURNING id`) as unknown[]
   if (consumed.length === 0) throw new Error("This code was already used. Sign in again.")
+  if (row.must_change_password) {
+    // Forced reset: no session until the owner replaces the temporary
+    // password. Single-use, short-lived reset challenge (hash at rest).
+    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND used_at IS NULL`
+    const resetToken = randomBytes(32).toString("base64url")
+    await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, expires_at) VALUES (${randomUUID()}, ${row.user_id}, ${hashToken(resetToken)}, ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+    return { passwordChangeRequired: true as const, resetChallenge: resetToken }
+  }
   const session = await issueSession({ id: row.user_id, name: row.name, email: row.email, role: row.role, status: row.status })
   const msg = emailMessages.loginNotification(new Date().toISOString())
   void sendEmail("login-notification", row.email, msg.subject, msg.text)
@@ -347,7 +368,7 @@ export async function getSession(): Promise<AuthSession | null> {
   if (!token) return null
   await ensureAuthSchema()
   const sql = database()
-  const rows = (await sql`SELECT u.id, u.name, u.email, u.role, u.status, s.expires_at FROM workbench_sessions s JOIN workbench_users u ON u.id = s.user_id WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > NOW() AND u.status = 'Active' LIMIT 1`) as Array<UserRow & { expires_at: string }>
+  const rows = (await sql`SELECT u.id, u.name, u.email, u.role, u.status, s.expires_at FROM workbench_sessions s JOIN workbench_users u ON u.id = s.user_id WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > NOW() AND u.status = 'Active' AND u.must_change_password = FALSE LIMIT 1`) as Array<UserRow & { expires_at: string }>
   const row = rows[0]
   if (!row) {
     const cookieStore = await cookies()
@@ -389,6 +410,47 @@ export class AuthError extends Error {
 
 export async function hashPassword(password: string) {
   return bcrypt.hash(password, 12)
+}
+
+/**
+ * Complete the forced first-login reset. Consumes the single-use reset
+ * challenge atomically, replaces the temporary password hash (so the
+ * temporary password can never be used again), clears the flag, and
+ * invalidates sessions/OTPs. No session is issued: sign in normally
+ * with the new permanent password + emailed code.
+ */
+export async function changePasswordWithResetToken(resetToken: string, newPassword: string) {
+  const policyError = validateNewPassword(newPassword)
+  if (policyError) throw new Error(policyError)
+  await ensureAuthSchema()
+  const sql = database()
+  const rows = (await sql`SELECT r.id, r.user_id, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status
+    FROM workbench_password_resets r JOIN workbench_users u ON u.id = r.user_id
+    WHERE r.token_hash = ${hashToken(resetToken)} LIMIT 1`) as Array<{
+    id: string; user_id: string; expires_at: string; used_at: string | null
+    password_hash: string; must_change_password: boolean; status: AccountStatus
+  }>
+  const row = rows[0]
+  if (!row) throw new Error("This password-change step expired. Sign in again.")
+  const rejection = passwordResetRejection({
+    expiresAtMs: new Date(row.expires_at).getTime(),
+    used: row.used_at !== null,
+    mustChangePassword: row.must_change_password,
+    status: row.status,
+  })
+  if (rejection) throw new Error(rejection)
+  if (await bcrypt.compare(newPassword, row.password_hash))
+    throw new Error("Choose a password different from the temporary password.")
+  const claimed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${row.id} AND used_at IS NULL AND expires_at > NOW() RETURNING id`) as unknown[]
+  if (claimed.length === 0) throw new Error("This password-change step was already used. Sign in again.")
+  const passwordHash = await hashPassword(newPassword)
+  const updated = (await sql`UPDATE workbench_users SET password_hash = ${passwordHash}, must_change_password = FALSE, updated_at = NOW()
+    WHERE id = ${row.user_id} AND must_change_password = TRUE AND status = 'Active' RETURNING id`) as unknown[]
+  if (updated.length === 0) throw new Error("Password change is not required for this account. Sign in again.")
+  await sql`DELETE FROM workbench_sessions WHERE user_id = ${row.user_id}`
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.user_id} AND consumed_at IS NULL`
+  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND used_at IS NULL`
+  return { passwordChanged: true as const }
 }
 
 export async function createOwner(name: string, email: string, password: string) {

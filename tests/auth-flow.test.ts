@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   canLogin, clientIp, generateOtp, hashOtp, originAllowed, otpMatches, otpRejection,
-  rateLimited, sanitizeDisplayName, signApprovalToken, validateSignup,
+  passwordResetRejection, rateLimited, sanitizeDisplayName, signApprovalToken, validateNewPassword, validateSignup,
   verifyApprovalToken, SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS,
 } from "../lib/auth-flow.ts"
 
@@ -84,4 +84,19 @@ test("sanitizeDisplayName strips newline/header injection; origin check", () => 
 test("passwords over bcrypt 72-byte limit are rejected", () => {
   assert.ok(validateSignup("A", "a@example.com", "x".repeat(73)))
   assert.equal(validateSignup("A", "a@example.com", "x".repeat(72)), null)
+})
+
+test("forced reset: policy and challenge gates", () => {
+  const now = Date.now()
+  const live = { expiresAtMs: now + 60_000, used: false, mustChangePassword: true, status: "Active" }
+  assert.equal(passwordResetRejection(live, now), null)
+  assert.match(passwordResetRejection({ ...live, used: true }, now)!, /already used/)
+  assert.match(passwordResetRejection({ ...live, expiresAtMs: now - 1 }, now)!, /expired/)
+  // After the change the flag is cleared: the same challenge (and the
+  // temporary password behind it) can never drive another reset/login.
+  assert.match(passwordResetRejection({ ...live, mustChangePassword: false }, now)!, /not required/)
+  assert.match(passwordResetRejection({ ...live, status: "Disabled" }, now)!, /not required/)
+  assert.equal(validateNewPassword("a-permanent-password"), null)
+  assert.ok(validateNewPassword("short"))
+  assert.ok(validateNewPassword("x".repeat(73)))
 })

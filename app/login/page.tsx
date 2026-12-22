@@ -16,7 +16,7 @@ function statusOf(error: unknown): number | null {
 
 function LoginForm() {
   const router = useRouter()
-  const { user, loading, login, verifyOtp, resendOtp } = useAuth()
+  const { user, loading, login, verifyOtp, resendOtp, changePassword } = useAuth()
   const nextPath = safeNextPath(useSearchParams().get("next"))
   const [email, setEmail] = React.useState("")
   const [password, setPassword] = React.useState("")
@@ -27,6 +27,8 @@ function LoginForm() {
   const [challenge, setChallenge] = React.useState<string | null>(null)
   const [code, setCode] = React.useState("")
   const [notice, setNotice] = React.useState<string | null>(null)
+  const [resetChallenge, setResetChallenge] = React.useState<string | null>(null)
+  const [newPassword, setNewPassword] = React.useState("")
   const validation = validateLogin(email, password, attempted)
 
   React.useEffect(() => {
@@ -36,13 +38,22 @@ function LoginForm() {
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setAttempted(true)
-    if (busy || (challenge ? code.length !== 6 : !validation.canSubmit)) return
+    if (busy || (resetChallenge ? newPassword.length < 12 : challenge ? code.length !== 6 : !validation.canSubmit)) return
     setBusy(true)
     setError(null)
     try {
-      if (challenge) {
-        await verifyOtp(challenge, code)
-        router.replace(nextPath)
+      if (resetChallenge) {
+        await changePassword(resetChallenge, newPassword)
+        setResetChallenge(null); setChallenge(null); setCode(""); setPassword(""); setNewPassword("")
+        setNotice("Password changed. Sign in with your new password.")
+      } else if (challenge) {
+        const result = await verifyOtp(challenge, code)
+        if ("passwordChangeRequired" in result) {
+          setResetChallenge(result.resetChallenge)
+          setNotice("Set your permanent password to finish. The temporary password will stop working.")
+        } else {
+          router.replace(nextPath)
+        }
       } else {
         const result = await login(email.trim(), password)
         setChallenge(result.challenge)
@@ -69,7 +80,14 @@ function LoginForm() {
         {error && <div className="loginError" role="alert">{error}</div>}
         {notice && <p className="loginIntro" role="status">{notice}</p>}
         <form onSubmit={submit} className="loginForm" noValidate>
-          {!challenge ? (
+          {resetChallenge ? (
+            <div className="loginField">
+              <label htmlFor="login-new-password">New permanent password</label>
+              <input id="login-new-password" name="new-password" type="password" autoComplete="new-password" autoFocus required minLength={12} maxLength={72}
+                value={newPassword} onChange={(event) => setNewPassword(event.target.value)} />
+              <p className="loginFieldError">At least 12 characters, different from the temporary password.</p>
+            </div>
+          ) : !challenge ? (
             <>
               <div className="loginField">
                 <label htmlFor="login-email">Email</label>
@@ -108,12 +126,12 @@ function LoginForm() {
             </div>
           )}
           <button type="submit" className="primaryButton loginButton"
-            disabled={busy || (challenge ? code.length !== 6 : !validation.canSubmit)}>
+            disabled={busy || (resetChallenge ? newPassword.length < 12 : challenge ? code.length !== 6 : !validation.canSubmit)}>
             {busy ? <LoaderCircle className="size-4 spin" aria-hidden="true" /> : <ArrowRight className="size-4" aria-hidden="true" />}
-            {busy ? "Please wait" : challenge ? "Verify code" : "Sign in"}
+            {busy ? "Please wait" : resetChallenge ? "Set password" : challenge ? "Verify code" : "Sign in"}
           </button>
         </form>
-        {challenge && (
+        {challenge && !resetChallenge && (
           <button type="button" className="loginIntro" onClick={async () => {
             setError(null)
             try { await resendOtp(challenge); setNotice("A new code was emailed.") }

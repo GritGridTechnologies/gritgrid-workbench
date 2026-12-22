@@ -164,7 +164,7 @@ test("login page has labels, password toggle, disabled submit, title", () => {
   assert.match(page, /htmlFor="login-password"/)
   assert.match(page, /aria-pressed=\{showPassword\}/)
   assert.match(page, /Show password/)
-  assert.match(page, /disabled=\{busy \|\| \(challenge \? code\.length !== 6 : !validation\.canSubmit\)\}/)
+  assert.match(page, /disabled=\{busy \|\| \(resetChallenge \? newPassword\.length < 12 : challenge \? code\.length !== 6 : !validation\.canSubmit\)\}/)
   assert.match(page, /verifyOtp/)
   assert.match(page, /href="\/signup"/)
   assert.match(page, /aria-describedby/)
