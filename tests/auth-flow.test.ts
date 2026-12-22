@@ -3,7 +3,7 @@ import test from "node:test"
 import {
   canLogin, clientIp, generateOtp, hashOtp, originAllowed, otpMatches, otpRejection,
   passwordResetRejection, rateLimited, sanitizeDisplayName, signApprovalToken, validateNewPassword, validateSignup,
-  verifyApprovalToken, SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS,
+  verifyApprovalToken, SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS, otpPurposeEligible, isOtpPurpose,
 } from "../lib/auth-flow.ts"
 
 const secret = "test-secret-not-a-real-credential"
@@ -26,6 +26,7 @@ test("only Active accounts can log in", () => {
   assert.equal(canLogin("Pending"), false)
   assert.equal(canLogin("Rejected"), false)
   assert.equal(canLogin("Disabled"), false)
+  assert.equal(canLogin("Unverified"), false)
 })
 
 test("OTP is 6 digits, hashed, and matches only the right code/challenge", () => {
@@ -111,4 +112,16 @@ test("forced reset: policy and challenge gates", () => {
   assert.equal(validateNewPassword("a-permanent-password"), null)
   assert.ok(validateNewPassword("short"))
   assert.ok(validateNewPassword("x".repeat(73)))
+})
+
+test("OTP purpose eligibility: signup verify only Unverified, login only Active", () => {
+  assert.equal(otpPurposeEligible("SIGNUP_VERIFY", "Unverified"), true)
+  assert.equal(otpPurposeEligible("SIGNUP_VERIFY", "Pending"), false)
+  assert.equal(otpPurposeEligible("SIGNUP_VERIFY", "Active"), false)
+  assert.equal(otpPurposeEligible("LOGIN", "Active"), true)
+  assert.equal(otpPurposeEligible("LOGIN", "Unverified"), false)
+  assert.equal(otpPurposeEligible("LOGIN", "Pending"), false)
+  assert.equal(isOtpPurpose("SIGNUP_VERIFY"), true)
+  assert.equal(isOtpPurpose("FORGOT_PASSWORD"), false)
+  assert.match(SIGNUP_GENERIC_MESSAGE, /pending owner approval/)
 })

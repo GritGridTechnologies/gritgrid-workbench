@@ -18,6 +18,7 @@ export type EmailKind =
   | "otp"
   | "login-notification"
   | "password-reset"
+  | "signup-otp"
 
 export type EmailResult = { sent: boolean; reason?: string }
 
@@ -101,6 +102,12 @@ export const emailMessages = {
     return {
       subject: "Your GritGrid Workbench sign-in code",
       text: `Your one-time sign-in code is ${code}. It expires in 10 minutes. If you did not try to sign in, ignore this email and tell the owner.`,
+    }
+  },
+  signupOtp(code: string) {
+    return {
+      subject: "Verify your GritGrid Workbench email",
+      text: `Your one-time email verification code is ${code}. It expires in 10 minutes. After verification your account stays pending owner approval; you cannot access the dashboard until approved. If you did not sign up, ignore this email.`,
     }
   },
   passwordReset(link: string) {

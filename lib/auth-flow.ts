@@ -2,10 +2,23 @@ import { createHmac, randomInt, timingSafeEqual } from "node:crypto"
 
 /** Pure, unit-testable helpers for sign-up approval + email OTP. No secrets here. */
 
-export type AccountStatus = "Active" | "Pending" | "Rejected" | "Disabled"
+/** Unverified = signed up, email OTP not yet verified (not eligible for
+ *  approval). Pending = PENDING_APPROVAL after email verification. */
+export type AccountStatus = "Active" | "Pending" | "Rejected" | "Disabled" | "Unverified"
 
 export const SIGNUP_GENERIC_MESSAGE =
-  "If this email can be registered, your request is now pending owner approval. You will be emailed once a decision is made."
+  "If this email can be registered, a verification code has been emailed. Enter it to verify your email; your account then stays pending owner approval and cannot access the dashboard until approved."
+export const SIGNUP_VERIFIED_MESSAGE =
+  "Email verified. Your account is now pending owner approval. You cannot access the dashboard until an owner approves it; you will be emailed once a decision is made, then sign in with the password you chose."
+
+/** Persisted OTP purpose discriminator (migration 0003). */
+export type OtpPurpose = "LOGIN" | "SIGNUP_VERIFY"
+export function isOtpPurpose(v: unknown): v is OtpPurpose { return v === "LOGIN" || v === "SIGNUP_VERIFY" }
+/** Account state required to consume an OTP of each purpose, re-checked
+ *  at consumption so state changes after issuance cannot cross purposes. */
+export function otpPurposeEligible(purpose: OtpPurpose, status: string): boolean {
+  return purpose === "LOGIN" ? status === "Active" : status === "Unverified"
+}
 
 export function canLogin(status: string): boolean {
   return status === "Active"

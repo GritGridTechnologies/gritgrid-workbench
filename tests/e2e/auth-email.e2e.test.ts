@@ -84,7 +84,7 @@ async function userRow(email: string) {
 before(async () => {
   db = new PGlite()
   ;(globalThis as any).__e2eDb = db
-  for (const name of ["0001_auth_schema", "0002_password_reset_purpose"]) {
+  for (const name of ["0001_auth_schema", "0002_password_reset_purpose", "0003_signup_email_verification"]) {
     await db.exec(
       readFileSync(new URL(`../../db/migrations/${name}.sql`, import.meta.url), "utf8"),
     )
@@ -146,21 +146,42 @@ test("seeded owner: insert-only provisioning preserves existing owner, new owner
   assert.equal(seeded.must_change_password, true)
 })
 
-test("sign-up creates Pending user, emails owner signed approve/reject links, cannot log in yet", async () => {
-  await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
-  const row = await userRow("employee@example.test")
-  assert.equal(row.status, "Pending")
+test("sign-up: chosen password hashed, Unverified, OTP verify -> Pending, owner notified only then", async () => {
+  cookieJar.clear()
+  const ownerBefore = emailsTo("owner@example.test").length
+  const { challenge } = await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
+  let row = await userRow("employee@example.test")
+  assert.equal(row.status, "Unverified")
   assert.equal(row.role, "EMPLOYEE")
+  assert.notEqual(row.password_hash, "employee-password-1")
+  assert.equal(await bcrypt.compare("employee-password-1", row.password_hash), true)
+  assert.equal(emailsTo("owner@example.test").length, ownerBefore, "owner not notified before email verification")
+  assert.match(lastEmailTo("employee@example.test")!.subject, /verify/i)
+  // No login/session/protected access while unverified; not in approval queue.
+  await assert.rejects(auth.beginLogin("employee@example.test", "employee-password-1"), /Invalid email or password/)
+  assert.equal(await auth.getSession(), null)
+  assert.ok(!(await auth.listPendingUsers()).some((u: any) => u.email === "employee@example.test"))
+  // Cross-purpose: signup OTP cannot be consumed as login OTP and vice versa.
+  const code = otpFromEmail("employee@example.test")
+  await assert.rejects(auth.verifyOtpAndLogin(challenge, code), /Invalid or expired code/)
+  const wrong = code === "000000" ? "000001" : "000000"
+  await assert.rejects(auth.verifySignupOtp(challenge, wrong), /Invalid code/)
+  await assert.rejects(auth.resendSignupOtp(challenge), /wait a minute/)
+  const verified = await auth.verifySignupOtp(challenge, code)
+  assert.equal(verified.status, "Pending")
+  row = await userRow("employee@example.test")
+  assert.equal(row.status, "Pending")
+  assert.equal(cookieJar.has("gg_session"), false, "no session issued at verification")
+  assert.equal(await auth.getSession(), null)
+  await assert.rejects(auth.verifySignupOtp(challenge, code), /Invalid or expired code/, "OTP single-use")
   const mail = lastEmailTo("owner@example.test")
   assert.match(mail!.subject, /approval request/i)
-  approvalTokensFromEmail() // both links present
-  await assert.rejects(
-    auth.beginLogin("employee@example.test", "employee-password-1"),
-    /Invalid email or password/,
-  )
-  // Duplicate sign-up stays generic: no second row, no second owner email.
+  approvalTokensFromEmail()
+  // Pending still cannot log in; duplicate sign-up generic, no second owner email.
+  await assert.rejects(auth.beginLogin("employee@example.test", "employee-password-1"), /Invalid email or password/)
   const beforeCount = emailsTo("owner@example.test").length
-  await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
+  const dup = await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
+  assert.ok(dup.challenge)
   assert.equal(emailsTo("owner@example.test").length, beforeCount)
   const { rows } = await db.query(
     "SELECT count(*)::int AS n FROM workbench_users WHERE email = 'employee@example.test'",
@@ -198,7 +219,8 @@ test("approved user logs in with password + emailed OTP; wrong/replayed codes fa
 })
 
 test("rejection journey: signed reject link rejects, sends rejection email, login stays generic", async () => {
-  await auth.signUp("Rejected Person", "rejected@example.test", "rejected-password-1")
+  const rej = await auth.signUp("Rejected Person", "rejected@example.test", "rejected-password-1")
+  await auth.verifySignupOtp(rej.challenge, otpFromEmail("rejected@example.test"))
   const { reject } = approvalTokensFromEmail()
   const result = await auth.decideByToken(reject)
   assert.equal(result.status, "Rejected")
@@ -317,4 +339,37 @@ test("forgot password: purpose persisted, cross-purpose and state-change rejecte
     /already used|not required/,
   )
   await assert.rejects(auth.beginLogin("employee@example.test", "employee-password-1"), /Invalid email/)
+})
+
+test("unverified matrix: expired OTP, attempts cap, duplicate re-issue, forgot ineligible, owner queue denial", async () => {
+  const a = await auth.signUp("Unverified A", "unverified-a@example.test", "unverified-password-1")
+  const codeA = otpFromEmail("unverified-a@example.test")
+  await db.query("UPDATE workbench_login_otps SET expires_at = NOW() - interval '1 minute' WHERE purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL")
+  await assert.rejects(auth.verifySignupOtp(a.challenge, codeA), /Invalid or expired code/)
+  assert.equal((await userRow("unverified-a@example.test")).status, "Unverified")
+  // Duplicate signup while Unverified re-issues a fresh OTP to the mailbox.
+  const b = await auth.signUp("Unverified A", "unverified-a@example.test", "unverified-password-1")
+  const codeB = otpFromEmail("unverified-a@example.test")
+  const wrong = codeB === "000000" ? "000001" : "000000"
+  for (let i = 0; i < 5; i++) await assert.rejects(auth.verifySignupOtp(b.challenge, wrong), /Invalid code|Invalid or expired/)
+  await assert.rejects(auth.verifySignupOtp(b.challenge, codeB), /Invalid or expired code/, "attempts cap blocks even correct code")
+  // Forgot-password never emails Unverified/Pending/Rejected accounts.
+  const before = sentEmails.length
+  await auth.requestPasswordReset("unverified-a@example.test")
+  await auth.requestPasswordReset("rejected@example.test")
+  assert.equal(sentEmails.length, before)
+  // Unauthorized owner actions: no session and EMPLOYEE session both denied.
+  cookieJar.clear()
+  await assert.rejects(auth.requireRole(["OWNER"]), /Authentication required/)
+  const login = await auth.beginLogin("employee@example.test", "employee-password-2")
+  await auth.verifyOtpAndLogin(login.challenge, otpFromEmail("employee@example.test"))
+  await assert.rejects(auth.requireRole(["OWNER"]), /not authorized/)
+  assert.equal((await auth.getSession())?.user.role, "EMPLOYEE")
+})
+
+test("DB rate limit primitive trips at limit", async () => {
+  const key = `e2e-rate-${randomUUID()}`
+  assert.equal(await auth.dbRateLimited(key, 2, 3600), false)
+  assert.equal(await auth.dbRateLimited(key, 2, 3600), false)
+  assert.equal(await auth.dbRateLimited(key, 2, 3600), true)
 })

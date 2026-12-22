@@ -19,10 +19,11 @@ export async function POST(request: Request) {
       (await dbRateLimited(`signup-email:${email.trim().toLowerCase()}`, 3, 3600))) {
     return NextResponse.json({ detail: SIGNUP_GENERIC_MESSAGE }, { status: 202, headers: noStoreHeaders })
   }
+  let challenge: string | undefined
   try {
-    await signUp(name, email, password)
+    challenge = (await signUp(name, email, password)).challenge
   } catch {
     console.error(JSON.stringify({ event: "workbench-signup-failed" }))
   }
-  return NextResponse.json({ detail: SIGNUP_GENERIC_MESSAGE }, { status: 202, headers: noStoreHeaders })
+  return NextResponse.json({ detail: SIGNUP_GENERIC_MESSAGE, challenge }, { status: 202, headers: noStoreHeaders })
 }

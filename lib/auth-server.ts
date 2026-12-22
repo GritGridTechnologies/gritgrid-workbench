@@ -179,12 +179,12 @@ export async function beginLogin(email: string, password: string) {
   }
   const sql = database()
   // A fresh login invalidates every earlier outstanding challenge (M1).
-  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.id} AND consumed_at IS NULL`
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.id} AND purpose = 'LOGIN' AND consumed_at IS NULL`
   const challengeId = randomUUID()
   const challenge = randomBytes(32).toString("base64url")
   const code = generateOtp()
   const expiresAt = new Date(Date.now() + OTP_TTL_MS)
-  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, expires_at) VALUES (${challengeId}, ${row.id}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, ${expiresAt})`
+  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES (${challengeId}, ${row.id}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, 'LOGIN', ${expiresAt})`
   const msg = emailMessages.otp(code)
   const result = await sendEmail("otp", row.email, msg.subject, msg.text)
   if (!result.sent) {
@@ -205,7 +205,7 @@ export async function resendOtp(challenge: string) {
   // expiry is NOT extended, so resends cannot mint fresh guess batches.
   const claimed = (await sql`UPDATE workbench_login_otps o SET last_sent_at = NOW(), resends = resends + 1
     FROM workbench_users u
-    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)}
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'LOGIN'
       AND o.consumed_at IS NULL AND o.expires_at > NOW() AND u.status = 'Active'
       AND o.resends < ${OTP_MAX_RESENDS}
       AND o.last_sent_at <= NOW() - make_interval(secs => ${OTP_RESEND_COOLDOWN_MS / 1000})
@@ -234,7 +234,7 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
   // guesses cannot exceed the cap because the increment+guard is one UPDATE.
   const rows = (await sql`UPDATE workbench_login_otps o SET attempts = attempts + 1
     FROM workbench_users u
-    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)}
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'LOGIN'
       AND o.consumed_at IS NULL AND o.expires_at > NOW() AND o.attempts < ${OTP_MAX_ATTEMPTS}
       AND u.status = 'Active'
     RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email, u.role, u.status, u.must_change_password`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string; role: Role; status: AccountStatus; must_change_password: boolean }>
@@ -264,20 +264,110 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
   return session
 }
 
-/** Public sign-up: creates a Pending EMPLOYEE; caller returns a generic message. */
-export async function signUp(name: string, email: string, password: string): Promise<void> {
+/**
+ * Public sign-up (owner-confirmed policy): user-chosen password hashed
+ * at creation, account starts Unverified, single-use expiring email
+ * OTP (purpose SIGNUP_VERIFY) must be verified before the account
+ * becomes Pending (PENDING_APPROVAL) and the owner is notified. No
+ * session or protected access at any pre-approval stage. Returns a
+ * challenge token; for non-eligible duplicates a dummy challenge that
+ * can never verify, so responses stay generic (anti-enumeration). A
+ * duplicate Unverified signup re-issues a fresh OTP to that mailbox.
+ */
+export async function signUp(name: string, email: string, password: string): Promise<{ challenge: string }> {
   await verifyAuthSchema()
   const sql = database()
-  // Hash first, always: existing-email and new-email paths do the same
-  // expensive work, and the insert itself is conflict-safe (M3).
   const passwordHash = await hashPassword(password)
   const id = `USR-${randomUUID()}`
   const cleanName = sanitizeDisplayName(name)
+  const cleanEmail = email.trim().toLowerCase()
   const inserted = (await sql`INSERT INTO workbench_users (id, name, email, password_hash, role, status)
-    VALUES (${id}, ${cleanName}, ${email.trim().toLowerCase()}, ${passwordHash}, 'EMPLOYEE', 'Pending')
-    ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`) as unknown[]
-  if (inserted.length === 0) return // already exists; stay generic upstream
-  await notifyOwnerOfSignup({ id, name: cleanName, email: email.trim().toLowerCase() })
+    VALUES (${id}, ${cleanName}, ${cleanEmail}, ${passwordHash}, 'EMPLOYEE', 'Unverified')
+    ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`) as Array<{ id: string }>
+  let userId = inserted[0]?.id
+  if (!userId) {
+    const existing = await findUserByEmail(cleanEmail)
+    if (!existing || existing.status !== "Unverified") {
+      return { challenge: randomBytes(32).toString("base64url") } // dummy, never stored
+    }
+    userId = existing.id
+  }
+  const challenge = await issueSignupOtp(userId, cleanEmail)
+  return { challenge }
+}
+
+async function issueSignupOtp(userId: string, email: string): Promise<string> {
+  const secret = authSecret()
+  if (!secret || !emailConfigured()) {
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: !secret ? "auth-secret-missing-or-weak" : "email-not-configured" }))
+    return randomBytes(32).toString("base64url") // fail closed, generic upstream
+  }
+  const sql = database()
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${userId} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL`
+  const challengeId = randomUUID()
+  const challenge = randomBytes(32).toString("base64url")
+  const code = generateOtp()
+  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at)
+    VALUES (${challengeId}, ${userId}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, 'SIGNUP_VERIFY', ${new Date(Date.now() + OTP_TTL_MS)})`
+  const msg = emailMessages.signupOtp(code)
+  const result = await sendEmail("signup-otp", email, msg.subject, msg.text)
+  if (!result.sent) {
+    await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${challengeId}`
+  }
+  return challenge
+}
+
+/**
+ * Verify signup email OTP: purpose + Unverified state re-checked
+ * atomically, attempts capped, single-use claim. Success transitions
+ * Unverified -> Pending (PENDING_APPROVAL), stamps email_verified_at,
+ * and only then notifies the owner. Issues NO session.
+ */
+export async function verifySignupOtp(challenge: string, code: string) {
+  await verifyAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Invalid or expired code. Sign up again.")
+  const sql = database()
+  const rows = (await sql`UPDATE workbench_login_otps o SET attempts = attempts + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'SIGNUP_VERIFY'
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND o.attempts < ${OTP_MAX_ATTEMPTS}
+      AND u.status = 'Unverified'
+    RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string }>
+  const row = rows[0]
+  if (!row) throw new Error("Invalid or expired code. Sign up again.")
+  if (!otpMatches(row.id, code.trim(), row.code_hash, secret)) {
+    throw new Error("Invalid code. Check the email and try again.")
+  }
+  const consumed = (await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${row.id} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL RETURNING id`) as unknown[]
+  if (consumed.length === 0) throw new Error("This code was already used. Sign up again.")
+  const updated = (await sql`UPDATE workbench_users SET status = 'Pending', email_verified_at = NOW(), updated_at = NOW()
+    WHERE id = ${row.user_id} AND status = 'Unverified' RETURNING id`) as unknown[]
+  if (updated.length === 0) throw new Error("This account is not awaiting email verification.")
+  await notifyOwnerOfSignup({ id: row.user_id, name: row.name, email: row.email })
+  return { emailVerified: true as const, status: "Pending" as const }
+}
+
+export async function resendSignupOtp(challenge: string) {
+  await verifyAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Sign up again to get a new code.")
+  const sql = database()
+  const claimed = (await sql`UPDATE workbench_login_otps o SET last_sent_at = NOW(), resends = resends + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'SIGNUP_VERIFY'
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND u.status = 'Unverified'
+      AND o.resends < ${OTP_MAX_RESENDS}
+      AND o.last_sent_at <= NOW() - make_interval(secs => ${OTP_RESEND_COOLDOWN_MS / 1000})
+    RETURNING o.id, u.email`) as Array<{ id: string; email: string }>
+  const row = claimed[0]
+  if (!row) throw new Error("Please wait a minute before requesting another code, or sign up again.")
+  const code = generateOtp()
+  const msg = emailMessages.signupOtp(code)
+  const result = await sendEmail("signup-otp", row.email, msg.subject, msg.text)
+  if (!result.sent) throw new Error("Could not send the verification email. Your previous code still works.")
+  await sql`UPDATE workbench_login_otps SET code_hash = ${hashOtp(row.id, code, secret)} WHERE id = ${row.id} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL`
+  return { otpRequired: true as const }
 }
 
 async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {

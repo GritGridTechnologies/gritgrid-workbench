@@ -13,25 +13,28 @@ const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url)
 const manifest = JSON.parse(read("db/auth-schema.json"))
 const migration = read("db/migrations/0001_auth_schema.sql")
 const migration0002 = read("db/migrations/0002_password_reset_purpose.sql")
+const migration0003 = read("db/migrations/0003_signup_email_verification.sql")
 
 test("manifest is the single version source for app and scripts", () => {
   assert.equal(EXPECTED_AUTH_SCHEMA_VERSION, manifest.version)
-  assert.equal(manifest.version, 2)
-  assert.equal(manifest.migration, "0002_password_reset_purpose")
+  assert.equal(manifest.version, 3)
+  assert.equal(manifest.migration, "0003_signup_email_verification")
   assert.deepEqual(manifest.migrations, [
     { version: 1, name: "0001_auth_schema" },
     { version: 2, name: "0002_password_reset_purpose" },
+    { version: 3, name: "0003_signup_email_verification" },
   ])
   // Each migration records exactly its manifest version.
   assert.match(migration, /VALUES \(1, '0001_auth_schema'\)/)
   assert.match(migration0002, /VALUES \(2, '0002_password_reset_purpose'\)/)
+  assert.match(migration0003, /VALUES \(3, '0003_signup_email_verification'\)/)
 })
 
 test("canonical migration defines every required table and column", () => {
   for (const table of manifest.requiredTables) {
     assert.match(migration, new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(`), table)
   }
-  const allMigrations = migration + migration0002
+  const allMigrations = migration + migration0002 + migration0003
   for (const columns of Object.values(manifest.requiredColumns) as string[][]) {
     for (const column of columns) assert.match(allMigrations, new RegExp(`\\b${column}\\b`), column)
   }
@@ -41,6 +44,11 @@ test("canonical migration defines every required table and column", () => {
   assert.match(migration0002, /UPDATE workbench_password_resets SET used_at = NOW\(\) WHERE used_at IS NULL/)
   assert.match(migration0002, /workbench_password_resets_user_purpose_idx/)
   assert.ok(manifest.requiredColumns.workbench_password_resets.includes("purpose"))
+  assert.match(migration0003, /'Unverified'/)
+  assert.match(migration0003, /email_verified_at/)
+  assert.match(migration0003, /CHECK \(purpose IN \('LOGIN', 'SIGNUP_VERIFY'\)\)/)
+  assert.match(migration0003, /UPDATE workbench_login_otps SET consumed_at = NOW\(\) WHERE consumed_at IS NULL/)
+  assert.ok(manifest.requiredColumns.workbench_login_otps.includes("purpose"))
   // The pieces the old runtime DDL / partial schema.sql used to improvise:
   assert.match(migration, /must_change_password BOOLEAN NOT NULL DEFAULT FALSE/)
   assert.match(migration, /ADD COLUMN IF NOT EXISTS resends INT NOT NULL DEFAULT 0/)
@@ -147,7 +155,7 @@ test("SQL splitter handles DO blocks, quotes and comments", () => {
   )
 })
 
-test("disposable Postgres: 0001+0002 apply, purpose constraint, outstanding-token invalidation, 0002 rollback", async () => {
+test("disposable Postgres: 0001+0002+0003 apply, purpose constraint, outstanding-token invalidation, 0002 rollback", async () => {
   const { PGlite } = await import("@electric-sql/pglite")
   const db = new PGlite()
   try {
@@ -171,8 +179,14 @@ test("disposable Postgres: 0001+0002 apply, purpose constraint, outstanding-toke
         "INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-BAD','USR-1','bad-hash','BOGUS', NOW() + interval '15 minutes')",
       ),
     )
+    await db.exec(migration0003)
+    await db.query("INSERT INTO workbench_users (id, name, email, password_hash, role, status) VALUES ('USR-2','U','u@example.test','x','EMPLOYEE','Unverified')")
+    await assert.rejects(db.query("INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES ('O-BAD','USR-2','h','c','BOGUS', NOW() + interval '10 minutes')"))
     const versions = await db.query("SELECT version FROM workbench_schema_migrations ORDER BY version")
-    assert.deepEqual(versions.rows.map((r: any) => r.version), [1, 2])
+    assert.deepEqual(versions.rows.map((r: any) => r.version), [1, 2, 3])
+    await db.exec(read("db/migrations/0003_signup_email_verification.rollback.sql"))
+    const u2 = await db.query("SELECT status FROM workbench_users WHERE id = 'USR-2'")
+    assert.equal((u2.rows[0] as any).status, "Rejected", "rollback blocks unverified accounts safely")
     // Rollback 0002: outstanding tokens invalidated, column dropped.
     await db.exec(read("db/migrations/0002_password_reset_purpose.rollback.sql"))
     const cols = await db.query(
