@@ -2,6 +2,10 @@
 
 Internal employee workbench for GritGrid Technologies.
 
+## Purpose
+
+GritGrid Workbench is the internal AI Workforce control center for GritGrid Technologies. Signed-in users can monitor AI workforce tasks, agents, providers, and artifacts, while authorized users can create tasks and approve or reject pending actions.
+
 ## Workbench authentication
 
 The Workbench uses server-side Neon PostgreSQL sessions. Copy `.env.example` to `.env.local` and set:
