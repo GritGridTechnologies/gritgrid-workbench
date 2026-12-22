@@ -4,7 +4,8 @@ import manifest from "../db/auth-schema.json" with { type: "json" }
  * Auth schema version contract (pure, unit-tested, no DB access).
  *
  * The schema itself is defined exactly once, in
- * db/migrations/0001_auth_schema.sql, and applied explicitly with
+ * db/migrations/ (0001_auth_schema, 0002_password_reset_purpose),
+ * and applied explicitly with
  * `npm run db:migrate`. db/auth-schema.json is the shared manifest:
  * the app (this module) and the operator scripts
  * (scripts/migration-lib.mjs) both read the expected version and the

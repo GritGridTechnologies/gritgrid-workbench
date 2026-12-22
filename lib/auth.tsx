@@ -84,7 +84,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const response = await fetch("/api/auth/change-password", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ resetChallenge, newPassword }),
+      body: JSON.stringify({ resetChallenge, newPassword, purpose: "FORCED_FIRST_LOGIN" }),
     })
     if (!response.ok) throw Object.assign(new Error("Unable to change password"), { status: response.status })
   }, [])

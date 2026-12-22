@@ -11,6 +11,7 @@ import {
   verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
   OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
   validateNewPassword, forgotPasswordEligible, type AccountStatus,
+  type PasswordResetPurpose,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 import {
@@ -39,7 +40,7 @@ function database() {
 
 /**
  * Verify (never mutate) the auth schema. The schema is created only by
- * the explicit, versioned migration db/migrations/0001_auth_schema.sql
+ * the explicit, versioned migrations under db/migrations/ (0001, 0002, ...)
  * applied via `npm run db:migrate`; startup and requests run no DDL.
  * If the recorded version is missing/older than expected, or required
  * tables/columns are absent, this fails closed with a clear error so
@@ -248,9 +249,13 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
   if (row.must_change_password) {
     // Forced reset: no session until the owner replaces the temporary
     // password. Single-use, short-lived reset challenge (hash at rest).
-    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND used_at IS NULL`
+    // Invalidate only prior FORCED_FIRST_LOGIN challenges; a pending
+    // FORGOT_PASSWORD token is a different purpose (and cannot be
+    // consumed while must_change_password is set — see
+    // passwordResetRejection).
+    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND purpose = 'FORCED_FIRST_LOGIN' AND used_at IS NULL`
     const resetToken = randomBytes(32).toString("base64url")
-    await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, expires_at) VALUES (${randomUUID()}, ${row.user_id}, ${hashToken(resetToken)}, ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+    await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${randomUUID()}, ${row.user_id}, ${hashToken(resetToken)}, 'FORCED_FIRST_LOGIN', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
     return { passwordChangeRequired: true as const, resetChallenge: resetToken }
   }
   const session = await issueSession({ id: row.user_id, name: row.name, email: row.email, role: row.role, status: row.status })
@@ -402,21 +407,29 @@ export async function hashPassword(password: string) {
 }
 
 /**
- * Complete the forced first-login reset. Consumes the single-use reset
- * challenge atomically, replaces the temporary password hash (so the
- * temporary password can never be used again), clears the flag, and
- * invalidates sessions/OTPs. No session is issued: sign in normally
- * with the new permanent password + emailed code.
+ * Complete a password reset for one explicit purpose. The token row's
+ * persisted purpose must match `expectedPurpose` and the account state
+ * is re-checked at consumption (passwordResetRejection), so
+ * cross-purpose tokens and post-issuance state changes are rejected.
+ * Consumes the single-use challenge atomically, replaces the password
+ * hash, clears must_change_password, and invalidates sessions, OTPs
+ * and every outstanding reset token of either purpose (the password
+ * just changed, so no earlier token may remain usable). No session is
+ * issued: sign in normally with the new password + emailed code.
  */
-export async function changePasswordWithResetToken(resetToken: string, newPassword: string) {
+export async function changePasswordWithResetToken(
+  resetToken: string,
+  newPassword: string,
+  expectedPurpose: PasswordResetPurpose,
+) {
   const policyError = validateNewPassword(newPassword)
   if (policyError) throw new Error(policyError)
   await verifyAuthSchema()
   const sql = database()
-  const rows = (await sql`SELECT r.id, r.user_id, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status
+  const rows = (await sql`SELECT r.id, r.user_id, r.purpose, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status
     FROM workbench_password_resets r JOIN workbench_users u ON u.id = r.user_id
     WHERE r.token_hash = ${hashToken(resetToken)} LIMIT 1`) as Array<{
-    id: string; user_id: string; expires_at: string; used_at: string | null
+    id: string; user_id: string; purpose: string; expires_at: string; used_at: string | null
     password_hash: string; must_change_password: boolean; status: AccountStatus
   }>
   const row = rows[0]
@@ -426,15 +439,21 @@ export async function changePasswordWithResetToken(resetToken: string, newPasswo
     used: row.used_at !== null,
     mustChangePassword: row.must_change_password,
     status: row.status,
+    purpose: row.purpose,
+    expectedPurpose,
   })
   if (rejection) throw new Error(rejection)
   if (await bcrypt.compare(newPassword, row.password_hash))
     throw new Error("Choose a password different from your current password.")
-  const claimed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${row.id} AND used_at IS NULL AND expires_at > NOW() RETURNING id`) as unknown[]
+  const claimed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${row.id} AND purpose = ${expectedPurpose} AND used_at IS NULL AND expires_at > NOW() RETURNING id`) as unknown[]
   if (claimed.length === 0) throw new Error("This password-change step was already used. Sign in again.")
   const passwordHash = await hashPassword(newPassword)
+  // Atomic account-state re-check: if the state flipped after the
+  // read above (forced flag set/cleared, account disabled), this
+  // update matches nothing and the reset fails closed.
   const updated = (await sql`UPDATE workbench_users SET password_hash = ${passwordHash}, must_change_password = FALSE, updated_at = NOW()
-    WHERE id = ${row.user_id} AND status = 'Active' RETURNING id`) as unknown[]
+    WHERE id = ${row.user_id} AND status = 'Active'
+      AND must_change_password = ${expectedPurpose === "FORCED_FIRST_LOGIN"} RETURNING id`) as unknown[]
   if (updated.length === 0) throw new Error("Password change is not available for this account. Sign in again.")
   await sql`DELETE FROM workbench_sessions WHERE user_id = ${row.user_id}`
   await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.user_id} AND consumed_at IS NULL`
@@ -454,13 +473,18 @@ export async function requestPasswordReset(email: string) {
   const row = await findUserByEmail(email)
   if (!forgotPasswordEligible(row ? { status: row.status, mustChangePassword: row.must_change_password } : null) || !emailConfigured()) return
   const sql = database()
-  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL`
+  // Invalidate only prior FORGOT_PASSWORD tokens; issuance eligibility
+  // (Active, not must-change) was checked above and is re-checked at
+  // consumption.
+  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND purpose = 'FORGOT_PASSWORD' AND used_at IS NULL`
   const resetToken = randomBytes(32).toString("base64url")
-  await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, expires_at) VALUES (${randomUUID()}, ${row.id}, ${hashToken(resetToken)}, ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+  const resetId = randomUUID()
+  await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${resetId}, ${row.id}, ${hashToken(resetToken)}, 'FORGOT_PASSWORD', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
   const msg = emailMessages.passwordReset(`${baseUrl()}/reset-password#token=${resetToken}`)
   const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)
   if (!result.sent) {
-    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL`
+    // Email failed: kill exactly the token just minted, nothing else.
+    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL`
   }
 }
 

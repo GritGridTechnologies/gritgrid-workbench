@@ -12,24 +12,35 @@ import { evaluateAuthSchema as evaluateForScripts, splitSqlStatements } from "..
 const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8")
 const manifest = JSON.parse(read("db/auth-schema.json"))
 const migration = read("db/migrations/0001_auth_schema.sql")
+const migration0002 = read("db/migrations/0002_password_reset_purpose.sql")
 
 test("manifest is the single version source for app and scripts", () => {
   assert.equal(EXPECTED_AUTH_SCHEMA_VERSION, manifest.version)
-  assert.equal(manifest.migration, "0001_auth_schema")
-  // The migration records exactly the manifest version.
-  assert.match(
-    migration,
-    new RegExp(`INSERT INTO workbench_schema_migrations \\(version, name\\)\\s*VALUES \\(${manifest.version}, '0001_auth_schema'\\)`),
-  )
+  assert.equal(manifest.version, 2)
+  assert.equal(manifest.migration, "0002_password_reset_purpose")
+  assert.deepEqual(manifest.migrations, [
+    { version: 1, name: "0001_auth_schema" },
+    { version: 2, name: "0002_password_reset_purpose" },
+  ])
+  // Each migration records exactly its manifest version.
+  assert.match(migration, /VALUES \(1, '0001_auth_schema'\)/)
+  assert.match(migration0002, /VALUES \(2, '0002_password_reset_purpose'\)/)
 })
 
 test("canonical migration defines every required table and column", () => {
   for (const table of manifest.requiredTables) {
     assert.match(migration, new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(`), table)
   }
+  const allMigrations = migration + migration0002
   for (const columns of Object.values(manifest.requiredColumns) as string[][]) {
-    for (const column of columns) assert.match(migration, new RegExp(`\\b${column}\\b`), column)
+    for (const column of columns) assert.match(allMigrations, new RegExp(`\\b${column}\\b`), column)
   }
+  // Migration 0002: persisted purpose discriminator (GPT R1).
+  assert.match(migration0002, /ADD COLUMN IF NOT EXISTS purpose TEXT NOT NULL DEFAULT 'FORCED_FIRST_LOGIN'/)
+  assert.match(migration0002, /CHECK \(purpose IN \('FORCED_FIRST_LOGIN', 'FORGOT_PASSWORD'\)\)/)
+  assert.match(migration0002, /UPDATE workbench_password_resets SET used_at = NOW\(\) WHERE used_at IS NULL/)
+  assert.match(migration0002, /workbench_password_resets_user_purpose_idx/)
+  assert.ok(manifest.requiredColumns.workbench_password_resets.includes("purpose"))
   // The pieces the old runtime DDL / partial schema.sql used to improvise:
   assert.match(migration, /must_change_password BOOLEAN NOT NULL DEFAULT FALSE/)
   assert.match(migration, /ADD COLUMN IF NOT EXISTS resends INT NOT NULL DEFAULT 0/)
@@ -114,6 +125,12 @@ test("migration runner: preflight, one transaction, checksum, guarded rollback",
   const rollback = read("db/migrations/0001_auth_schema.rollback.sql")
   assert.match(rollback, /DROP TABLE IF EXISTS workbench_rate_limits/)
   assert.match(rollback, /DELETE FROM workbench_schema_migrations WHERE version = 1/)
+  // 0002 rollback invalidates outstanding tokens before dropping purpose.
+  const rollback0002 = read("db/migrations/0002_password_reset_purpose.rollback.sql")
+  assert.match(rollback0002, /UPDATE workbench_password_resets SET used_at = NOW\(\) WHERE used_at IS NULL/)
+  assert.match(rollback0002, /DROP COLUMN IF EXISTS purpose/)
+  assert.match(rollback0002, /DELETE FROM workbench_schema_migrations WHERE version = 2/)
+  assert.match(runner, /outstanding password-reset/)
   // Users/sessions survive a schema rollback.
   assert.doesNotMatch(rollback, /DROP TABLE IF EXISTS workbench_users/)
   assert.doesNotMatch(rollback, /DROP TABLE IF EXISTS workbench_sessions/)
@@ -128,4 +145,43 @@ test("SQL splitter handles DO blocks, quotes and comments", () => {
     splitSqlStatements("SELECT 'a;''b'; -- comment; here\nSELECT 2;"),
     ["SELECT 'a;''b'", "SELECT 2"],
   )
+})
+
+test("disposable Postgres: 0001+0002 apply, purpose constraint, outstanding-token invalidation, 0002 rollback", async () => {
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(migration)
+    await db.query(
+      "INSERT INTO workbench_users (id, name, email, password_hash, role, status) VALUES ('USR-1','T','t@example.test','x','EMPLOYEE','Active')",
+    )
+    // Pre-discriminator outstanding token: purpose unknowable.
+    await db.query(
+      "INSERT INTO workbench_password_resets (id, user_id, token_hash, expires_at) VALUES ('R-OLD','USR-1','old-hash', NOW() + interval '15 minutes')",
+    )
+    await db.exec(migration0002)
+    const old = await db.query("SELECT purpose, used_at FROM workbench_password_resets WHERE id = 'R-OLD'")
+    assert.equal((old.rows[0] as any).purpose, "FORCED_FIRST_LOGIN")
+    assert.notEqual((old.rows[0] as any).used_at, null, "outstanding pre-0002 token invalidated, not guessed")
+    await db.query(
+      "INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-F','USR-1','forgot-hash','FORGOT_PASSWORD', NOW() + interval '15 minutes')",
+    )
+    await assert.rejects(
+      db.query(
+        "INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-BAD','USR-1','bad-hash','BOGUS', NOW() + interval '15 minutes')",
+      ),
+    )
+    const versions = await db.query("SELECT version FROM workbench_schema_migrations ORDER BY version")
+    assert.deepEqual(versions.rows.map((r: any) => r.version), [1, 2])
+    // Rollback 0002: outstanding tokens invalidated, column dropped.
+    await db.exec(read("db/migrations/0002_password_reset_purpose.rollback.sql"))
+    const cols = await db.query(
+      "SELECT column_name FROM information_schema.columns WHERE table_name = 'workbench_password_resets' AND column_name = 'purpose'",
+    )
+    assert.equal(cols.rows.length, 0)
+    const after = await db.query("SELECT used_at FROM workbench_password_resets WHERE id = 'R-F'")
+    assert.notEqual((after.rows[0] as any).used_at, null)
+  } finally {
+    await db.close()
+  }
 })

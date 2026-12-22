@@ -6,6 +6,7 @@
 -- canonical migration path:
 --
 --   db/migrations/0001_auth_schema.sql   (authoritative schema, v1)
+--   db/migrations/0002_password_reset_purpose.sql (reset purpose, v2)
 --   npm run db:migrate                   (explicit, transactional apply)
 --   npm run db:migrate:check             (verify only, no changes)
 --   docs/auth-schema-migration.md        (preflight/backup/rollback)

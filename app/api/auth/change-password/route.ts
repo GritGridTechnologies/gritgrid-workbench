@@ -3,7 +3,7 @@ export const dynamic = "force-dynamic"
 export const revalidate = 0
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0" }
 import { changePasswordWithResetToken, dbRateLimited } from "@/lib/auth-server"
-import { clientIp, originAllowed } from "@/lib/auth-flow"
+import { clientIp, isPasswordResetPurpose, originAllowed } from "@/lib/auth-flow"
 
 export async function POST(request: Request) {
   if (!originAllowed(request.headers))
@@ -13,10 +13,15 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => ({}))
   const resetChallenge = typeof body.resetChallenge === "string" ? body.resetChallenge : ""
   const newPassword = typeof body.newPassword === "string" ? body.newPassword : ""
-  if (!resetChallenge || !newPassword)
+  // The consuming flow must name its purpose explicitly; the server
+  // checks it against the token row's persisted purpose and the
+  // current account state, so a client cannot cross purposes by
+  // relabelling (state check would still reject).
+  const purpose = isPasswordResetPurpose(body.purpose) ? body.purpose : null
+  if (!resetChallenge || !newPassword || !purpose)
     return NextResponse.json({ detail: "Enter a new password." }, { status: 400, headers: noStoreHeaders })
   try {
-    const result = await changePasswordWithResetToken(resetChallenge, newPassword)
+    const result = await changePasswordWithResetToken(resetChallenge, newPassword, purpose)
     return NextResponse.json(result, { headers: noStoreHeaders })
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unable to change password"

@@ -1,6 +1,10 @@
 {
-  "version": 1,
-  "migration": "0001_auth_schema",
+  "version": 2,
+  "migration": "0002_password_reset_purpose",
+  "migrations": [
+    { "version": 1, "name": "0001_auth_schema" },
+    { "version": 2, "name": "0002_password_reset_purpose" }
+  ],
   "requiredTables": [
     "workbench_schema_migrations",
     "workbench_users",
@@ -12,6 +16,7 @@
   ],
   "requiredColumns": {
     "workbench_users": ["id", "email", "password_hash", "role", "status", "must_change_password"],
+    "workbench_password_resets": ["id", "user_id", "token_hash", "purpose", "expires_at", "used_at"],
     "workbench_login_otps": ["id", "user_id", "challenge_hash", "code_hash", "attempts", "resends", "expires_at", "last_sent_at", "consumed_at"],
     "workbench_rate_limits": ["key_hash", "window_start", "count"]
   }

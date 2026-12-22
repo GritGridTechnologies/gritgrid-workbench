@@ -88,13 +88,24 @@ test("passwords over bcrypt 72-byte limit are rejected", () => {
 
 test("forced reset: policy and challenge gates", () => {
   const now = Date.now()
-  const live = { expiresAtMs: now + 60_000, used: false, mustChangePassword: true, status: "Active" }
+  const live = {
+    expiresAtMs: now + 60_000, used: false, mustChangePassword: true, status: "Active",
+    purpose: "FORCED_FIRST_LOGIN", expectedPurpose: "FORCED_FIRST_LOGIN" as const,
+  }
   assert.equal(passwordResetRejection(live, now), null)
   assert.match(passwordResetRejection({ ...live, used: true }, now)!, /already used/)
   assert.match(passwordResetRejection({ ...live, expiresAtMs: now - 1 }, now)!, /expired/)
-  // Forgot-password challenges are emailed to the account address, so
-  // mustChangePassword is not required; the single-use token is proof.
-  assert.equal(passwordResetRejection({ ...live, mustChangePassword: false }, now), null)
+  // Cross-purpose: a FORGOT_PASSWORD token cannot satisfy the forced
+  // flow and a FORCED_FIRST_LOGIN token cannot satisfy forgot flow.
+  assert.match(passwordResetRejection({ ...live, purpose: "FORGOT_PASSWORD" }, now)!, /not valid for this flow/)
+  const forgot = { ...live, mustChangePassword: false, purpose: "FORGOT_PASSWORD", expectedPurpose: "FORGOT_PASSWORD" as const }
+  assert.equal(passwordResetRejection(forgot, now), null)
+  assert.match(passwordResetRejection({ ...forgot, purpose: "FORCED_FIRST_LOGIN" }, now)!, /not valid for this flow/)
+  // Account state changed after issuance: forced token whose flag was
+  // cleared, and forgot token whose account entered forced change,
+  // are both rejected at consumption even with matching purpose.
+  assert.match(passwordResetRejection({ ...live, mustChangePassword: false }, now)!, /not required/)
+  assert.match(passwordResetRejection({ ...forgot, mustChangePassword: true }, now)!, /not available/)
   assert.match(passwordResetRejection({ ...live, status: "Disabled" }, now)!, /not available/)
   assert.match(passwordResetRejection({ ...live, status: "Pending" }, now)!, /not available/)
   assert.equal(validateNewPassword("a-permanent-password"), null)

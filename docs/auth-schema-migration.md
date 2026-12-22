@@ -8,6 +8,7 @@ and not the seed scripts.
 | Piece | Role |
 | --- | --- |
 | `db/migrations/0001_auth_schema.sql` | Authoritative schema definition, version 1 |
+| `db/migrations/0002_password_reset_purpose.sql` | `workbench_password_resets.purpose` discriminator (`FORCED_FIRST_LOGIN` / `FORGOT_PASSWORD`), version 2 |
 | `db/auth-schema.json` | Shared manifest: expected version + required tables/columns (read by app and scripts) |
 | `scripts/migrate.mjs` | Explicit runner: preflight, transactional apply, verify, guarded rollback |
 | `workbench_schema_migrations` | Ledger table recording applied version + file checksum |
@@ -24,6 +25,20 @@ ledger. It is additive and converges from an empty database, the legacy
 main-branch schema, or a partial schema left by the old runtime DDL.
 Existing accounts and sessions are preserved.
 
+Migration 0002 adds `workbench_password_resets.purpose` (NOT NULL,
+CHECK-constrained to `FORCED_FIRST_LOGIN` / `FORGOT_PASSWORD`), a
+`(user_id, purpose)` index, and invalidates every outstanding
+pre-discriminator reset token (its true purpose is unknowable, so it
+is never guessed; affected users sign in again or re-request a link —
+the runner preflight reports the outstanding count before applying).
+Consumption enforces purpose + current account state
+(`passwordResetRejection` in `lib/auth-flow.ts`): forced tokens only
+after temporary password + OTP while `must_change_password` is set;
+forgot tokens only for eligible Active accounts, re-checked at
+consumption. Issuance invalidates only same-purpose predecessors; a
+successful password change invalidates sessions, OTPs and all
+outstanding reset tokens of either purpose.
+
 ## Deploy order
 
 1. **Backup** (below).
@@ -37,8 +52,12 @@ Existing accounts and sessions are preserved.
    not migrated; that is the expected pre-migration state, and the
    currently deployed build keeps working because the migration is
    additive and backward compatible.
-3. **Apply** — preflight data checks, then all DDL + version row +
-   checksum in **one transaction** (all-or-nothing):
+3. **Apply** — preflight data checks (duplicate emails, unexpected
+   statuses, outstanding pre-0002 reset tokens that 0002 will
+   invalidate), then each pending migration in version order, its
+   DDL + version row + checksum in **one transaction** per migration
+   (all-or-nothing per version; a fresh database converges through
+   0001 then 0002, an existing v1 database runs only 0002):
 
    ```bash
    DATABASE_URL='<neon connection string>' npm run db:migrate
@@ -92,12 +111,18 @@ Take one before applying, even though the migration is additive:
 
 ## Rollback / mitigation
 
-- **Preferred: roll back the application deploy only.** Migration 0001
-  is additive and backward compatible; the previous build runs fine
-  against the migrated schema, and no data is lost. Do this first for
-  any post-deploy problem.
-- **Schema rollback (destructive, last resort):**
-  `db/migrations/0001_auth_schema.rollback.sql` drops the approval,
+- **Preferred: roll back the application deploy only.** Migrations
+  0001 and 0002 are additive and backward compatible; the previous
+  build runs fine against the migrated schema, and no data is lost.
+  Do this first for any post-deploy problem.
+- **Schema rollback (destructive, last resort):** rolls back only
+  the latest migration, one version at a time.
+  `db/migrations/0002_password_reset_purpose.rollback.sql` invalidates
+  all outstanding reset tokens of both purposes, then drops the
+  purpose column/index/constraint and the version-2 ledger row
+  (confirm with `WORKBENCH_MIGRATION_ROLLBACK_CONFIRM=0002_password_reset_purpose`).
+  Rolling back 0001 (from a checkout whose manifest expects v1)
+  drops the approval,
   OTP, password-reset and rate-limit tables (transient data),
   `must_change_password`, and restores the legacy status constraint;
   users and sessions are preserved. It is guarded:
@@ -124,6 +149,6 @@ Take one before applying, even though the migration is additive:
 - **`db:migrate` preflight failure:** duplicate emails or unexpected
   statuses; fix data manually, re-run. No partial DDL was applied.
 - **Checksum drift:** an applied migration file was edited. Restore
-  the original file; express the change as migration 0002.
+  the original file; express the change as a new versioned migration.
 - **Seed refuses to run:** expected behaviour before step 3; migrate
   first. The seed never migrates on its own.

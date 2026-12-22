@@ -32,8 +32,12 @@ test("forgot password: only Active non-forced-change accounts eligible", () => {
   assert.equal(forgotPasswordEligible({ status: "Pending", mustChangePassword: false }), false)
   assert.equal(forgotPasswordEligible(null), false)
   const now = Date.now()
-  assert.match(passwordResetRejection({ expiresAtMs: now - 1, used: false, mustChangePassword: false, status: "Active" }, now)!, /expired/)
-  assert.match(passwordResetRejection({ expiresAtMs: now + 1000, used: true, mustChangePassword: false, status: "Active" }, now)!, /already used/)
+  const forgot = { used: false, mustChangePassword: false, status: "Active", purpose: "FORGOT_PASSWORD", expectedPurpose: "FORGOT_PASSWORD" as const }
+  assert.match(passwordResetRejection({ ...forgot, expiresAtMs: now - 1 }, now)!, /expired/)
+  assert.match(passwordResetRejection({ ...forgot, expiresAtMs: now + 1000, used: true }, now)!, /already used/)
+  // Cross-purpose + post-issuance state change (GPT R1, PR #12).
+  assert.match(passwordResetRejection({ ...forgot, expiresAtMs: now + 1000, expectedPurpose: "FORCED_FIRST_LOGIN" }, now)!, /not valid for this flow/)
+  assert.match(passwordResetRejection({ ...forgot, expiresAtMs: now + 1000, mustChangePassword: true }, now)!, /not available/)
 })
 
 test("CEO submit: busy always cleared in finally; button disabled while busy (no duplicates)", () => {

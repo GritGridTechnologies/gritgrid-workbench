@@ -27,7 +27,7 @@ export default function ResetPasswordPage() {
       const response = await fetch("/api/auth/change-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ resetChallenge: token, newPassword: password }),
+        body: JSON.stringify({ resetChallenge: token, newPassword: password, purpose: "FORGOT_PASSWORD" }),
       })
       const payload = (await response.json().catch(() => null)) as { detail?: string } | null
       if (!response.ok) throw new Error(payload?.detail ?? "Unable to reset password.")

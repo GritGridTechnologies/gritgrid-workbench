@@ -158,24 +158,56 @@ export function validateNewPassword(password: string): string | null {
   return null
 }
 
+/**
+ * Persisted purpose discriminator for workbench_password_resets rows
+ * (migration 0002_password_reset_purpose). A token minted for one
+ * purpose can never be consumed by the other flow, even if the
+ * account state changes between issuance and consumption:
+ * - FORCED_FIRST_LOGIN: issued only after temporary password + OTP;
+ *   consumable only while the account is Active and still flagged
+ *   must_change_password.
+ * - FORGOT_PASSWORD: emailed link issued only to an eligible Active
+ *   account (not in forced change); consumable only while the
+ *   account is still Active and not in forced change.
+ */
+export type PasswordResetPurpose = "FORCED_FIRST_LOGIN" | "FORGOT_PASSWORD"
+export const PASSWORD_RESET_PURPOSES: readonly PasswordResetPurpose[] = [
+  "FORCED_FIRST_LOGIN",
+  "FORGOT_PASSWORD",
+]
+export function isPasswordResetPurpose(value: unknown): value is PasswordResetPurpose {
+  return value === "FORCED_FIRST_LOGIN" || value === "FORGOT_PASSWORD"
+}
+
 export type PasswordResetState = {
   expiresAtMs: number
   used: boolean
   mustChangePassword: boolean
   status: string
+  /** Purpose persisted on the token row at issuance. */
+  purpose: string
+  /** Purpose of the flow attempting consumption. */
+  expectedPurpose: PasswordResetPurpose
 }
 
 /**
- * Pure gate for consuming a reset challenge. The challenge is issued
- * only after password+OTP (forced first-login change) or via a link
- * emailed to the account address (forgot password); possession of the
- * single-use, short-lived, hash-at-rest token is the proof, so
- * mustChangePassword is not required. Non-Active accounts never reset.
+ * Pure gate for consuming a reset challenge. Cross-purpose tokens are
+ * rejected, and the account state is re-checked at consumption time
+ * (not just at issuance), so a state change after issuance — e.g. a
+ * forgot-password token whose account entered forced change, or a
+ * forced token whose flag was cleared — cannot be consumed.
+ * Non-Active accounts never reset.
  */
 export function passwordResetRejection(state: PasswordResetState, nowMs: number = Date.now()): string | null {
   if (state.used) return "This password-change link was already used. Sign in again."
   if (state.expiresAtMs <= nowMs) return "This password-change step expired. Sign in again."
+  if (state.purpose !== state.expectedPurpose)
+    return "This password-change step is not valid for this flow. Sign in again."
   if (state.status !== "Active")
+    return "Password change is not available for this account. Sign in again."
+  if (state.expectedPurpose === "FORCED_FIRST_LOGIN" && !state.mustChangePassword)
+    return "Password change is not required for this account. Sign in again."
+  if (state.expectedPurpose === "FORGOT_PASSWORD" && state.mustChangePassword)
     return "Password change is not available for this account. Sign in again."
   return null
 }

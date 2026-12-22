@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs"
 /**
  * Shared auth-schema contract for operator scripts (migrate, seed,
  * create-owner). The manifest db/auth-schema.json is the single source
- * for the expected version and required objects; the app reads the same
- * file via lib/auth-schema.ts. The schema itself is defined exactly
- * once, in db/migrations/0001_auth_schema.sql.
+ * for the expected version, the ordered migration list, and required
+ * objects; the app reads the same file via lib/auth-schema.ts. The
+ * schema itself is defined exactly once, in the versioned files under
+ * db/migrations/ (0001_auth_schema, 0002_password_reset_purpose, ...).
  *
  * Nothing in here runs DDL. Scripts either apply the migration
  * explicitly (scripts/migrate.mjs) or verify-and-refuse (seed scripts).
@@ -15,6 +16,8 @@ export const authSchemaManifest = JSON.parse(
 )
 export const EXPECTED_AUTH_SCHEMA_VERSION = authSchemaManifest.version
 export const AUTH_SCHEMA_MIGRATION = authSchemaManifest.migration
+/** Ordered migrations the runner applies to reach the expected version. */
+export const AUTH_SCHEMA_MIGRATIONS = authSchemaManifest.migrations
 
 /**
  * Mirror of evaluateAuthSchema in lib/auth-schema.ts (same manifest,
@@ -75,18 +78,24 @@ export async function readAuthSchemaState(sql) {
   const columns = new Set(columnRows.map((r) => `${r.table_name}.${r.column_name}`))
   let appliedVersion = null
   let checksum = null
+  const appliedMigrations = new Map()
   if (tables.has("workbench_schema_migrations")) {
     const rows = await sql`
       SELECT version, checksum FROM workbench_schema_migrations
-      ORDER BY version DESC LIMIT 1`
+      ORDER BY version ASC`
+    for (const row of rows) {
+      appliedMigrations.set(Number(row.version), row.checksum ?? null)
+    }
     if (rows.length > 0) {
-      appliedVersion = Number(rows[0].version)
-      checksum = rows[0].checksum ?? null
+      const latest = rows[rows.length - 1]
+      appliedVersion = Number(latest.version)
+      checksum = latest.checksum ?? null
     }
   }
   return {
     appliedVersion,
     checksum,
+    appliedMigrations,
     tables,
     missingObjects: missingAuthObjects(tables, columns),
   }

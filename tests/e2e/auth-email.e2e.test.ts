@@ -84,11 +84,11 @@ async function userRow(email: string) {
 before(async () => {
   db = new PGlite()
   ;(globalThis as any).__e2eDb = db
-  const migration = readFileSync(
-    new URL("../../db/migrations/0001_auth_schema.sql", import.meta.url),
-    "utf8",
-  )
-  await db.exec(migration)
+  for (const name of ["0001_auth_schema", "0002_password_reset_purpose"]) {
+    await db.exec(
+      readFileSync(new URL(`../../db/migrations/${name}.sql`, import.meta.url), "utf8"),
+    )
+  }
   auth = await import("../../lib/auth-server.ts")
   await auth.verifyAuthSchema() // real verify-only check against migrated schema
 })
@@ -225,14 +225,20 @@ test("seeded owner forced reset: temp password + OTP issues no session until per
   assert.equal(await auth.getSession(), null)
   const resetChallenge = (step as any).resetChallenge as string
   // Reusing the temporary password as the permanent one is refused.
-  await assert.rejects(auth.changePasswordWithResetToken(resetChallenge, temp), /different/)
+  // Cross-purpose: forced token presented to the forgot flow fails.
+  await assert.rejects(
+    auth.changePasswordWithResetToken(resetChallenge, "cross-purpose-1", "FORGOT_PASSWORD"),
+    /not valid for this flow/,
+  )
+  await assert.rejects(auth.changePasswordWithResetToken(resetChallenge, temp, "FORCED_FIRST_LOGIN"), /different/)
   const changed = await auth.changePasswordWithResetToken(
     resetChallenge,
     "seeded-owner-permanent-1",
+    "FORCED_FIRST_LOGIN",
   )
   assert.equal(changed.passwordChanged, true)
   await assert.rejects(
-    auth.changePasswordWithResetToken(resetChallenge, "another-permanent-1"),
+    auth.changePasswordWithResetToken(resetChallenge, "another-permanent-1", "FORCED_FIRST_LOGIN"),
     /expired|already used|not required/i,
   )
   assert.equal((await userRow("seeded-owner@example.test")).must_change_password, false)
@@ -273,4 +279,42 @@ test("email transport failure fails closed: no usable OTP challenge", async () =
      WHERE u.email = 'employee@example.test' AND o.consumed_at IS NULL`,
   )
   assert.equal((rows[0] as any).n, 0, "failed-send challenge must be consumed")
+})
+
+test("forgot password: purpose persisted, cross-purpose and state-change rejected, single-use", async () => {
+  await auth.requestPasswordReset("employee@example.test")
+  const mail = lastEmailTo("employee@example.test")
+  const token = mail!.text.match(/reset-password#token=(\S+)/)?.[1]
+  assert.ok(token, "reset email must carry fragment token")
+  const { rows } = await db.query(
+    `SELECT r.purpose FROM workbench_password_resets r
+     JOIN workbench_users u ON u.id = r.user_id
+     WHERE u.email = 'employee@example.test' AND r.used_at IS NULL`,
+  )
+  assert.deepEqual(rows.map((r: any) => r.purpose), ["FORGOT_PASSWORD"])
+  // Cross-purpose: emailed token cannot satisfy forced first-login.
+  await assert.rejects(
+    auth.changePasswordWithResetToken(token, "cross-purpose-2", "FORCED_FIRST_LOGIN"),
+    /not valid for this flow/,
+  )
+  // State change after issuance: account enters forced change, so the
+  // forgot token must no longer be consumable even in its own flow.
+  await db.query(
+    "UPDATE workbench_users SET must_change_password = TRUE WHERE email = 'employee@example.test'",
+  )
+  await assert.rejects(
+    auth.changePasswordWithResetToken(token, "state-change-1", "FORGOT_PASSWORD"),
+    /not available/,
+  )
+  await db.query(
+    "UPDATE workbench_users SET must_change_password = FALSE WHERE email = 'employee@example.test'",
+  )
+  // Correct purpose + eligible state succeeds exactly once; sessions die.
+  const changed = await auth.changePasswordWithResetToken(token, "employee-password-2", "FORGOT_PASSWORD")
+  assert.equal(changed.passwordChanged, true)
+  await assert.rejects(
+    auth.changePasswordWithResetToken(token, "employee-password-3", "FORGOT_PASSWORD"),
+    /already used|not required/,
+  )
+  await assert.rejects(auth.beginLogin("employee@example.test", "employee-password-1"), /Invalid email/)
 })

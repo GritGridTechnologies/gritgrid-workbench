@@ -28,7 +28,7 @@ module-customisation hooks (`tests/e2e/module-hooks.mjs`):
 
 | Production seam | Harness substitute |
 | --- | --- |
-| Neon HTTP transport (`@neondatabase/serverless`) | Disposable in-process Postgres (PGlite WASM) with the canonical `db/migrations/0001_auth_schema.sql` applied; every query runs as real SQL |
+| Neon HTTP transport (`@neondatabase/serverless`) | Disposable in-process Postgres (PGlite WASM) with the canonical migrations `0001_auth_schema` + `0002_password_reset_purpose` applied; every query runs as real SQL |
 | Resend HTTPS API | Mocked global `fetch` capturing `{from, to, subject, text}`; any other URL fails the test |
 | `next/headers` cookies | In-process cookie jar the test can assert on |
 | `server-only` marker | No-op |
