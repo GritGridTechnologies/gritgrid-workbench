@@ -89,6 +89,7 @@ export type BackendFailureKind =
   | "forbidden"
   | "backend-auth"
   | "config"
+  | "backend-config"
   | "contract"
   | "timeout"
   | "unreachable"
@@ -121,10 +122,41 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
     }
   }
   if (status === 503 && (text.includes("not configured") || text.includes("configuration"))) {
+    // A 503 "configuration" detail can come from two different servers and
+    // must not be conflated (2026-12-22 production incident: the Workbench
+    // env names were all present, yet the UI blamed the Workbench server
+    // while the backend rejected its own principal-token configuration).
+    // The proxy passes upstream 503 payloads through unchanged, so the
+    // detail text identifies which side is misconfigured. Env var NAMES
+    // only — values are never echoed.
+    if (text.includes("gritgrid_ai_api_url")) {
+      return {
+        kind: "config",
+        message:
+          "The Workbench server is missing a valid GRITGRID_AI_API_URL (https origin, no credentials or query string). Check the Workbench server environment, not the backend.",
+      }
+    }
+    if (text.includes("gritgrid_ai_approver_token")) {
+      return {
+        kind: "config",
+        message:
+          "Approval decisions are unavailable: GRITGRID_AI_APPROVER_TOKEN is not configured on the Workbench server. Other backend data is unaffected.",
+      }
+    }
+    if (
+      text.includes("principal token configuration") ||
+      text.includes("api authentication is not configured")
+    ) {
+      return {
+        kind: "backend-config",
+        message:
+          "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN: malformed JSON, a token shared between principals, the approver token equal to the shared token, surrounding whitespace, or a reserved principal name). Workbench environment variables cannot fix this; the backend service configuration must be corrected and redeployed.",
+      }
+    }
     return {
       kind: "config",
       message:
-        "The backend connection is not configured on the server. Check the server-side API URL/token settings.",
+        "A server configuration problem is blocking the backend connection. Check the Workbench GRITGRID_AI_API_URL/token settings and the backend authentication configuration.",
     }
   }
   if (status === 504 || text.includes("timed out")) {
