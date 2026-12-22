@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "migration": "0001_auth_schema",
+  "requiredTables": [
+    "workbench_schema_migrations",
+    "workbench_users",
+    "workbench_sessions",
+    "workbench_password_resets",
+    "workbench_approval_tokens",
+    "workbench_login_otps",
+    "workbench_rate_limits"
+  ],
+  "requiredColumns": {
+    "workbench_users": ["id", "email", "password_hash", "role", "status", "must_change_password"],
+    "workbench_login_otps": ["id", "user_id", "challenge_hash", "code_hash", "attempts", "resends", "expires_at", "last_sent_at", "consumed_at"],
+    "workbench_rate_limits": ["key_hash", "window_start", "count"]
+  }
+}

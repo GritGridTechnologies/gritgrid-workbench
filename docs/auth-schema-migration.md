@@ -1,0 +1,129 @@
+# Workbench auth schema migration
+
+There is exactly **one canonical migration path** for the Workbench auth
+schema. Nothing else creates or alters these tables — not the app at
+startup or during requests, not `db/schema.sql` (deprecated pointer),
+and not the seed scripts.
+
+| Piece | Role |
+| --- | --- |
+| `db/migrations/0001_auth_schema.sql` | Authoritative schema definition, version 1 |
+| `db/auth-schema.json` | Shared manifest: expected version + required tables/columns (read by app and scripts) |
+| `scripts/migrate.mjs` | Explicit runner: preflight, transactional apply, verify, guarded rollback |
+| `workbench_schema_migrations` | Ledger table recording applied version + file checksum |
+| `lib/auth-server.ts` (`verifyAuthSchema`) | Runtime **verify-only**; fails closed, never runs DDL |
+| `scripts/seed-owners.mjs`, `scripts/create-owner.mjs` | Refuse to run until the expected version is recorded |
+
+Migration 0001 covers: `workbench_users` (including
+`must_change_password` and the widened `Active/Disabled/Pending/Rejected`
+status constraint), case-insensitive email unique index,
+`workbench_sessions`, `workbench_password_resets`,
+`workbench_approval_tokens`, `workbench_login_otps` (including
+`resends`), `workbench_rate_limits`, their indexes, and the version
+ledger. It is additive and converges from an empty database, the legacy
+main-branch schema, or a partial schema left by the old runtime DDL.
+Existing accounts and sessions are preserved.
+
+## Deploy order
+
+1. **Backup** (below).
+2. **Preflight / verify current state** — read-only, no writes:
+
+   ```bash
+   DATABASE_URL='<neon connection string>' npm run db:migrate:check
+   ```
+
+   Before the first apply this exits non-zero reporting the schema as
+   not migrated; that is the expected pre-migration state, and the
+   currently deployed build keeps working because the migration is
+   additive and backward compatible.
+3. **Apply** — preflight data checks, then all DDL + version row +
+   checksum in **one transaction** (all-or-nothing):
+
+   ```bash
+   DATABASE_URL='<neon connection string>' npm run db:migrate
+   ```
+
+   Preflight aborts before any DDL if duplicate case-insensitive
+   emails or unexpected status values exist; resolve those manually
+   (nothing is merged or deleted automatically) and re-run. Re-running
+   after a successful apply is a checksum-verified no-op. If the
+   migration file was edited after being applied, the runner refuses
+   on checksum drift — ship schema changes as a new versioned
+   migration, never by editing an applied one.
+4. **Verify**: `npm run db:migrate:check` must exit 0.
+5. **Deploy the application build** that expects this version. Until
+   step 3 has run, that build fails closed on auth routes with a clear
+   "schema is not migrated" error (structured log event
+   `workbench-auth-schema-not-migrated`) instead of improvising DDL.
+   So: migrate first, deploy second.
+6. **Seed owners** only after steps 3–4 (the seed refuses otherwise):
+
+   ```bash
+   DATABASE_URL='<neon connection string>' \
+   OWNER_SEED_EMAILS='owner-a@example.com,owner-b@example.com' \
+   node scripts/seed-owners.mjs
+   ```
+
+   Run it only in an owner-controlled local terminal; temporary
+   passwords print once there and nowhere else.
+
+Never put the real `DATABASE_URL` in GitHub, chat, tickets, or logs;
+pass it through the shell environment of the operator machine only.
+
+## Backup
+
+Take one before applying, even though the migration is additive:
+
+- **Neon branch (preferred):** in the Neon console, create a branch of
+  the production database (instant copy-on-write snapshot). Record the
+  branch name/time in the change log; delete it after the deploy is
+  verified. Neon point-in-time restore is the fallback if no branch
+  was taken.
+- **Or a logical dump** from an operator machine with `pg_dump`
+  installed (connection string via environment, never committed):
+
+  ```bash
+  pg_dump "$DATABASE_URL" --format=custom --file=workbench-pre-0001.dump
+  ```
+
+  Store the dump somewhere access-controlled; it contains password
+  hashes and session token hashes.
+
+## Rollback / mitigation
+
+- **Preferred: roll back the application deploy only.** Migration 0001
+  is additive and backward compatible; the previous build runs fine
+  against the migrated schema, and no data is lost. Do this first for
+  any post-deploy problem.
+- **Schema rollback (destructive, last resort):**
+  `db/migrations/0001_auth_schema.rollback.sql` drops the approval,
+  OTP, password-reset and rate-limit tables (transient data),
+  `must_change_password`, and restores the legacy status constraint;
+  users and sessions are preserved. It is guarded:
+
+  ```bash
+  DATABASE_URL='<neon connection string>' \
+  WORKBENCH_MIGRATION_ROLLBACK_CONFIRM=0001_auth_schema \
+  npm run db:migrate:rollback
+  ```
+
+  The runner refuses without the confirmation variable, and refuses
+  while `Pending`/`Rejected` or `must_change_password` accounts exist
+  (reverting would strand them). After a schema rollback, the current
+  application build fails closed until the migration is re-applied or
+  the code is rolled back too — plan both together. Restore from the
+  backup/branch instead if account data itself is damaged.
+
+## Failure modes
+
+- **App logs `workbench-auth-schema-not-migrated`:** migration not yet
+  applied to the database the app points at. Run steps 2–4 against
+  that database; no restart is needed (failed verification is not
+  cached).
+- **`db:migrate` preflight failure:** duplicate emails or unexpected
+  statuses; fix data manually, re-run. No partial DDL was applied.
+- **Checksum drift:** an applied migration file was edited. Restore
+  the original file; express the change as migration 0002.
+- **Seed refuses to run:** expected behaviour before step 3; migrate
+  first. The seed never migrates on its own.

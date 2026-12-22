@@ -11,7 +11,20 @@ The Workbench uses server-side Neon PostgreSQL sessions. Copy `.env.example` to 
 - `GRITGRID_AI_API_TOKEN`: server-only general bearer token (backend shared `API_AUTH_TOKEN`); structurally cannot resolve approvals.
 - `GRITGRID_AI_APPROVER_TOKEN`: server-only token for the named backend principal `workbench-approver` (in backend `API_PRINCIPAL_TOKENS`); used solely for exact `POST approvals/{id}/approve|reject` proxy calls after an OWNER session check. Never `NEXT_PUBLIC_`; if unset, decisions fail closed (503, no fallback to the general token).
 
-Create the first owner account from a shell with credentials supplied only through environment variables:
+Database schema is managed by one explicit, versioned migration — the
+app and seed scripts never create or alter tables, and fail closed
+until the expected schema version is recorded. Apply it before
+deploying a build that expects it, then verify:
+
+```bash
+DATABASE_URL='<neon connection string>' npm run db:migrate
+DATABASE_URL='<neon connection string>' npm run db:migrate:check
+```
+
+Preflight, backup, deploy order and rollback/mitigation:
+[docs/auth-schema-migration.md](docs/auth-schema-migration.md).
+
+Create the first owner account (after the migration above) from a shell with credentials supplied only through environment variables:
 
 ```powershell
 $env:DATABASE_URL = "..."
@@ -83,5 +96,5 @@ OWNER_SEED_EMAILS="owner-a@example.com,owner-b@example.com" \
 node scripts/seed-owners.mjs
 ```
 
-Do not run the production seed until seed-safety/migration blockers are
-reviewed and the owner-approved secure procedure is ready.
+The seed refuses to run until the migration above has been applied
+(`npm run db:migrate`); it never migrates schema itself.

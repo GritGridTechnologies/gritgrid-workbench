@@ -2,6 +2,7 @@ import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
 import { generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./owner-provisioning.mjs"
+import { requireMigratedSchema } from "./migration-lib.mjs"
 
 /**
  * Owner provisioning — insert-only and idempotent.
@@ -31,8 +32,10 @@ import { generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./
  * clear the terminal scrollback. They are not written to any file,
  * log, GitHub, or chat. Rerunning prints no passwords (all skipped).
  *
- * Do NOT run against production until the migration/seed-safety
- * blockers are reviewed and the owner-approved procedure is ready.
+ * Schema: this script performs NO schema migration. It refuses to run
+ * until the explicit versioned migration has been applied
+ * (`npm run db:migrate`, docs/auth-schema-migration.md) and the
+ * expected schema version is recorded in the database.
  */
 const databaseUrl = process.env.DATABASE_URL?.trim()
 const { emails, error } = parseSeedEmails(process.env.OWNER_SEED_EMAILS)
@@ -44,11 +47,9 @@ if (!databaseUrl || error) {
 }
 
 const sql = neon(databaseUrl)
-await sql`CREATE TABLE IF NOT EXISTS workbench_users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('OWNER', 'MANAGER', 'EMPLOYEE')), status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected')), must_change_password BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_login_at TIMESTAMPTZ)`
-await sql`ALTER TABLE workbench_users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE`
-await sql`CREATE UNIQUE INDEX IF NOT EXISTS workbench_users_email_lower_idx ON workbench_users (LOWER(email))`
-await sql`ALTER TABLE workbench_users DROP CONSTRAINT IF EXISTS workbench_users_status_check`
-await sql`ALTER TABLE workbench_users ADD CONSTRAINT workbench_users_status_check CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected'))`
+// Canonical migration path only: verify the recorded schema version and
+// refuse (without creating/altering anything) until db:migrate has run.
+await requireMigratedSchema(sql, "seed-owners")
 
 const existingRows = await sql`SELECT email FROM workbench_users WHERE LOWER(email) = ANY(${emails})`
 const plan = planProvisioning(emails, existingRows.map((r) => r.email))

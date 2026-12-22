@@ -13,6 +13,10 @@ import {
   validateNewPassword, type AccountStatus,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
+import {
+  EXPECTED_AUTH_SCHEMA_VERSION, REQUIRED_AUTH_COLUMNS, REQUIRED_AUTH_TABLES,
+  evaluateAuthSchema, missingAuthObjects,
+} from "./auth-schema"
 
 export const SESSION_COOKIE = "gg_session"
 export const SESSION_TTL_SECONDS = 60 * 60 * 8
@@ -25,7 +29,7 @@ type UserRow = {
   status: AccountStatus
 }
 
-let schemaPromise: Promise<void> | null = null
+let schemaVerifyPromise: Promise<void> | null = null
 
 function database() {
   const url = process.env.DATABASE_URL?.trim()
@@ -33,83 +37,61 @@ function database() {
   return neon(url)
 }
 
-export function ensureAuthSchema() {
-  if (!schemaPromise) {
+/**
+ * Verify (never mutate) the auth schema. The schema is created only by
+ * the explicit, versioned migration db/migrations/0001_auth_schema.sql
+ * applied via `npm run db:migrate`; startup and requests run no DDL.
+ * If the recorded version is missing/older than expected, or required
+ * tables/columns are absent, this fails closed with a clear error so
+ * the operator runs the migration instead of the app silently
+ * improvising schema during a request. Verification is cached per
+ * process after success; failures are not cached, so applying the
+ * migration recovers without a restart.
+ */
+export function verifyAuthSchema() {
+  if (!schemaVerifyPromise) {
     const sql = database()
-    schemaPromise = (async () => {
-      await sql`CREATE TABLE IF NOT EXISTS workbench_users (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('OWNER', 'MANAGER', 'EMPLOYEE')),
-        status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected')),
-        must_change_password BOOLEAN NOT NULL DEFAULT FALSE,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        last_login_at TIMESTAMPTZ
-      )`
-      await sql`CREATE UNIQUE INDEX IF NOT EXISTS workbench_users_email_lower_idx ON workbench_users (LOWER(email))`
-      // Forced first-login password change for provisioned owners.
-      // Existing rows default FALSE, so the current owner is untouched.
-      await sql`ALTER TABLE workbench_users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE`
-      await sql`CREATE TABLE IF NOT EXISTS workbench_password_resets (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
-        token_hash TEXT NOT NULL UNIQUE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        used_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`
-      await sql`CREATE TABLE IF NOT EXISTS workbench_sessions (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
-        token_hash TEXT NOT NULL UNIQUE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`
-      await sql`CREATE INDEX IF NOT EXISTS workbench_sessions_user_idx ON workbench_sessions (user_id)`
-      await sql`CREATE INDEX IF NOT EXISTS workbench_sessions_expiry_idx ON workbench_sessions (expires_at)`
-      // Widen status check on pre-existing tables (Pending/Rejected for
-      // sign-up approval). Race-safe on concurrent cold starts.
-      await sql`DO $$ BEGIN
-        ALTER TABLE workbench_users DROP CONSTRAINT IF EXISTS workbench_users_status_check;
-        ALTER TABLE workbench_users ADD CONSTRAINT workbench_users_status_check CHECK (status IN ('Active', 'Disabled', 'Pending', 'Rejected'));
-      EXCEPTION WHEN duplicate_object THEN NULL; END $$`
-      await sql`CREATE TABLE IF NOT EXISTS workbench_approval_tokens (
-        nonce TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
-        action TEXT NOT NULL CHECK (action IN ('approve', 'reject')),
-        expires_at TIMESTAMPTZ NOT NULL,
-        used_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`
-      await sql`CREATE TABLE IF NOT EXISTS workbench_login_otps (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
-        challenge_hash TEXT NOT NULL UNIQUE,
-        code_hash TEXT NOT NULL,
-        attempts INT NOT NULL DEFAULT 0,
-        resends INT NOT NULL DEFAULT 0,
-        expires_at TIMESTAMPTZ NOT NULL,
-        last_sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        consumed_at TIMESTAMPTZ,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`
-      await sql`ALTER TABLE workbench_login_otps ADD COLUMN IF NOT EXISTS resends INT NOT NULL DEFAULT 0`
-      // DB-backed rate limits (shared across serverless instances).
-      // Keys are stored only as SHA-256 hashes (they embed IP/email).
-      await sql`CREATE TABLE IF NOT EXISTS workbench_rate_limits (
-        key_hash TEXT PRIMARY KEY,
-        window_start TIMESTAMPTZ NOT NULL,
-        count INT NOT NULL DEFAULT 0
-      )`
+    schemaVerifyPromise = (async () => {
+      const tableRows = (await sql`
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = ANY(${[...REQUIRED_AUTH_TABLES]})`) as Array<{ table_name: string }>
+      const tables = new Set(tableRows.map((r) => r.table_name))
+      const columnRows = (await sql`
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = ANY(${Object.keys(REQUIRED_AUTH_COLUMNS)})`) as Array<{
+        table_name: string
+        column_name: string
+      }>
+      const columns = new Set(columnRows.map((r) => `${r.table_name}.${r.column_name}`))
+      let appliedVersion: number | null = null
+      if (tables.has("workbench_schema_migrations")) {
+        const rows = (await sql`
+          SELECT version FROM workbench_schema_migrations
+          ORDER BY version DESC LIMIT 1`) as Array<{ version: number }>
+        if (rows.length > 0) appliedVersion = Number(rows[0].version)
+      }
+      const verdict = evaluateAuthSchema({
+        appliedVersion,
+        missingObjects: missingAuthObjects(tables, columns),
+      })
+      if (!verdict.ok) {
+        console.error(
+          JSON.stringify({
+            event: "workbench-auth-schema-not-migrated",
+            expectedVersion: EXPECTED_AUTH_SCHEMA_VERSION,
+            appliedVersion,
+          }),
+        )
+        throw new Error(verdict.error)
+      }
     })().catch((error) => {
-      schemaPromise = null
+      schemaVerifyPromise = null
       throw error
     })
   }
-  return schemaPromise
+  return schemaVerifyPromise
 }
 
 function toUser(row: UserRow): AuthUser {
@@ -131,7 +113,7 @@ const DUMMY_PASSWORD_HASH = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO7ZBJkVqJzJzJzJzJzJzJzJ
 
 /** Atomic DB-backed fixed-window rate limit; true when over the limit. */
 export async function dbRateLimited(key: string, limit: number, windowSeconds: number): Promise<boolean> {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const keyHash = hashToken(`ratelimit:${key}`)
   const rows = (await sql`INSERT INTO workbench_rate_limits (key_hash, window_start, count)
@@ -168,7 +150,7 @@ async function issueSession(row: UserRow) {
 }
 
 async function findUserByEmail(email: string) {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const rows = (await sql`SELECT id, name, email, password_hash, role, status, must_change_password FROM workbench_users WHERE LOWER(email) = LOWER(${email.trim()}) LIMIT 1`) as Array<UserRow & { password_hash: string; must_change_password: boolean }>
   return rows[0] ?? null
@@ -212,7 +194,7 @@ export async function beginLogin(email: string, password: string) {
 }
 
 export async function resendOtp(challenge: string) {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const secret = authSecret()
   if (!secret) throw new Error("Sign in again to get a new code.")
   const sql = database()
@@ -243,7 +225,7 @@ export async function resendOtp(challenge: string) {
 
 /** Step 2 of login: verify OTP, then issue the session + login notification. */
 export async function verifyOtpAndLogin(challenge: string, code: string) {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const secret = authSecret()
   if (!secret) throw new Error("Invalid or expired code. Sign in again.")
   const sql = database()
@@ -279,7 +261,7 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
 
 /** Public sign-up: creates a Pending EMPLOYEE; caller returns a generic message. */
 export async function signUp(name: string, email: string, password: string): Promise<void> {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   // Hash first, always: existing-email and new-email paths do the same
   // expensive work, and the insert itself is conflict-safe (M3).
@@ -328,7 +310,7 @@ export async function decideByToken(token: string) {
   if (!secret) throw new Error("Approval links are not configured.")
   const payload = verifyApprovalToken(token, secret)
   if (!payload) throw new Error("This approval link is invalid or expired.")
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const claimed = (await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE nonce = ${payload.nonce} AND user_id = ${payload.userId} AND action = ${payload.action} AND used_at IS NULL AND expires_at > NOW() RETURNING nonce`) as unknown[]
   if (claimed.length === 0) throw new Error("This approval link was already used or expired.")
@@ -353,20 +335,20 @@ async function applyDecision(userId: string, action: "approve" | "reject") {
 }
 
 export async function listPendingUsers() {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   return (await sql`SELECT id, name, email, created_at FROM workbench_users WHERE status = 'Pending' ORDER BY created_at ASC LIMIT 100`) as Array<{ id: string; name: string; email: string; created_at: string }>
 }
 
 export async function decidePendingUser(userId: string, action: "approve" | "reject") {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   return applyDecision(userId, action)
 }
 
 export async function getSession(): Promise<AuthSession | null> {
   const token = (await cookies()).get(SESSION_COOKIE)?.value
   if (!token) return null
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const rows = (await sql`SELECT u.id, u.name, u.email, u.role, u.status, s.expires_at FROM workbench_sessions s JOIN workbench_users u ON u.id = s.user_id WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > NOW() AND u.status = 'Active' AND u.must_change_password = FALSE LIMIT 1`) as Array<UserRow & { expires_at: string }>
   const row = rows[0]
@@ -382,9 +364,16 @@ export async function destroySession() {
   const cookieStore = await cookies()
   const token = cookieStore.get(SESSION_COOKIE)?.value
   if (token && process.env.DATABASE_URL) {
-    await ensureAuthSchema()
-    const sql = database()
-    await sql`DELETE FROM workbench_sessions WHERE token_hash = ${hashToken(token)}`
+    try {
+      await verifyAuthSchema()
+      const sql = database()
+      await sql`DELETE FROM workbench_sessions WHERE token_hash = ${hashToken(token)}`
+    } catch {
+      // Logout must always clear the cookie, even if the schema is not
+      // migrated yet or the DB is unreachable; the orphaned session row
+      // still expires on its own and getSession fails closed meanwhile.
+      console.error(JSON.stringify({ event: "workbench-logout-session-delete-failed" }))
+    }
   }
   cookieStore.delete(SESSION_COOKIE)
 }
@@ -422,7 +411,7 @@ export async function hashPassword(password: string) {
 export async function changePasswordWithResetToken(resetToken: string, newPassword: string) {
   const policyError = validateNewPassword(newPassword)
   if (policyError) throw new Error(policyError)
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const rows = (await sql`SELECT r.id, r.user_id, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status
     FROM workbench_password_resets r JOIN workbench_users u ON u.id = r.user_id
@@ -454,7 +443,7 @@ export async function changePasswordWithResetToken(resetToken: string, newPasswo
 }
 
 export async function createOwner(name: string, email: string, password: string) {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const passwordHash = await hashPassword(password)
   const id = `USR-${randomUUID()}`
