@@ -129,22 +129,32 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   const [resourceErrorStatuses, setResourceErrorStatuses] = React.useState<Record<string, number | null>>({})
   const [healthOk, setHealthOk] = React.useState<boolean | null>(null)
   const [profileOpen, setProfileOpen] = React.useState(false)
+  const loadInFlight = React.useRef(false)
 
   const loadData = React.useCallback(async (quiet = false) => {
+    // Overlapping interval/manual/mutation refreshes raced each other:
+    // a slow older load could overwrite newer data and the fan-out
+    // multiplied backend load. One load at a time; the next interval
+    // tick retries.
+    if (loadInFlight.current) return
+    loadInFlight.current = true
+    try {
     quiet ? setRefreshing(true) : setLoading(true)
     setError(null)
     const results = await Promise.allSettled([
-      aiClient.getHealth(), aiClient.getAgents(), aiClient.getTasks(), aiClient.getApprovals("pending"), aiClient.getApprovals("approved"), aiClient.getApprovals("rejected"),
+      aiClient.getHealth(), aiClient.getAgents(), aiClient.getTasks(), aiClient.getApprovals(),
       aiClient.getArtifacts(), aiClient.getProviders(), aiClient.getWorkforceStatus(), aiClient.getRuns(50), aiClient.getEvents(50),
     ])
-    const [healthResult, agentsResult, tasksResult, approvalsResult, approvedResult, rejectedResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
+    const [healthResult, agentsResult, tasksResult, approvalsResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
     const errorStatusOf = (result: PromiseSettledResult<unknown>) => result.status === "fulfilled" ? null : result.reason instanceof AiApiError ? result.reason.status : 0
     setResourceErrorStatuses({ agents: errorStatusOf(agentsResult), tasks: errorStatusOf(tasksResult), providers: errorStatusOf(providersResult), approvals: errorStatusOf(approvalsResult), artifacts: errorStatusOf(artifactsResult), runs: errorStatusOf(runsResult), events: errorStatusOf(eventsResult), status: errorStatusOf(statusResult) })
     setHealthOk(healthResult.status === "fulfilled")
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
     if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
-    if (approvalsResult.status === "fulfilled") setApprovals(approvalsResult.value)
-    if (approvedResult.status === "fulfilled" && rejectedResult.status === "fulfilled") setAllApprovals([...(approvalsResult.status === "fulfilled" ? approvalsResult.value : []), ...approvedResult.value, ...rejectedResult.value])
+    if (approvalsResult.status === "fulfilled") {
+      setAllApprovals(approvalsResult.value)
+      setApprovals(approvalsResult.value.filter((approval) => approval.status === "pending"))
+    }
     if (artifactsResult.status === "fulfilled") setArtifacts(artifactsResult.value)
     if (providersResult.status === "fulfilled") { setProviders(providersResult.value.providers); setProviderRouting(providersResult.value.routing ?? {}) }
     if (runsResult.status === "fulfilled") setRuns(runsResult.value)
@@ -167,6 +177,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     }
     setLoading(false)
     setRefreshing(false)
+    } finally {
+      loadInFlight.current = false
+    }
   }, [])
 
   function openTask(task: TaskRecord) {
@@ -201,6 +214,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     event.preventDefault()
     if (!user) { router.push(loginPath); return }
     if (!canMutate(user.role)) { setNotice("Your role cannot create AI tasks."); return }
+    if (busyId === "ceo") return
     const submission = ceoSubmission(ceoMode, goal)
     if (!submission) { setNotice("Enter a goal first (maximum 10,000 characters)."); return }
     setBusyId("ceo")
@@ -275,8 +289,12 @@ function Dashboard({ ceoOnly, backendStatus, status, statusErrorStatus, agents, 
   // renders an em dash, loading an ellipsis (metricDisplay/dashboardMetric).
   const value = (metric: number | undefined, fallback?: number, fallbackErrorStatus?: number | null) =>
     dashboardMetric({ loading, metric, statusErrorStatus, fallback, fallbackErrorStatus })
-  const agentsState = resourceState({ loading, errorStatus: agentsErrorStatus })
-  const providersState = resourceState({ loading, errorStatus: providersErrorStatus })
+  const staleState = (count: number, errorStatus: number | null) =>
+    !loading && count > 0 && errorStatus !== null && errorStatus !== 401 && errorStatus !== 403
+      ? "ready" as const
+      : resourceState({ loading, errorStatus })
+  const agentsState = staleState(agents.length, agentsErrorStatus)
+  const providersState = staleState(providers.length, providersErrorStatus)
   const cards = [["Total agents", metricDisplay(agentsState, agents.length), Users], ["Available agents", metricDisplay(agentsState, agents.filter((agent) => agentAvailability(agent) === "available").length), CheckCircle2], ["Running tasks", value(status?.running_tasks), ClipboardList], ["Pending tasks", value(status?.pending_tasks), ClipboardList], ["Pending approvals", value(status?.pending_approvals, approvals.length, approvalsErrorStatus), ShieldCheck], ["Completed tasks", value(status?.completed_tasks), CheckCircle2], ["Failed tasks", value(status?.failed_tasks), XCircle], ["Artifacts", value(status?.artifact_count, artifacts.length, artifactsErrorStatus), FileBox], ["Providers reported", metricDisplay(providersState, providers.length), Zap]] as const
   return <><section className="overviewHero"><div><span className="workbenchEyebrow cyanEyebrow">GRITGRID AI WORKFORCE</span><h3>Human judgment, <em>machine momentum.</em></h3><p>Track the agents, tasks, approvals, and artifacts that the backend is coordinating right now.</p></div><div className="heroSignal"><div className="signalCore"><Activity className="size-6" /></div><span>Backend state</span><small>{backendStatus.label}</small></div></section>{!ceoOnly && <div className="metricGrid">{cards.map(([label, count, Icon]) => <article className="metricCard" key={label}><div className="metricTop"><span>{label}</span><Icon className="size-4" /></div><strong>{count}</strong><small>Reported by backend</small></article>)}</div>}<div className="contentGrid"><section className="surfacePanel commandPanel"><span className="workbenchEyebrow">CEO CONTROL CENTRE</span><h3>Submit a goal to the CEO</h3><p>Describe a goal. The backend decides the plan, agents, dependencies, and approvals.</p><div className="modeToggle" role="group" aria-label="CEO submission mode"><button type="button" className={cn("filterButton", mode === "plan" && "filterButtonActive")} aria-pressed={mode === "plan"} onClick={() => setMode("plan")}>Plan only</button><button type="button" className={cn("filterButton", mode === "execute" && "filterButtonActive")} aria-pressed={mode === "execute"} onClick={() => setMode("execute")}>Plan + execute</button></div><p><small>{mode === "plan" ? "Plan only persists the CEO plan and its tasks; nothing is executed until tasks are run or the workflow is resumed." : "Plan + execute runs eligible tasks immediately; approval-gated tasks still wait for an owner decision."}</small></p><form onSubmit={onCreate}><textarea aria-label="AI task goal" value={goal} maxLength={10000} onChange={(event) => setGoal(event.target.value)} placeholder="Create a campaign proposal for the Hyderabad student market." rows={4} /><button className="primaryButton" disabled={busy || !goal.trim() || !canAct}><Play className="size-4" />{busy ? "Submitting goal" : mode === "plan" ? "Create CEO plan" : "Run CEO objective"}</button>{!canAct && <small>{signedIn ? "Your role cannot submit CEO goals." : "Sign in to submit a CEO goal."}</small>}</form>{result && <CeoResultPanel result={result} canAct={canAct} busyId={resumeBusyId} onResume={onResume} />}</section><section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">CONTROL SURFACES</span><h3>Open a view</h3></div></div><div className="quickActions">{(["Agents", "Tasks", "Workflows", "Approvals", "Artifacts", "Providers"] as View[]).map((item) => <button key={item} onClick={() => onNavigate(item)}><ChevronRight className="size-4" /><span><strong>{item}</strong><small>Inspect current backend data</small></span></button>)}</div></section></div></>
 }

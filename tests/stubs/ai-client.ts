@@ -5,6 +5,7 @@ import { routeTestState } from "./route-test-state.ts"
  * upstream (and its server-side backend credential) is never reached for
  * rejected requests, and returns a canned 200 otherwise.
  */
+export const MUTATION_UPSTREAM_TIMEOUT_MS = 60_000
 export class BackendConfigError extends Error {
   constructor(message: string) { super(message); this.name = "BackendConfigError" }
 }

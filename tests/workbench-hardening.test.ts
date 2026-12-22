@@ -349,3 +349,20 @@ test("P2: artifact URLs are HTTPS-only arbitrary-host by documented constraint",
   )
   assert.match(dashboard, /referrerPolicy="no-referrer"/)
 })
+
+test("transient refresh failure preserves previously loaded data (owner live test)", () => {
+  const stale = resourceCopy({ loading: false, errorStatus: 504, count: 38, noun: "tasks" })
+  assert.equal(stale.state, "ready")
+  assert.equal(stale.stale, true)
+  assert.match(stale.detail, /last loaded tasks/)
+  // No retained data: still honest unavailable, never a false empty.
+  const empty = resourceCopy({ loading: false, errorStatus: 504, count: 0, noun: "tasks" })
+  assert.equal(empty.state, "unavailable")
+  // Auth failure never shows retained protected data.
+  const guest = resourceCopy({ loading: false, errorStatus: 401, count: 38, noun: "tasks" })
+  assert.equal(guest.state, "guest-restricted")
+  // Dashboard metrics keep retained values on transient failure.
+  assert.equal(dashboardMetric({ loading: false, metric: 38, statusErrorStatus: 504 }), "38")
+  assert.equal(dashboardMetric({ loading: false, metric: undefined, statusErrorStatus: 504, fallback: 12, fallbackErrorStatus: 0 }), "12")
+  assert.equal(dashboardMetric({ loading: false, metric: 38, statusErrorStatus: 401 }), "—")
+})

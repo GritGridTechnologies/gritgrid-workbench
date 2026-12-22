@@ -25,6 +25,11 @@ import { normalizeBackendBaseUrl, type BackendTokenKind } from "../workbench-hel
 // the proxy's upstream timeout so the proxy diagnostic is not lost.
 const REQUEST_TIMEOUT_MS = 20_000
 const UPSTREAM_TIMEOUT_MS = 12_000
+// CEO plan/execute can legitimately run longer than a read; a 12s
+// upstream abort left the UI "Submitting goal" then failed a request
+// the backend may still have persisted (duplicate on retry).
+const MUTATION_REQUEST_TIMEOUT_MS = 75_000
+export const MUTATION_UPSTREAM_TIMEOUT_MS = 60_000
 
 export class BackendConfigError extends Error {
   constructor(message: string) { super(message); this.name = "BackendConfigError" }
@@ -53,9 +58,13 @@ function apiUrl() {
   return value
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
+): Promise<T> {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
@@ -88,6 +97,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 }
 
+// Agent detail records change rarely; refetching all of them on every
+// 20s dashboard refresh multiplied backend load (12 agents = 12 extra
+// upstream calls per tick) and contributed to intermittent timeouts.
+const AGENT_DETAIL_TTL_MS = 5 * 60_000
+const agentDetailCache = new Map<string, { at: number; detail: Omit<AgentSummary, "available"> }>()
+
 export const aiClient = {
   getHealth: () => request<AiHealth>("/health"),
   getAgents: async () => {
@@ -95,9 +110,16 @@ export const aiClient = {
     return Promise.all(
       agents.map(async (agent) => {
         try {
-          const detail = await request<Omit<AgentSummary, "available">>(
-            `/agents/${encodeURIComponent(agent.name)}`,
-          )
+          const cached = agentDetailCache.get(agent.name)
+          const detail =
+            cached && Date.now() - cached.at < AGENT_DETAIL_TTL_MS
+              ? cached.detail
+              : await request<Omit<AgentSummary, "available">>(
+                  `/agents/${encodeURIComponent(agent.name)}`,
+                ).then((fresh) => {
+                  agentDetailCache.set(agent.name, { at: Date.now(), detail: fresh })
+                  return fresh
+                })
           return {
             ...agent,
             ...detail,
@@ -142,10 +164,11 @@ export const aiClient = {
     request<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }),
   // Plan + execute: POST /orchestrator/run {objective}.
   runObjective: (objective: string) =>
-    request<ObjectiveResult>("/orchestrator/run", {
-      method: "POST",
-      body: JSON.stringify({ objective }),
-    }),
+    request<ObjectiveResult>(
+      "/orchestrator/run",
+      { method: "POST", body: JSON.stringify({ objective }) },
+      MUTATION_REQUEST_TIMEOUT_MS,
+    ),
   // Resume a persisted workflow: POST /orchestrator/workflows/{id}/resume.
   resumeWorkflow: (workflowId: string) =>
     request<CEOTaskResponse>(
@@ -154,10 +177,11 @@ export const aiClient = {
     ),
   // Plan only: POST /api/agents/ceo/tasks {goal} (proxied as agents/ceo/tasks).
   createCeoTask: (input: CEOTaskRequest) =>
-    request<CEOTaskResponse>("/agents/ceo/tasks", {
-      method: "POST",
-      body: JSON.stringify(input),
-    }),
+    request<CEOTaskResponse>(
+      "/agents/ceo/tasks",
+      { method: "POST", body: JSON.stringify(input) },
+      MUTATION_REQUEST_TIMEOUT_MS,
+    ),
 }
 
 /**
@@ -169,9 +193,10 @@ export async function proxyAiRequest(
   path: string,
   init: RequestInit = {},
   tokenKind: BackendTokenKind = "general",
+  timeoutMs: number = UPSTREAM_TIMEOUT_MS,
 ): Promise<Response> {
   const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS)
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")

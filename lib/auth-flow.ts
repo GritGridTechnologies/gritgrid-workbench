@@ -165,11 +165,20 @@ export type PasswordResetState = {
   status: string
 }
 
-/** Pure gate for consuming a forced-reset challenge. */
+/**
+ * Pure gate for consuming a reset challenge. The challenge is issued
+ * only after password+OTP (forced first-login change) or via a link
+ * emailed to the account address (forgot password); possession of the
+ * single-use, short-lived, hash-at-rest token is the proof, so
+ * mustChangePassword is not required. Non-Active accounts never reset.
+ */
 export function passwordResetRejection(state: PasswordResetState, nowMs: number = Date.now()): string | null {
   if (state.used) return "This password-change link was already used. Sign in again."
   if (state.expiresAtMs <= nowMs) return "This password-change step expired. Sign in again."
-  if (!state.mustChangePassword || state.status !== "Active")
-    return "Password change is not required for this account. Sign in again."
+  if (state.status !== "Active")
+    return "Password change is not available for this account. Sign in again."
   return null
 }
+
+export const FORGOT_PASSWORD_GENERIC_MESSAGE =
+  "If an active account exists for that email, a password-reset link has been sent. It expires in 15 minutes."

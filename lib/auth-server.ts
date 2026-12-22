@@ -429,17 +429,39 @@ export async function changePasswordWithResetToken(resetToken: string, newPasswo
   })
   if (rejection) throw new Error(rejection)
   if (await bcrypt.compare(newPassword, row.password_hash))
-    throw new Error("Choose a password different from the temporary password.")
+    throw new Error("Choose a password different from your current password.")
   const claimed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${row.id} AND used_at IS NULL AND expires_at > NOW() RETURNING id`) as unknown[]
   if (claimed.length === 0) throw new Error("This password-change step was already used. Sign in again.")
   const passwordHash = await hashPassword(newPassword)
   const updated = (await sql`UPDATE workbench_users SET password_hash = ${passwordHash}, must_change_password = FALSE, updated_at = NOW()
-    WHERE id = ${row.user_id} AND must_change_password = TRUE AND status = 'Active' RETURNING id`) as unknown[]
-  if (updated.length === 0) throw new Error("Password change is not required for this account. Sign in again.")
+    WHERE id = ${row.user_id} AND status = 'Active' RETURNING id`) as unknown[]
+  if (updated.length === 0) throw new Error("Password change is not available for this account. Sign in again.")
   await sql`DELETE FROM workbench_sessions WHERE user_id = ${row.user_id}`
   await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.user_id} AND consumed_at IS NULL`
   await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND used_at IS NULL`
   return { passwordChanged: true as const }
+}
+
+/**
+ * Forgot password: email a single-use reset link to the account address.
+ * Always resolves the same way whether or not an active account exists
+ * (no enumeration); the route returns one generic message. The token
+ * rides in the URL fragment so it is not sent to servers in request
+ * lines/logs. Owner approval/access controls are unchanged: only
+ * existing Active accounts can reset, and no session is issued.
+ */
+export async function requestPasswordReset(email: string) {
+  const row = await findUserByEmail(email)
+  if (!row || row.status !== "Active" || !emailConfigured()) return
+  const sql = database()
+  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL`
+  const resetToken = randomBytes(32).toString("base64url")
+  await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, expires_at) VALUES (${randomUUID()}, ${row.id}, ${hashToken(resetToken)}, ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+  const msg = emailMessages.passwordReset(`${baseUrl()}/reset-password#token=${resetToken}`)
+  const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)
+  if (!result.sent) {
+    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL`
+  }
 }
 
 export async function createOwner(name: string, email: string, password: string) {

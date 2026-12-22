@@ -17,6 +17,7 @@ export type EmailKind =
   | "rejection"
   | "otp"
   | "login-notification"
+  | "password-reset"
 
 export type EmailResult = { sent: boolean; reason?: string }
 
@@ -100,6 +101,12 @@ export const emailMessages = {
     return {
       subject: "Your GritGrid Workbench sign-in code",
       text: `Your one-time sign-in code is ${code}. It expires in 10 minutes. If you did not try to sign in, ignore this email and tell the owner.`,
+    }
+  },
+  passwordReset(link: string) {
+    return {
+      subject: "Reset your GritGrid Workbench password",
+      text: `Use this single-use link within 15 minutes to set a new Workbench password:\n\n${link}\n\nIf you did not request this, ignore this email; your password is unchanged.`,
     }
   },
   loginNotification(atIso: string) {

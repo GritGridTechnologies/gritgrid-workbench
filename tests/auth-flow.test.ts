@@ -92,10 +92,11 @@ test("forced reset: policy and challenge gates", () => {
   assert.equal(passwordResetRejection(live, now), null)
   assert.match(passwordResetRejection({ ...live, used: true }, now)!, /already used/)
   assert.match(passwordResetRejection({ ...live, expiresAtMs: now - 1 }, now)!, /expired/)
-  // After the change the flag is cleared: the same challenge (and the
-  // temporary password behind it) can never drive another reset/login.
-  assert.match(passwordResetRejection({ ...live, mustChangePassword: false }, now)!, /not required/)
-  assert.match(passwordResetRejection({ ...live, status: "Disabled" }, now)!, /not required/)
+  // Forgot-password challenges are emailed to the account address, so
+  // mustChangePassword is not required; the single-use token is proof.
+  assert.equal(passwordResetRejection({ ...live, mustChangePassword: false }, now), null)
+  assert.match(passwordResetRejection({ ...live, status: "Disabled" }, now)!, /not available/)
+  assert.match(passwordResetRejection({ ...live, status: "Pending" }, now)!, /not available/)
   assert.equal(validateNewPassword("a-permanent-password"), null)
   assert.ok(validateNewPassword("short"))
   assert.ok(validateNewPassword("x".repeat(73)))

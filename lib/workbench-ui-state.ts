@@ -209,6 +209,8 @@ export interface ResourceCopyInput {
 
 export interface ResourceCopy {
   state: ResourceState
+  /** True when retained data is shown after a failed refresh. */
+  stale?: boolean
   /** Section heading (see listHeading). */
   heading: string
   /** Empty/error panel title for non-ready and true-empty states. */
@@ -234,6 +236,27 @@ export interface ResourceCopy {
  *   when the loaded list is actually empty.
  */
 export function resourceCopy(input: ResourceCopyInput): ResourceCopy {
+  // Transient refresh failure after a successful load must not blank
+  // previously loaded data (owner live test 2026-12-22: 38 tasks then
+  // "unavailable"). Retained rows stay visible, marked stale; the
+  // page-level banner still reports the partial failure. Auth failures
+  // (401/403) never show retained protected data.
+  const stale =
+    !input.loading &&
+    input.count > 0 &&
+    input.errorStatus !== null &&
+    input.errorStatus !== 401 &&
+    input.errorStatus !== 403
+  if (stale) {
+    return {
+      state: "ready",
+      stale: true,
+      heading: `${input.count} ${input.noun}`,
+      title: `${input.count} ${input.noun}`,
+      detail: `Refresh failed; showing the last loaded ${input.noun}. Use Refresh to retry.`,
+      badge: `${input.count} ${input.noun} (stale)`,
+    }
+  }
   const state = resourceState(input)
   const heading = listHeading(state, input.count, input.noun)
   switch (state) {
@@ -296,6 +319,21 @@ export interface DashboardMetricInput {
 export function dashboardMetric(input: DashboardMetricInput): string {
   const statusState = resourceState({ loading: input.loading, errorStatus: input.statusErrorStatus })
   if (statusState === "ready" && input.metric !== undefined) return metricDisplay(statusState, input.metric)
+  // Retained status/fallback values survive a transient (non-auth)
+  // refresh failure instead of blanking to an em dash.
+  const transient = (status: number | null | undefined) =>
+    status !== null && status !== undefined && status !== 401 && status !== 403
+  if (!input.loading && input.metric !== undefined && transient(input.statusErrorStatus)) {
+    return String(input.metric)
+  }
+  if (
+    !input.loading &&
+    input.fallback !== undefined &&
+    input.fallback > 0 &&
+    transient(input.fallbackErrorStatus)
+  ) {
+    return String(input.fallback)
+  }
   if (input.fallback !== undefined) {
     const fallbackState = resourceState({
       loading: input.loading,

@@ -138,7 +138,7 @@ function LoginForm() {
             catch (resendError) { setError(safeLoginError(statusOf(resendError))) }
           }}>Resend code</button>
         )}
-        <p className="loginIntro">New here? <Link href="/signup">Request an account</Link></p>
+        <p className="loginIntro">New here? <Link href="/signup">Request an account</Link> · <Link href="/forgot-password">Forgot password?</Link></p>
         <small className="loginSecurity">
           Sessions are encrypted, HTTP-only, and expire automatically.{" "}
           <Link href="/dashboard">Continue to the dashboard</Link> — workforce data requires sign-in.
