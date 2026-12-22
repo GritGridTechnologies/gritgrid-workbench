@@ -44,7 +44,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       | { user?: AuthUser; detail?: string }
       | null
     if (!response.ok || !payload?.user) {
-      throw new Error(payload?.detail ?? "Unable to sign in")
+      // Carry only the HTTP status; the login page maps it to a safe
+      // user-facing message and never echoes raw server detail.
+      throw Object.assign(new Error("Unable to sign in"), { status: response.status })
     }
     setUser(payload.user)
     return payload.user
