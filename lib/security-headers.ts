@@ -12,8 +12,13 @@
  *   Speed Insights (already dependencies in app/layout.tsx).
  * - style-src 'unsafe-inline': Tailwind/next-themes inline styles and
  *   React style attributes (e.g. progress/bar widths).
- * - img-src https: : artifact preview images are backend-provided URLs
- *   (already scheme-checked by safeArtifactUrl); data:/blob: cover
+ * - img-src https: : artifact preview images are provider-reported
+ *   backend URLs and this repo has no fixed artifact storage/CDN host
+ *   to allowlist (see the documented constraint on safeArtifactUrl in
+ *   lib/ceo-centre.ts, which enforces HTTPS-only, credential-free URLs
+ *   from the authenticated backend; previews render no-referrer).
+ *   Narrow this directive to the storage host(s) together with
+ *   safeArtifactUrl once the backend publishes one. data:/blob: cover
  *   generated previews.
  * - connect-src https://vitals.vercel-insights.com: Speed Insights
  *   beacons. All Workbench API traffic is same-origin (/api/...), so no

@@ -192,6 +192,121 @@ export function listHeading(state: ResourceState, count: number, noun: string): 
   }
 }
 
+export interface ResourceCopyInput {
+  loading: boolean
+  /** HTTP status of the failed request; 0 = network/timeout; null = ok. */
+  errorStatus: number | null
+  /** Loaded item count; only meaningful when the request succeeded. */
+  count: number
+  /** Plural noun for the resource, e.g. "agents", "approvals". */
+  noun: string
+  /** True-empty copy, shown only for a successfully loaded empty list. */
+  emptyTitle?: string
+  emptyDetail?: string
+  /** Badge copy for the ready state (defaults to "<count> <noun>"). */
+  readyBadge?: string
+}
+
+export interface ResourceCopy {
+  state: ResourceState
+  /** Section heading (see listHeading). */
+  heading: string
+  /** Empty/error panel title for non-ready and true-empty states. */
+  title: string
+  /** Empty/error panel detail. */
+  detail: string
+  /** Count badge; never a number unless the data actually loaded. */
+  badge: string
+}
+
+/**
+ * The one copy model every resource view renders from (issue #8 review
+ * P1). Views pass their retained HTTP error status through here instead
+ * of a boolean, so classification cannot drift between sections:
+ *
+ * - guest-restricted (401/403): "Sign in to view …" — never
+ *   "Unavailable" / "Unable to load", which would mislabel an
+ *   authorization boundary as a backend failure.
+ * - unavailable (502/503/504/network): backend-unavailable copy.
+ * - failed (any other status): failed-request copy.
+ * - loading: loading copy, no count.
+ * - ready: a real count (including true zero) and true-empty copy only
+ *   when the loaded list is actually empty.
+ */
+export function resourceCopy(input: ResourceCopyInput): ResourceCopy {
+  const state = resourceState(input)
+  const heading = listHeading(state, input.count, input.noun)
+  switch (state) {
+    case "loading":
+      return { state, heading, title: `Loading ${input.noun}…`, detail: `Waiting for the backend to return ${input.noun}.`, badge: "Loading" }
+    case "guest-restricted":
+      return {
+        state,
+        heading,
+        title: `Sign in to view ${input.noun}.`,
+        detail: `${capitalize(input.noun)} are restricted to signed-in users. Sign in to view them.`,
+        badge: "Sign in required",
+      }
+    case "unavailable":
+      return {
+        state,
+        heading,
+        title: `${capitalize(input.noun)} unavailable.`,
+        detail: `The backend is unavailable, so ${input.noun} could not be loaded. Try again shortly.`,
+        badge: "Unavailable",
+      }
+    case "failed":
+      return {
+        state,
+        heading,
+        title: `Unable to load ${input.noun}.`,
+        detail: `The request for ${input.noun} failed. Try refreshing; if it persists, check the backend.`,
+        badge: "Could not load",
+      }
+    case "ready":
+      return {
+        state,
+        heading,
+        title: input.count > 0 ? `${input.count} ${input.noun}` : input.emptyTitle ?? `No ${input.noun} yet.`,
+        detail: input.count > 0 ? "" : input.emptyDetail ?? `No ${input.noun} have been reported yet.`,
+        badge: input.readyBadge ?? `${input.count} ${input.noun}`,
+      }
+  }
+}
+
+export interface DashboardMetricInput {
+  loading: boolean
+  /** Canonical /workforce/status metric; undefined when not reported. */
+  metric: number | undefined
+  /** HTTP error status of the status request; null = ok. */
+  statusErrorStatus: number | null
+  /** Fallback count from the resource list itself, when available. */
+  fallback?: number
+  /** HTTP error status of the fallback resource; null = ok. */
+  fallbackErrorStatus?: number | null
+}
+
+/**
+ * Dashboard fallback metrics use the same classification as the views:
+ * the canonical status metric wins when it loaded; otherwise the
+ * fallback list count is shown only when that resource loaded (true
+ * zero included). Guest/unavailable/failed on both sources renders an
+ * em dash via metricDisplay — never a fabricated zero.
+ */
+export function dashboardMetric(input: DashboardMetricInput): string {
+  const statusState = resourceState({ loading: input.loading, errorStatus: input.statusErrorStatus })
+  if (statusState === "ready" && input.metric !== undefined) return metricDisplay(statusState, input.metric)
+  if (input.fallback !== undefined) {
+    const fallbackState = resourceState({
+      loading: input.loading,
+      errorStatus: input.fallbackErrorStatus ?? null,
+    })
+    if (fallbackState === "ready") return metricDisplay(fallbackState, input.fallback)
+    if (fallbackState === "loading") return metricDisplay(fallbackState, input.fallback)
+  }
+  return metricDisplay(statusState, input.metric)
+}
+
 function capitalize(value: string): string {
   return value.charAt(0).toUpperCase() + value.slice(1)
 }

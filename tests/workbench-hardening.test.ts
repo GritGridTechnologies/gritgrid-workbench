@@ -3,9 +3,11 @@ import { existsSync, readFileSync } from "node:fs"
 import test from "node:test"
 import {
   WORKBENCH_ROUTES,
+  dashboardMetric,
   deriveBackendStatus,
   listHeading,
   metricDisplay,
+  resourceCopy,
   resourceState,
   routeForView,
   safeLoginError,
@@ -13,6 +15,7 @@ import {
   viewForPathname,
 } from "../lib/workbench-ui-state.ts"
 import { CONTENT_SECURITY_POLICY, SECURITY_HEADERS } from "../lib/security-headers.ts"
+import { safeArtifactUrl } from "../lib/ceo-centre.ts"
 
 /* Routing / deep links */
 
@@ -196,4 +199,151 @@ test("next.config applies security headers to all routes", () => {
   const config = readFileSync(new URL("../next.config.ts", import.meta.url), "utf8")
   assert.match(config, /SECURITY_HEADERS/)
   assert.match(config, /source: "\/:path\*"/)
+})
+
+/* Issue #8 review P1: resource views consume typed state end-to-end */
+
+// The exact noun/empty-copy each dashboard view passes to resourceCopy.
+const RESOURCE_VIEWS = [
+  { noun: "agents", emptyTitle: "No agents are currently registered." },
+  { noun: "tasks", emptyTitle: "No AI tasks yet." },
+  { noun: "approvals", emptyTitle: "No approvals require your attention." },
+  { noun: "artifacts", emptyTitle: "No artifacts have been created yet." },
+  { noun: "providers", emptyTitle: "No provider data returned." },
+  { noun: "workflows", emptyTitle: "No workflows yet." },
+  { noun: "runs", emptyTitle: "No agent runs reported." },
+  { noun: "events", emptyTitle: "No events reported." },
+] as const
+
+test("P1: 401/403 renders guest sign-in copy in every view, never unavailable/error", () => {
+  for (const view of RESOURCE_VIEWS) {
+    for (const errorStatus of [401, 403]) {
+      const copy = resourceCopy({ loading: false, errorStatus, count: 0, ...view })
+      assert.equal(copy.state, "guest-restricted", `${view.noun} ${errorStatus}`)
+      assert.equal(copy.title, `Sign in to view ${view.noun}.`)
+      assert.equal(copy.badge, "Sign in required")
+      assert.match(copy.heading, /require sign-in/)
+      for (const text of [copy.title, copy.detail, copy.heading, copy.badge]) {
+        assert.doesNotMatch(text, /unavailable/i, `${view.noun}: ${text}`)
+        assert.doesNotMatch(text, /unable to load/i, `${view.noun}: ${text}`)
+        assert.doesNotMatch(text, /could not be loaded/i, `${view.noun}: ${text}`)
+      }
+    }
+  }
+})
+
+test("P1: 502/503/network renders backend-unavailable; other failures render failed-request", () => {
+  for (const view of RESOURCE_VIEWS) {
+    for (const errorStatus of [502, 503, 504, 0]) {
+      const copy = resourceCopy({ loading: false, errorStatus, count: 0, ...view })
+      assert.equal(copy.state, "unavailable", `${view.noun} ${errorStatus}`)
+      assert.match(copy.title, /unavailable/i)
+      assert.equal(copy.badge, "Unavailable")
+      assert.doesNotMatch(copy.title, /sign in/i)
+    }
+    for (const errorStatus of [500, 404, 422]) {
+      const copy = resourceCopy({ loading: false, errorStatus, count: 0, ...view })
+      assert.equal(copy.state, "failed", `${view.noun} ${errorStatus}`)
+      assert.equal(copy.title, `Unable to load ${view.noun}.`)
+      assert.equal(copy.badge, "Could not load")
+    }
+  }
+})
+
+test("P1: loading shows no count; loaded-empty alone shows zero / No … yet", () => {
+  for (const view of RESOURCE_VIEWS) {
+    const loading = resourceCopy({ loading: true, errorStatus: null, count: 0, ...view })
+    assert.equal(loading.state, "loading")
+    assert.equal(loading.badge, "Loading")
+    assert.doesNotMatch(loading.title, /No .* yet/)
+    const empty = resourceCopy({ loading: false, errorStatus: null, count: 0, ...view })
+    assert.equal(empty.state, "ready")
+    assert.equal(empty.title, view.emptyTitle)
+    assert.equal(metricDisplay(empty.state, 0), "0")
+    const loaded = resourceCopy({ loading: false, errorStatus: null, count: 3, ...view })
+    assert.equal(loaded.badge, `3 ${view.noun}`)
+  }
+})
+
+test("P1: approvals badge and dashboard fallback metrics share the classification", () => {
+  const badge = (errorStatus: number | null, count = 0) =>
+    resourceCopy({
+      loading: false, errorStatus, count, noun: "approvals",
+      emptyTitle: "No approvals require your attention.", readyBadge: `${count} pending`,
+    }).badge
+  assert.equal(badge(401), "Sign in required")
+  assert.equal(badge(403), "Sign in required")
+  assert.equal(badge(503), "Unavailable")
+  assert.equal(badge(500), "Could not load")
+  assert.equal(badge(null, 0), "0 pending")
+  assert.equal(badge(null, 2), "2 pending")
+  // Fallback metric: status failed, fallback list decides; both guest => dash.
+  assert.equal(dashboardMetric({ loading: false, metric: undefined, statusErrorStatus: 401, fallback: 0, fallbackErrorStatus: 401 }), "—")
+  assert.equal(dashboardMetric({ loading: false, metric: undefined, statusErrorStatus: 503, fallback: 0, fallbackErrorStatus: 0 }), "—")
+  assert.equal(dashboardMetric({ loading: false, metric: undefined, statusErrorStatus: 401, fallback: 0, fallbackErrorStatus: null }), "0")
+  assert.equal(dashboardMetric({ loading: false, metric: 5, statusErrorStatus: null, fallback: 9, fallbackErrorStatus: null }), "5")
+  assert.equal(dashboardMetric({ loading: false, metric: 0, statusErrorStatus: null }), "0")
+  assert.equal(dashboardMetric({ loading: true, metric: undefined, statusErrorStatus: null, fallback: 0, fallbackErrorStatus: null }), "…")
+  assert.equal(dashboardMetric({ loading: false, metric: undefined, statusErrorStatus: null }), "—")
+})
+
+test("P1 wiring: dashboard passes typed errorStatus to every view, no boolean resource errors", () => {
+  const dashboard = readFileSync(
+    new URL("../components/workbench/workforce-dashboard.tsx", import.meta.url),
+    "utf8",
+  )
+  assert.doesNotMatch(dashboard, /resourceErrors/)
+  assert.doesNotMatch(dashboard, /error: boolean/)
+  assert.doesNotMatch(dashboard, /Error: boolean/)
+  for (const wiring of [
+    /<Agents [\s\S]{0,400}?errorStatus=\{resourceErrorStatuses\.agents/,
+    /<Tasks [\s\S]{0,400}?errorStatus=\{resourceErrorStatuses\.tasks/,
+    /<Approvals [\s\S]{0,400}?errorStatus=\{resourceErrorStatuses\.approvals/,
+    /<Artifacts [\s\S]{0,400}?errorStatus=\{resourceErrorStatuses\.artifacts/,
+    /<Providers [\s\S]{0,400}?errorStatus=\{resourceErrorStatuses\.providers/,
+    /tasksErrorStatus=\{resourceErrorStatuses\.tasks/,
+    /runsErrorStatus=\{resourceErrorStatuses\.runs/,
+    /eventsErrorStatus=\{resourceErrorStatuses\.events/,
+    /approvalsState === "ready" && approvals\.length > 0/,
+    /resourceCopy\(\{ loading, errorStatus, count: agents\.length, noun: "agents"/,
+    /resourceCopy\(\{ loading, errorStatus, count: approvals\.length, noun: "approvals"/,
+    /dashboardMetric\(/,
+    /metricDisplay\(agentsState/,
+    /metricDisplay\(providersState/,
+  ]) {
+    assert.match(dashboard, wiring, String(wiring))
+  }
+  // No view hardcodes generic guest-mislabelling error copy any more.
+  for (const stale of [
+    "Unable to load agents", "Unable to load tasks", "Unable to load approvals",
+    "Unable to load artifacts", "Unable to load providers", "Unable to load workflows",
+    "Task data unavailable", "Workflow data unavailable",
+  ]) {
+    assert.ok(!dashboard.includes(stale), stale)
+  }
+})
+
+/* Issue #8 review P2: artifact image origin policy */
+
+test("P2: artifact URLs are HTTPS-only arbitrary-host by documented constraint", () => {
+  // No fixed storage/CDN host exists in this repo; provider-reported
+  // HTTPS URLs on any host remain valid so previews do not break.
+  assert.equal(safeArtifactUrl("https://cdn.example.com/a.png"), "https://cdn.example.com/a.png")
+  assert.equal(safeArtifactUrl("https://storage.other-provider.example/x/y.jpg?sig=abc"), "https://storage.other-provider.example/x/y.jpg?sig=abc")
+  for (const bad of [
+    null, undefined, "", "http://example.com/a.png", "javascript:alert(1)",
+    "data:image/png;base64,AAAA", "ftp://x/y", "/local/path", "//example.com/a.png",
+    "https://user:pass@example.com/a.png", "https://exa mple.com/a.png",
+  ]) {
+    assert.equal(safeArtifactUrl(bad), null, String(bad))
+  }
+  // CSP matches the policy exactly: https: images, nothing broader.
+  assert.ok(CONTENT_SECURITY_POLICY.includes("img-src 'self' data: blob: https:"))
+  assert.ok(!CONTENT_SECURITY_POLICY.includes("img-src *"))
+  assert.ok(!/img-src[^;]*http:/.test(CONTENT_SECURITY_POLICY))
+  const dashboard = readFileSync(
+    new URL("../components/workbench/workforce-dashboard.tsx", import.meta.url),
+    "utf8",
+  )
+  assert.match(dashboard, /referrerPolicy="no-referrer"/)
 })
