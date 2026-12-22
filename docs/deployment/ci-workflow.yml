@@ -1,0 +1,49 @@
+# INACTIVE COPY — this file does not run where it sits.
+#
+# There is currently NO GitHub Actions workflow in this repository
+# (no .github/workflows/ on main or on the PR #12 branch), so CI has
+# 0 runs and must not be reported as green. The Muse GitHub App could
+# not write under .github/workflows/ (403, workflows permission), so
+# this validated workflow is staged here for the owner to activate:
+#
+#   1. In GitHub, open GritGridTechnologies/gritgrid-workbench,
+#      branch feature/workbench-pr9-pr10-integration (or main).
+#   2. Add file .github/workflows/ci.yml with exactly the content
+#      below the marker line, and commit it to that branch.
+#   3. Confirm the "CI" workflow runs on the PR and goes green;
+#      only then is CI evidence available for the release gate.
+#
+# The workflow itself is read-only (contents: read), uses no secrets,
+# and runs the same commands verified locally: npm ci, unit tests,
+# non-production E2E auth/email harness, typecheck, production build.
+# ---8<--- copy everything below this line into .github/workflows/ci.yml
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "feature/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run test:unit
+      - run: npm run test:e2e
+      - run: npx tsc --noEmit
+      - run: npm run build

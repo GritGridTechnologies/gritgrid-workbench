@@ -1,0 +1,276 @@
+/**
+ * Non-production end-to-end auth/email harness.
+ *
+ * Runs the REAL lib/auth-server.ts journeys (sign-up -> owner approval
+ * -> password + emailed OTP login -> session; rejection; seeded-owner
+ * forced password reset; OTP expiry/replay/cooldown; email-failure
+ * fail-closed) against a disposable in-process Postgres (PGlite WASM)
+ * with the canonical migration applied, and a mocked Resend transport
+ * (global fetch capture) that records every message the production
+ * email code tries to send.
+ *
+ * Substituted seams (see module-hooks.mjs): Neon HTTP transport ->
+ * PGlite, next/headers cookies -> in-process jar, server-only -> no-op,
+ * Resend HTTPS -> fetch capture. Everything else is production code.
+ *
+ * What this does NOT prove: real Resend domain verification/delivery,
+ * Neon transport, production env values, or the deployed dashboard.
+ * See docs/e2e-auth-email-harness.md.
+ *
+ * Run: npm run test:e2e
+ */
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { register } from "node:module"
+import { randomUUID } from "node:crypto"
+import test, { before, after } from "node:test"
+import bcrypt from "bcryptjs"
+import { PGlite } from "@electric-sql/pglite"
+// @ts-expect-error plain-JS helpers shared with the operator scripts
+import { generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../../scripts/owner-provisioning.mjs"
+
+register("./module-hooks.mjs", import.meta.url)
+
+// Test-only configuration. No real credential, domain, or database is
+// contacted: DATABASE_URL is never dialled (transport stub) and the
+// Resend key is a fake captured by the fetch mock below.
+process.env.DATABASE_URL = "postgres://disposable.invalid/workbench_e2e"
+process.env.RESEND_API_KEY = "re_test_fake_key_not_a_credential"
+process.env.WORKBENCH_EMAIL_FROM = "GritGrid Workbench <no-reply@example.test>"
+process.env.WORKBENCH_OWNER_EMAIL = "owner@example.test"
+process.env.WORKBENCH_AUTH_SECRET = "e2e-test-secret-at-least-32-characters-long"
+process.env.WORKBENCH_BASE_URL = "https://workbench.example.test"
+
+type SentEmail = { to: string[]; subject: string; text: string }
+const sentEmails: SentEmail[] = []
+let emailTransportFails = false
+const realFetch = globalThis.fetch
+globalThis.fetch = (async (url: string, init?: RequestInit) => {
+  assert.equal(String(url), "https://api.resend.com/emails", "only Resend API may be called")
+  const body = JSON.parse(String(init?.body)) as SentEmail & { from: string }
+  assert.match(body.from, /example\.test/)
+  if (emailTransportFails) return new Response("provider error", { status: 500 })
+  sentEmails.push({ to: body.to, subject: body.subject, text: body.text })
+  return new Response(JSON.stringify({ id: "mock-email-id" }), { status: 200 })
+}) as typeof fetch
+
+const cookieJar = ((globalThis as any).__e2eCookieJar ??= new Map<string, string>())
+let db: PGlite
+let auth: typeof import("../../lib/auth-server.ts")
+
+const emailsTo = (to: string) => sentEmails.filter((m) => m.to.includes(to))
+const lastEmailTo = (to: string) => emailsTo(to).at(-1)
+function otpFromEmail(to: string): string {
+  const match = lastEmailTo(to)?.text.match(/code is (\d{6})/)
+  assert.ok(match, `OTP email to ${to} must contain a 6-digit code`)
+  return match[1]
+}
+function approvalTokensFromEmail(): { approve: string; reject: string } {
+  const mail = lastEmailTo("owner@example.test")
+  assert.ok(mail, "owner approval-request email must be captured")
+  const approve = mail.text.match(/Approve: \S+\/approve\?token=(\S+)/)?.[1]
+  const reject = mail.text.match(/Reject: \S+\/approve\?token=(\S+)/)?.[1]
+  assert.ok(approve && reject, "approval email must carry approve and reject links")
+  return { approve, reject }
+}
+async function userRow(email: string) {
+  const { rows } = await db.query(
+    "SELECT id, role, status, must_change_password, password_hash FROM workbench_users WHERE LOWER(email) = LOWER($1)",
+    [email],
+  )
+  return rows[0] as any
+}
+
+before(async () => {
+  db = new PGlite()
+  ;(globalThis as any).__e2eDb = db
+  const migration = readFileSync(
+    new URL("../../db/migrations/0001_auth_schema.sql", import.meta.url),
+    "utf8",
+  )
+  await db.exec(migration)
+  auth = await import("../../lib/auth-server.ts")
+  await auth.verifyAuthSchema() // real verify-only check against migrated schema
+})
+
+after(async () => {
+  globalThis.fetch = realFetch
+  await db.close()
+})
+
+test("seeded owner: insert-only provisioning preserves existing owner, new owner must reset", async () => {
+  // Pre-existing owner (the production situation the seed must not disturb).
+  const existingHash = await bcrypt.hash("existing-owner-password-1", 12)
+  await db.query(
+    "INSERT INTO workbench_users (id, name, email, password_hash, role, status) VALUES ($1,$2,$3,$4,'OWNER','Active')",
+    [`USR-${randomUUID()}`, "Existing Owner", "existing-owner@example.test", existingHash],
+  )
+  // Same plan + insert contract as scripts/seed-owners.mjs (the script
+  // itself is a top-level CLI, so the harness drives its exported
+  // helpers and the identical INSERT ... ON CONFLICT DO NOTHING).
+  const { emails, error } = parseSeedEmails(
+    "existing-owner@example.test,seeded-owner@example.test",
+  )
+  assert.equal(error, null)
+  const { rows: existing } = await db.query(
+    "SELECT email FROM workbench_users WHERE LOWER(email) = ANY($1)",
+    [emails],
+  )
+  const plan = planProvisioning(emails, existing.map((r: any) => r.email))
+  assert.deepEqual(
+    plan.map((p: any) => p.action),
+    ["skip-existing", "create"],
+  )
+  const temporaryPassword = generateTemporaryPassword()
+  ;(globalThis as any).__seededOwnerTempPassword = temporaryPassword
+  for (const step of plan) {
+    if (step.action === "skip-existing") continue
+    const hash = await bcrypt.hash(temporaryPassword, 12)
+    const { rows } = await db.query(
+      `INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
+       VALUES ($1,$2,$3,$4,'OWNER','Active',TRUE)
+       ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`,
+      [`USR-${randomUUID()}`, "Seeded Owner", step.email, hash],
+    )
+    assert.equal(rows.length, 1)
+  }
+  // Rerun is a safe no-op for both accounts.
+  const rerun = planProvisioning(emails, ["existing-owner@example.test", "seeded-owner@example.test"])
+  assert.ok(rerun.every((p: any) => p.action === "skip-existing"))
+  const existingAfter = await userRow("existing-owner@example.test")
+  assert.equal(existingAfter.password_hash, existingHash, "existing owner credential untouched")
+  assert.equal(existingAfter.must_change_password, false)
+  const seeded = await userRow("seeded-owner@example.test")
+  assert.equal(seeded.role, "OWNER")
+  assert.equal(seeded.status, "Active")
+  assert.equal(seeded.must_change_password, true)
+})
+
+test("sign-up creates Pending user, emails owner signed approve/reject links, cannot log in yet", async () => {
+  await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
+  const row = await userRow("employee@example.test")
+  assert.equal(row.status, "Pending")
+  assert.equal(row.role, "EMPLOYEE")
+  const mail = lastEmailTo("owner@example.test")
+  assert.match(mail!.subject, /approval request/i)
+  approvalTokensFromEmail() // both links present
+  await assert.rejects(
+    auth.beginLogin("employee@example.test", "employee-password-1"),
+    /Invalid email or password/,
+  )
+  // Duplicate sign-up stays generic: no second row, no second owner email.
+  const beforeCount = emailsTo("owner@example.test").length
+  await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
+  assert.equal(emailsTo("owner@example.test").length, beforeCount)
+  const { rows } = await db.query(
+    "SELECT count(*)::int AS n FROM workbench_users WHERE email = 'employee@example.test'",
+  )
+  assert.equal((rows[0] as any).n, 1)
+})
+
+test("owner approval via signed link activates account, sends acceptance, links are single-use", async () => {
+  const { approve, reject } = approvalTokensFromEmail()
+  const result = await auth.decideByToken(approve)
+  assert.equal(result.status, "Active")
+  assert.equal(result.emailSent, true)
+  assert.match(lastEmailTo("employee@example.test")!.subject, /approved/i)
+  await assert.rejects(auth.decideByToken(approve), /already used or expired/)
+  await assert.rejects(auth.decideByToken(reject), /already used or expired/)
+  assert.equal((await userRow("employee@example.test")).status, "Active")
+})
+
+test("approved user logs in with password + emailed OTP; wrong/replayed codes fail; session issued", async () => {
+  cookieJar.clear()
+  const { challenge } = await auth.beginLogin("employee@example.test", "employee-password-1")
+  const code = otpFromEmail("employee@example.test")
+  const wrong = code === "000000" ? "000001" : "000000"
+  await assert.rejects(auth.verifyOtpAndLogin(challenge, wrong), /Invalid code/)
+  assert.equal(cookieJar.has("gg_session"), false, "no session before OTP succeeds")
+  // Resend inside the cooldown is refused and does not mint a new code.
+  await assert.rejects(auth.resendOtp(challenge), /wait a minute/)
+  const session = await auth.verifyOtpAndLogin(challenge, code)
+  assert.ok("user" in session && session.user.email === "employee@example.test")
+  assert.equal(cookieJar.has("gg_session"), true)
+  const current = await auth.getSession()
+  assert.equal(current?.user.role, "EMPLOYEE")
+  assert.match(lastEmailTo("employee@example.test")!.subject, /sign-in/i)
+  await assert.rejects(auth.verifyOtpAndLogin(challenge, code), /Invalid or expired code/)
+})
+
+test("rejection journey: signed reject link rejects, sends rejection email, login stays generic", async () => {
+  await auth.signUp("Rejected Person", "rejected@example.test", "rejected-password-1")
+  const { reject } = approvalTokensFromEmail()
+  const result = await auth.decideByToken(reject)
+  assert.equal(result.status, "Rejected")
+  assert.match(lastEmailTo("rejected@example.test")!.text, /not approved/i)
+  await assert.rejects(
+    auth.beginLogin("rejected@example.test", "rejected-password-1"),
+    /Invalid email or password/,
+  )
+  // Unknown account is indistinguishable.
+  await assert.rejects(
+    auth.beginLogin("nobody@example.test", "whatever-password-1"),
+    /Invalid email or password/,
+  )
+})
+
+test("seeded owner forced reset: temp password + OTP issues no session until permanent password set", async () => {
+  cookieJar.clear()
+  const temp = (globalThis as any).__seededOwnerTempPassword as string
+  const { challenge } = await auth.beginLogin("seeded-owner@example.test", temp)
+  const code = otpFromEmail("seeded-owner@example.test")
+  const step = await auth.verifyOtpAndLogin(challenge, code)
+  assert.ok("passwordChangeRequired" in step && step.passwordChangeRequired)
+  assert.equal(cookieJar.has("gg_session"), false, "no session before forced reset")
+  assert.equal(await auth.getSession(), null)
+  const resetChallenge = (step as any).resetChallenge as string
+  // Reusing the temporary password as the permanent one is refused.
+  await assert.rejects(auth.changePasswordWithResetToken(resetChallenge, temp), /different/)
+  const changed = await auth.changePasswordWithResetToken(
+    resetChallenge,
+    "seeded-owner-permanent-1",
+  )
+  assert.equal(changed.passwordChanged, true)
+  await assert.rejects(
+    auth.changePasswordWithResetToken(resetChallenge, "another-permanent-1"),
+    /expired|already used|not required/i,
+  )
+  assert.equal((await userRow("seeded-owner@example.test")).must_change_password, false)
+  // Temporary password is dead; permanent password + OTP logs in as OWNER.
+  await assert.rejects(auth.beginLogin("seeded-owner@example.test", temp), /Invalid email/)
+  const login = await auth.beginLogin("seeded-owner@example.test", "seeded-owner-permanent-1")
+  const session = await auth.verifyOtpAndLogin(
+    login.challenge,
+    otpFromEmail("seeded-owner@example.test"),
+  )
+  assert.ok("user" in session && session.user.role === "OWNER")
+  assert.equal((await auth.getSession())?.user.email, "seeded-owner@example.test")
+})
+
+test("expired OTP is rejected", async () => {
+  const { challenge } = await auth.beginLogin("employee@example.test", "employee-password-1")
+  const code = otpFromEmail("employee@example.test")
+  // Simulate the 10-minute TTL elapsing (test-only clock manipulation).
+  await db.query(
+    "UPDATE workbench_login_otps SET expires_at = NOW() - interval '1 minute' WHERE consumed_at IS NULL",
+  )
+  await assert.rejects(auth.verifyOtpAndLogin(challenge, code), /Invalid or expired code/)
+})
+
+test("email transport failure fails closed: no usable OTP challenge", async () => {
+  emailTransportFails = true
+  try {
+    await assert.rejects(
+      auth.beginLogin("employee@example.test", "employee-password-1"),
+      /Could not send the verification email/,
+    )
+  } finally {
+    emailTransportFails = false
+  }
+  const { rows } = await db.query(
+    `SELECT count(*)::int AS n FROM workbench_login_otps o
+     JOIN workbench_users u ON u.id = o.user_id
+     WHERE u.email = 'employee@example.test' AND o.consumed_at IS NULL`,
+  )
+  assert.equal((rows[0] as any).n, 0, "failed-send challenge must be consumed")
+})

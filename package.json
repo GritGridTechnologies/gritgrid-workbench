@@ -10,6 +10,7 @@
     "test:auth": "node scripts/auth-smoke.mjs",
     "create-owner": "node scripts/create-owner.mjs",
     "test:unit": "node --test tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts tests/workbench-hardening.test.ts tests/auth-flow.test.ts tests/email.test.ts tests/owner-provisioning.test.ts tests/auth-schema-migration.test.ts",
+    "test:e2e": "node --experimental-transform-types --test tests/e2e/auth-email.e2e.test.ts",
     "seed-owners": "node scripts/seed-owners.mjs",
     "db:migrate": "node scripts/migrate.mjs",
     "db:migrate:check": "node scripts/migrate.mjs --check",
@@ -50,6 +51,7 @@
     "tailwindcss-animate": "^1.0.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
