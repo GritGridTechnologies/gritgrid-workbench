@@ -245,6 +245,7 @@ export function resourceCopy(input: ResourceCopyInput): ResourceCopy {
     !input.loading &&
     input.count > 0 &&
     input.errorStatus !== null &&
+    input.errorStatus !== 0 &&
     input.errorStatus !== 401 &&
     input.errorStatus !== 403
   if (stale) {

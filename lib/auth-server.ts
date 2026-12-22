@@ -10,7 +10,7 @@ import {
   canLogin, generateOtp, hashOtp, otpMatches, sanitizeDisplayName, signApprovalToken,
   verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
   OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
-  validateNewPassword, type AccountStatus,
+  validateNewPassword, forgotPasswordEligible, type AccountStatus,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 import {
@@ -452,7 +452,7 @@ export async function changePasswordWithResetToken(resetToken: string, newPasswo
  */
 export async function requestPasswordReset(email: string) {
   const row = await findUserByEmail(email)
-  if (!row || row.status !== "Active" || !emailConfigured()) return
+  if (!forgotPasswordEligible(row ? { status: row.status, mustChangePassword: row.must_change_password } : null) || !emailConfigured()) return
   const sql = database()
   await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL`
   const resetToken = randomBytes(32).toString("base64url")

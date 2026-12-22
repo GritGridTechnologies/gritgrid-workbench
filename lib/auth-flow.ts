@@ -180,5 +180,12 @@ export function passwordResetRejection(state: PasswordResetState, nowMs: number 
   return null
 }
 
+/** Forgot-password email only for Active accounts not in forced-change:
+ *  a temporary-password account must finish temp+OTP first, so the
+ *  emailed link can never bypass that gate. Generic response either way. */
+export function forgotPasswordEligible(account: { status: string; mustChangePassword: boolean } | null | undefined): boolean {
+  return Boolean(account && account.status === "Active" && !account.mustChangePassword)
+}
+
 export const FORGOT_PASSWORD_GENERIC_MESSAGE =
   "If an active account exists for that email, a password-reset link has been sent. It expires in 15 minutes."
