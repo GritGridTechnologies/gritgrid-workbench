@@ -11,7 +11,7 @@ The Workbench uses server-side Neon PostgreSQL sessions. Copy `.env.example` to 
 - `GRITGRID_AI_API_TOKEN`: server-only general bearer token (backend shared `API_AUTH_TOKEN`); structurally cannot resolve approvals.
 - `GRITGRID_AI_APPROVER_TOKEN`: server-only token for the named backend principal `workbench-approver` (in backend `API_PRINCIPAL_TOKENS`); used solely for exact `POST approvals/{id}/approve|reject` proxy calls after an OWNER session check. Never `NEXT_PUBLIC_`; if unset, decisions fail closed (503, no fallback to the general token).
 
-Database schema is managed by one explicit, versioned migration — the
+Database schema is managed by explicit, versioned migrations (0001 auth schema, 0002 reset-token purpose discriminator, 0003 signup-verify OTP purpose) — the
 app and seed scripts never create or alter tables, and fail closed
 until the expected schema version is recorded. Apply it before
 deploying a build that expects it, then verify:
@@ -38,12 +38,21 @@ Sign in at `/login`. Passwords are bcrypt-hashed, and sessions use opaque HTTP-o
 
 ## Sign-up, owner approval, and email OTP
 
-- `/signup` creates a `Pending` EMPLOYEE account. The response is always
-  generic (it never reveals whether an email already exists). Pending and
-  Rejected accounts cannot sign in.
-- The owner is emailed signed, single-use, 7-day approve/reject links, and can
-  also decide in-app at `/pending` (OWNER session required). Approval emails
-  the user; rejection emails the user too.
+- `/signup` collects a name, email and a password chosen by the user
+  (bcrypt-hashed at creation; no temporary password or forced change for
+  normal signups) and creates an `Unverified` EMPLOYEE account. The
+  response is always generic (it never reveals whether an email already
+  exists). Unverified, Pending and Rejected accounts cannot sign in and
+  get no dashboard session or protected API access.
+- The user verifies their email with a single-use, expiring 6-digit
+  signup OTP (`SIGNUP_VERIFY` purpose, migration 0003). Only after
+  verification does the account become `Pending` (`PENDING_APPROVAL`);
+  no session is issued at verification.
+- Only then is the owner notified: signed, single-use, 7-day approve/reject
+  links by email, or in-app at `/pending` (OWNER session required). Every
+  signup requires explicit OWNER approval. Approval emails the user, who
+  then signs in with the password chosen at signup; rejection emails the
+  user too.
 - Every sign-in for an Active account requires password **plus** a 6-digit
   code emailed to the user (HMAC-hashed at rest with the server secret,
   10-minute expiry, max 5 attempts counted atomically, max 3 resends that
