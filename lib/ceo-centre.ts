@@ -26,6 +26,7 @@ const ALLOWED_PATHS = [
   /^workforce\/status$/,
   /^tasks(?:\/[^/]+)?(?:\/execute|\/cancel)?$/,
   /^orchestrator\/run$/,
+  /^orchestrator\/techie\/run$/,
   /^orchestrator\/workflows\/[^/]+\/resume$/,
   /^artifacts(?:\/[^/]+)?$/,
   /^providers$/,
