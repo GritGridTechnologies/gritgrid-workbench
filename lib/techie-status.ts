@@ -1,0 +1,152 @@
+/**
+ * Techie canonical-intake contract for the Workbench (ADR-0001).
+ *
+ * Backend: POST /orchestrator/techie/run (gritgrid-ai PR #38/#39),
+ * proxied as /api/ai/orchestrator/techie/run. The request carries no
+ * identity or approval fields: the principal comes from backend
+ * authentication and sensitive actions are gated server-side, returning
+ * waiting_for_approval with a bound approval_id instead of executing.
+ *
+ * Truthful rendering rule: ONLY "completed" is success. waiting_for_
+ * approval, blocked, failed, cancelled and any unrecognised status must
+ * never render as success; unknown/malformed payloads fail closed to
+ * "unknown". Pure and dependency-free; no fetching, no fake data.
+ */
+
+export const TECHIE_RUN_PATH = "/orchestrator/techie/run" as const
+
+export type TechieStatus =
+  | "completed"
+  | "waiting_for_approval"
+  | "blocked"
+  | "failed"
+  | "cancelled"
+  | "running"
+  | "pending"
+  | "unknown"
+
+export interface TechieRunRequest {
+  objective: string
+  agent?: string
+  capability?: string
+  action?: string
+  context?: Record<string, unknown>
+}
+
+export interface TechieRunResult {
+  status: TechieStatus
+  /** True only when the backend verified a performed action. */
+  actionPerformed: boolean
+  approvalRequired: boolean
+  approvalId: number | string | null
+  correlationId: string | null
+  agent: string | null
+  /** Present only for completed results; never synthesised. */
+  result: unknown
+  error: string | null
+}
+
+const KNOWN: ReadonlySet<string> = new Set([
+  "completed", "waiting_for_approval", "blocked", "failed",
+  "cancelled", "running", "pending",
+])
+
+/** Normalise any backend status string; unrecognised -> "unknown". */
+export function normalizeTechieStatus(value: unknown): TechieStatus {
+  if (typeof value !== "string") return "unknown"
+  const v = value.trim().toLowerCase()
+  return KNOWN.has(v) ? (v as TechieStatus) : "unknown"
+}
+
+export type StatusTone = "success" | "warning" | "danger" | "neutral"
+
+/** Exact-match tone: substrings (e.g. "not_completed") never succeed. */
+export function techieStatusTone(status: unknown): StatusTone {
+  switch (normalizeTechieStatus(status)) {
+    case "completed":
+      return "success"
+    case "waiting_for_approval":
+    case "running":
+    case "pending":
+      return "warning"
+    case "blocked":
+    case "failed":
+    case "cancelled":
+      return "danger"
+    default:
+      return "neutral"
+  }
+}
+
+export function isTechieSuccess(status: unknown): boolean {
+  return normalizeTechieStatus(status) === "completed"
+}
+
+const LABELS: Record<TechieStatus, string> = {
+  completed: "Completed",
+  waiting_for_approval: "Waiting for approval",
+  blocked: "Blocked",
+  failed: "Failed",
+  cancelled: "Cancelled",
+  running: "Running",
+  pending: "Pending",
+  unknown: "Status not reported",
+}
+
+export function techieStatusLabel(status: unknown): string {
+  return LABELS[normalizeTechieStatus(status)]
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+/**
+ * Parse a Techie run response fail-closed. A completed status carrying
+ * approval flags is downgraded to waiting_for_approval (mirrors the
+ * backend invariant); actionPerformed is honoured only on completed.
+ */
+export function parseTechieRunResult(payload: unknown): TechieRunResult {
+  const root = asRecord(payload)
+  if (!root) {
+    return {
+      status: "unknown", actionPerformed: false, approvalRequired: false,
+      approvalId: null, correlationId: null, agent: null, result: null,
+      error: "Backend returned a malformed Techie result.",
+    }
+  }
+  let status = normalizeTechieStatus(root.status)
+  const approvalRequired =
+    root.approval_required === true || root.requires_approval === true
+  if (status === "completed" && approvalRequired) status = "waiting_for_approval"
+  if (status === "waiting_for_approval") {
+    // Waiting never performed the action, whatever the payload claims.
+    return {
+      status, actionPerformed: false, approvalRequired: true,
+      approvalId: (root.approval_id as number | string | undefined) ?? null,
+      correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
+      agent: typeof root.agent === "string" ? root.agent : null,
+      result: null,
+      error: typeof root.error === "string" ? root.error : null,
+    }
+  }
+  return {
+    status,
+    actionPerformed: status === "completed" && root.action_performed === true,
+    approvalRequired,
+    approvalId: (root.approval_id as number | string | undefined) ?? null,
+    correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
+    agent: typeof root.agent === "string" ? root.agent : null,
+    result: status === "completed" ? (root.result ?? null) : null,
+    error: typeof root.error === "string" ? root.error : null,
+  }
+}
+
+/** Build a bounded request body, or null to fail closed client-side. */
+export function techieRunBody(objective: string): TechieRunRequest | null {
+  const trimmed = objective.trim()
+  if (!trimmed || trimmed.length > 10_000) return null
+  return { objective: trimmed }
+}
