@@ -176,6 +176,19 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
       }
     case "cancelled":
       return { ...base, headline: "Cancelled — nothing further was executed.", detail: result.error ?? "" }
+    case "qa_pending":
+    case "qa_reviewing":
+      return {
+        ...base,
+        headline: "Executed output is awaiting QA — not yet completed.",
+        detail: "Do not treat this as done until QA finalizes it; refresh Tasks.",
+      }
+    case "outcome_unknown":
+      return {
+        ...base,
+        headline: "Outcome unknown — execution may or may not have happened.",
+        detail: "Do not resubmit; check Tasks/Approvals for reconciliation first.",
+      }
     case "running":
     case "pending":
       return {
