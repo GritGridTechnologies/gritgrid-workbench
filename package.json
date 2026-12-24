@@ -9,7 +9,7 @@
     "lint": "next lint",
     "test:auth": "node scripts/auth-smoke.mjs",
     "create-owner": "node scripts/create-owner.mjs",
-    "test:unit": "node --test tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts tests/workbench-hardening.test.ts tests/auth-flow.test.ts tests/email.test.ts tests/owner-provisioning.test.ts tests/auth-schema-migration.test.ts tests/owner-live-regressions.test.ts tests/techie-status.test.ts tests/techie-client.test.ts",
+    "test:unit": "node --test tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts tests/workbench-hardening.test.ts tests/auth-flow.test.ts tests/email.test.ts tests/owner-provisioning.test.ts tests/auth-schema-migration.test.ts tests/owner-live-regressions.test.ts tests/techie-status.test.ts tests/techie-client.test.ts tests/techie-role-gating.test.ts",
     "test:e2e": "node --experimental-transform-types --test tests/e2e/auth-email.e2e.test.ts",
     "seed-owners": "node scripts/seed-owners.mjs",
     "db:migrate": "node scripts/migrate.mjs",
