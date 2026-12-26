@@ -20,6 +20,9 @@ export function otpPurposeEligible(purpose: OtpPurpose, status: string): boolean
   return purpose === "LOGIN" ? status === "Active" : status === "Unverified"
 }
 
+export const PASSWORD_MIN_LENGTH = 10
+export const PASSWORD_MAX_BYTES = 72
+
 export function canLogin(status: string): boolean {
   return status === "Active"
 }
@@ -29,7 +32,7 @@ export function validateSignup(name: string, email: string, password: string): s
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 254)
     return "Enter a valid email address."
   // bcrypt truncates past 72 bytes; reject longer instead of silently weakening.
-  if (password.length < 10 || Buffer.byteLength(password, "utf8") > 72)
+  if (password.length < PASSWORD_MIN_LENGTH || Buffer.byteLength(password, "utf8") > PASSWORD_MAX_BYTES)
     return "Password must be 10-72 characters."
   return null
 }
@@ -164,10 +167,10 @@ export function originAllowed(headers: { get(name: string): string | null }): bo
 
 export const PASSWORD_RESET_TTL_MS = 15 * 60 * 1000
 
-/** Permanent-password policy for the forced first-login reset. */
+/** Permanent-password policy: same minimum as signup (owner decision 2026-12-26). */
 export function validateNewPassword(password: string): string | null {
-  if (password.length < 12 || Buffer.byteLength(password, "utf8") > 72)
-    return "New password must be 12-72 characters."
+  if (password.length < PASSWORD_MIN_LENGTH || Buffer.byteLength(password, "utf8") > PASSWORD_MAX_BYTES)
+    return "New password must be 10-72 characters."
   return null
 }
 

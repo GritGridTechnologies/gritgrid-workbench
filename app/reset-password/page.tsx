@@ -20,7 +20,7 @@ export default function ResetPasswordPage() {
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || !token || password.length < 12) return
+    if (busy || !token || password.length < 10) return
     setBusy(true)
     setError(null)
     try {
@@ -58,10 +58,10 @@ export default function ResetPasswordPage() {
             {error && <div className="loginError" role="alert">{error}</div>}
             <div className="loginField">
               <label htmlFor="reset-password">New password</label>
-              <input id="reset-password" type="password" autoComplete="new-password" required autoFocus minLength={12} maxLength={72} value={password} onChange={(e) => setPassword(e.target.value)} />
+              <input id="reset-password" type="password" autoComplete="new-password" required autoFocus minLength={10} maxLength={72} value={password} onChange={(e) => setPassword(e.target.value)} />
               <p className="loginFieldError">At least 12 characters, different from your current password.</p>
             </div>
-            <button type="submit" className="primaryButton loginButton" disabled={busy || password.length < 12}>
+            <button type="submit" className="primaryButton loginButton" disabled={busy || password.length < 10}>
               {busy ? <LoaderCircle className="size-4 spin" aria-hidden="true" /> : <ArrowRight className="size-4" aria-hidden="true" />}
               {busy ? "Please wait" : "Set new password"}
             </button>
