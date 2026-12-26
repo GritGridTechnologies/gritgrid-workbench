@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   canLogin, clientIp, generateOtp, hashOtp, originAllowed, otpMatches, otpRejection,
-  passwordResetRejection, rateLimited, sanitizeDisplayName, signApprovalToken, validateNewPassword, validateSignup,
+  passwordResetRejection, rateLimited, sanitizeDisplayName, signApprovalToken, validateNewPassword, validateSignup, PASSWORD_MIN_LENGTH,
   verifyApprovalToken, SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS, otpPurposeEligible, isOtpPurpose,
 } from "../lib/auth-flow.ts"
 
@@ -110,7 +110,12 @@ test("forced reset: policy and challenge gates", () => {
   assert.match(passwordResetRejection({ ...live, status: "Disabled" }, now)!, /not available/)
   assert.match(passwordResetRejection({ ...live, status: "Pending" }, now)!, /not available/)
   assert.equal(validateNewPassword("a-permanent-password"), null)
-  assert.ok(validateNewPassword("short"))
+  assert.equal(PASSWORD_MIN_LENGTH, 10)
+  assert.equal(validateSignup("A", "a@example.com", "x".repeat(9)) !== null, true)
+  assert.equal(validateSignup("A", "a@example.com", "x".repeat(10)), null)
+  assert.ok(validateNewPassword("x".repeat(9)))
+  assert.equal(validateNewPassword("x".repeat(10)), null)
+  assert.equal(validateNewPassword("x".repeat(11)), null)
   assert.ok(validateNewPassword("x".repeat(73)))
 })
 

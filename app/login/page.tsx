@@ -38,7 +38,7 @@ function LoginForm() {
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setAttempted(true)
-    if (busy || (resetChallenge ? newPassword.length < 12 : challenge ? code.length !== 6 : !validation.canSubmit)) return
+    if (busy || (resetChallenge ? newPassword.length < 10 : challenge ? code.length !== 6 : !validation.canSubmit)) return
     setBusy(true)
     setError(null)
     try {
@@ -83,9 +83,9 @@ function LoginForm() {
           {resetChallenge ? (
             <div className="loginField">
               <label htmlFor="login-new-password">New permanent password</label>
-              <input id="login-new-password" name="new-password" type="password" autoComplete="new-password" autoFocus required minLength={12} maxLength={72}
+              <input id="login-new-password" name="new-password" type="password" autoComplete="new-password" autoFocus required minLength={10} maxLength={72}
                 value={newPassword} onChange={(event) => setNewPassword(event.target.value)} />
-              <p className="loginFieldError">At least 12 characters, different from the temporary password.</p>
+              <p className="loginFieldError">At least 10 characters, different from the temporary password.</p>
             </div>
           ) : !challenge ? (
             <>
@@ -126,7 +126,7 @@ function LoginForm() {
             </div>
           )}
           <button type="submit" className="primaryButton loginButton"
-            disabled={busy || (resetChallenge ? newPassword.length < 12 : challenge ? code.length !== 6 : !validation.canSubmit)}>
+            disabled={busy || (resetChallenge ? newPassword.length < 10 : challenge ? code.length !== 6 : !validation.canSubmit)}>
             {busy ? <LoaderCircle className="size-4 spin" aria-hidden="true" /> : <ArrowRight className="size-4" aria-hidden="true" />}
             {busy ? "Please wait" : resetChallenge ? "Set password" : challenge ? "Verify code" : "Sign in"}
           </button>
