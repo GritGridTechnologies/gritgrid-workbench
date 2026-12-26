@@ -91,7 +91,7 @@ from env only, never committed) gets a separate cryptographically random
 temporary password generated during the seed, stored only as a bcrypt
 hash with `must_change_password = TRUE`. At first login (temporary
 password + emailed OTP) no session is issued until the owner sets their
-own permanent password (12-72 chars, different from the temporary one);
+own permanent password (10-72 chars, different from the temporary one);
 the temporary password then stops working.
 
 Secure one-time handoff — run ONLY in an owner-controlled local terminal

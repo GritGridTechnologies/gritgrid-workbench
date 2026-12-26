@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { resourceCopy, dashboardMetric, deriveBackendStatus } from "../lib/workbench-ui-state.ts"
-import { forgotPasswordEligible, passwordResetRejection } from "../lib/auth-flow.ts"
+import { forgotPasswordEligible, passwordResetRejection, PASSWORD_MIN_LENGTH } from "../lib/auth-flow.ts"
 
 // Owner live test 2026-12-22: 38 tasks loaded, refresh failed, retry loaded.
 test("tasks: 38-row success -> failed refresh preserves -> retry clears stale", () => {
@@ -47,4 +47,14 @@ test("CEO submit: busy always cleared in finally; button disabled while busy (no
   const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
   assert.match(client, /BackendTimeoutError/)
   assert.match(client, /AbortController/)
+})
+
+test("password policy copy matches owner minimum (10) on login/reset", () => {
+  assert.equal(PASSWORD_MIN_LENGTH, 10)
+  for (const page of ["../app/login/page.tsx", "../app/reset-password/page.tsx"]) {
+    const src = readFileSync(new URL(page, import.meta.url), "utf8")
+    assert.match(src, /At least 10 characters/)
+    assert.doesNotMatch(src, /At least 12 characters/)
+    assert.match(src, /minLength=\{10\}/)
+  }
 })
