@@ -85,7 +85,7 @@ function LoginForm() {
               <label htmlFor="login-new-password">New permanent password</label>
               <input id="login-new-password" name="new-password" type="password" autoComplete="new-password" autoFocus required minLength={10} maxLength={72}
                 value={newPassword} onChange={(event) => setNewPassword(event.target.value)} />
-              <p className="loginFieldError">At least 12 characters, different from the temporary password.</p>
+              <p className="loginFieldError">At least 10 characters, different from the temporary password.</p>
             </div>
           ) : !challenge ? (
             <>

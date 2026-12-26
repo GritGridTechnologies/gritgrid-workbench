@@ -59,7 +59,7 @@ export default function ResetPasswordPage() {
             <div className="loginField">
               <label htmlFor="reset-password">New password</label>
               <input id="reset-password" type="password" autoComplete="new-password" required autoFocus minLength={10} maxLength={72} value={password} onChange={(e) => setPassword(e.target.value)} />
-              <p className="loginFieldError">At least 12 characters, different from your current password.</p>
+              <p className="loginFieldError">At least 10 characters, different from your current password.</p>
             </div>
             <button type="submit" className="primaryButton loginButton" disabled={busy || password.length < 10}>
               {busy ? <LoaderCircle className="size-4 spin" aria-hidden="true" /> : <ArrowRight className="size-4" aria-hidden="true" />}
