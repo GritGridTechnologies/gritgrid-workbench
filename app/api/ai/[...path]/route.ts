@@ -24,6 +24,12 @@ async function handle(
     return NextResponse.json({ detail: "AI endpoint is not available" }, { status: 404, headers: noStore })
   }
 
+  if (path === "orchestrator/techie/run" && request.method !== "POST") {
+    // Techie intake is POST-only. Reject other methods before auth/upstream
+    // so a GET can never ride the read-role policy into the submit route.
+    return NextResponse.json({ detail: "Techie submission requires POST" }, { status: 405, headers: noStore })
+  }
+
   const decision = isApprovalDecisionRequest(request.method, path)
   if (decision && request.nextUrl.search) {
     // Exact decision routes only: a query string variant is rejected
@@ -53,7 +59,7 @@ async function handle(
     const body = request.method === "GET" ? undefined : await request.text()
     const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`
     const longRunning =
-      request.method === "POST" && (path === "orchestrator/run" || path === "agents/ceo/tasks")
+      request.method === "POST" && (path === "orchestrator/run" || path === "orchestrator/techie/run" || path === "agents/ceo/tasks")
     const response = await proxyAiRequest(
       `${upstreamPath}${request.nextUrl.search}`,
       { method: request.method, body: body || undefined },

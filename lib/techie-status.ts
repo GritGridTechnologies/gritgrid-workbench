@@ -23,6 +23,9 @@ export type TechieStatus =
   | "cancelled"
   | "running"
   | "pending"
+  | "qa_pending"
+  | "qa_reviewing"
+  | "outcome_unknown"
   | "unknown"
 
 export interface TechieRunRequest {
@@ -48,7 +51,8 @@ export interface TechieRunResult {
 
 const KNOWN: ReadonlySet<string> = new Set([
   "completed", "waiting_for_approval", "blocked", "failed",
-  "cancelled", "running", "pending",
+  "cancelled", "running", "pending", "qa_pending", "qa_reviewing",
+  "outcome_unknown",
 ])
 
 /** Normalise any backend status string; unrecognised -> "unknown". */
@@ -68,6 +72,9 @@ export function techieStatusTone(status: unknown): StatusTone {
     case "waiting_for_approval":
     case "running":
     case "pending":
+    case "qa_pending":
+    case "qa_reviewing":
+    case "outcome_unknown":
       return "warning"
     case "blocked":
     case "failed":
@@ -90,6 +97,9 @@ const LABELS: Record<TechieStatus, string> = {
   cancelled: "Cancelled",
   running: "Running",
   pending: "Pending",
+  qa_pending: "QA pending",
+  qa_reviewing: "QA reviewing",
+  outcome_unknown: "Outcome unknown",
   unknown: "Status not reported",
 }
 
@@ -97,6 +107,11 @@ export function techieStatusLabel(status: unknown): string {
   return LABELS[normalizeTechieStatus(status)]
 }
 
+function approvalIdOf(v: unknown): number | string | null {
+  if (typeof v === "number" && Number.isInteger(v) && v > 0) return v
+  if (typeof v === "string" && /^[1-9][0-9]*$/.test(v)) return v
+  return null
+}
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -125,7 +140,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
     // Waiting never performed the action, whatever the payload claims.
     return {
       status, actionPerformed: false, approvalRequired: true,
-      approvalId: (root.approval_id as number | string | undefined) ?? null,
+      approvalId: approvalIdOf(root.approval_id),
       correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
       agent: typeof root.agent === "string" ? root.agent : null,
       result: null,
@@ -136,7 +151,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
     status,
     actionPerformed: status === "completed" && root.action_performed === true,
     approvalRequired,
-    approvalId: (root.approval_id as number | string | undefined) ?? null,
+    approvalId: approvalIdOf(root.approval_id),
     correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
     agent: typeof root.agent === "string" ? root.agent : null,
     result: status === "completed" ? (root.result ?? null) : null,
