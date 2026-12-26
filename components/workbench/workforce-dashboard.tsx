@@ -70,7 +70,7 @@ const views: { label: View; icon: typeof Gauge }[] = [
   { label: "Artifacts", icon: FileBox },
   { label: "Providers", icon: Zap },
 ]
-const taskStatuses = ["all", "running", "pending", "waiting", "waiting_for_approval", "completed", "failed"]
+const taskStatuses = ["all", "running", "pending", "waiting", "waiting_for_approval", "blocked", "completed", "failed", "cancelled"]
 
 function labelize(value: string) {
   return value.replaceAll("_", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
@@ -81,9 +81,13 @@ function formatDate(value?: string | null) {
   return Number.isNaN(date.valueOf()) ? value : new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short" }).format(date)
 }
 function statusTone(value: string) {
-  if (/completed|approved|available|online/i.test(value)) return "statusBadge-success"
-  if (/running|pending|waiting/i.test(value)) return "statusBadge-warning"
-  if (/failed|rejected|cancelled|unavailable|offline/i.test(value)) return "statusBadge-danger"
+  // Exact-match only: substring matching rendered e.g. "not_completed" as
+  // success and left "blocked" neutral. Success is completed/approved/
+  // available/online and nothing else (see lib/techie-status.ts).
+  const v = value.trim().toLowerCase()
+  if (["completed", "approved", "available", "online"].includes(v)) return "statusBadge-success"
+  if (["running", "pending", "waiting", "waiting_for_approval", "planned"].includes(v)) return "statusBadge-warning"
+  if (["failed", "blocked", "rejected", "cancelled", "unavailable", "offline"].includes(v)) return "statusBadge-danger"
   return ""
 }
 function StatusBadge({ value }: { value: string }) {
@@ -223,7 +227,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
         ? await aiClient.createCeoTask(submission.body as { goal: string })
         : await aiClient.runObjective((submission.body as { objective: string }).objective)
       setCeoResult(result); setGoal("")
-      setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : "CEO objective executed by the backend.")
+      setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : `CEO objective submitted; backend status: ${result.status ?? "not reported"}.`)
       await loadData(true)
     }
     catch (error) { await handleActionError(error, "AI task could not be created.") }
