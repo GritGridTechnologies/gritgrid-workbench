@@ -1,0 +1,25 @@
+// E2E harness stub for @neondatabase/serverless.
+//
+// Production code calls neon(DATABASE_URL) and uses the returned
+// tagged-template `sql` function, which speaks Neon's HTTP transport.
+// This stub returns a tagged-template function with the same call shape
+// backed by a disposable in-process Postgres (PGlite, WASM) that the
+// test installs on globalThis.__e2eDb. Every query the real
+// lib/auth-server.ts issues therefore runs as real SQL against a real
+// Postgres engine with the canonical migration applied — only the
+// transport (Neon HTTP vs local WASM) is substituted. The DATABASE_URL
+// value is never used to open a network connection.
+export function neon(_url) {
+  return async function sql(strings, ...params) {
+    const db = globalThis.__e2eDb
+    if (!db) throw new Error("E2E harness: disposable Postgres not initialised")
+    let text = strings[0]
+    const values = []
+    params.forEach((param, i) => {
+      text += `$${i + 1}` + strings[i + 1]
+      values.push(param instanceof Date ? param.toISOString() : param)
+    })
+    const result = await db.query(text, values)
+    return result.rows
+  }
+}

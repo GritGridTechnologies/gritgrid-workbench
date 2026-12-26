@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server"
 import {
   BackendConfigError,
+  MUTATION_UPSTREAM_TIMEOUT_MS,
   BackendTimeoutError,
   BackendUnreachableError,
   proxyAiRequest,
@@ -15,6 +16,8 @@ async function handle(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
 ) {
+  const startedAt = Date.now()
+  const requestId = crypto.randomUUID()
   const { path: segments } = await context.params
   const path = segments.map((segment) => encodeURIComponent(segment)).join("/")
   if (!isAllowedAiPath(path)) {
@@ -49,11 +52,20 @@ async function handle(
   try {
     const body = request.method === "GET" ? undefined : await request.text()
     const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`
+    const longRunning =
+      request.method === "POST" && (path === "orchestrator/run" || path === "agents/ceo/tasks")
     const response = await proxyAiRequest(
       `${upstreamPath}${request.nextUrl.search}`,
       { method: request.method, body: body || undefined },
       selectBackendTokenKind(request.method, path),
+      longRunning ? MUTATION_UPSTREAM_TIMEOUT_MS : undefined,
     )
+    // Sanitized per-endpoint diagnostic: path template, status, latency,
+    // correlation id. Never headers, tokens, query values, or bodies.
+    console.info(JSON.stringify({
+      event: "workbench-ai-proxy", requestId, method: request.method, path,
+      status: response.status, ms: Date.now() - startedAt,
+    }))
     const payload = await response.text()
     if (response.status === 401) {
       return NextResponse.json(
@@ -69,6 +81,7 @@ async function handle(
       status: response.status,
       headers: {
         ...noStore,
+        "X-Request-Id": requestId,
         "Content-Type": response.headers.get("Content-Type") ?? "application/json",
       },
     })

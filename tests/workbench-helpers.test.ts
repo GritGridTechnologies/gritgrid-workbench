@@ -72,6 +72,15 @@ test("failure classification never labels auth/config/contract as downtime", () 
     "backend-auth",
   )
   assert.equal(classifyBackendFailure(503, "GRITGRID_AI_API_URL is not configured").kind, "config")
+  // Production banner regression (2026-12-22): backend fails closed with
+  // 503 "API principal token configuration is invalid" when
+  // API_PRINCIPAL_TOKENS is malformed/duplicated/equal to the shared
+  // token. Health (public) still passes, so this must classify as a
+  // distinct config failure, not downtime or token mismatch.
+  const principal = classifyBackendFailure(503, "API principal token configuration is invalid")
+  assert.equal(principal.kind, "config")
+  assert.match(principal.message, /API_PRINCIPAL_TOKENS/)
+  assert.equal(classifyBackendFailure(503, "API authentication is not configured").kind, "config")
   assert.equal(classifyBackendFailure(404).kind, "contract")
   assert.equal(classifyBackendFailure(504).kind, "timeout")
   assert.equal(classifyBackendFailure(502, "AI Workforce backend is unavailable").kind, "unreachable")

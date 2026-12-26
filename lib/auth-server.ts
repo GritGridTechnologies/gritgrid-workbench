@@ -6,6 +6,18 @@ import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { cookies } from "next/headers"
 import type { Role } from "./types"
 import type { AuthSession, AuthUser } from "./auth-types"
+import {
+  canLogin, generateOtp, hashOtp, otpMatches, sanitizeDisplayName, signApprovalToken,
+  verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
+  OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
+  validateNewPassword, forgotPasswordEligible, type AccountStatus,
+  type PasswordResetPurpose,
+} from "./auth-flow"
+import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
+import {
+  EXPECTED_AUTH_SCHEMA_VERSION, REQUIRED_AUTH_COLUMNS, REQUIRED_AUTH_TABLES,
+  evaluateAuthSchema, missingAuthObjects,
+} from "./auth-schema"
 
 export const SESSION_COOKIE = "gg_session"
 export const SESSION_TTL_SECONDS = 60 * 60 * 8
@@ -15,10 +27,10 @@ type UserRow = {
   name: string
   email: string
   role: Role
-  status: "Active" | "Disabled"
+  status: AccountStatus
 }
 
-let schemaPromise: Promise<void> | null = null
+let schemaVerifyPromise: Promise<void> | null = null
 
 function database() {
   const url = process.env.DATABASE_URL?.trim()
@@ -26,37 +38,61 @@ function database() {
   return neon(url)
 }
 
-export function ensureAuthSchema() {
-  if (!schemaPromise) {
+/**
+ * Verify (never mutate) the auth schema. The schema is created only by
+ * the explicit, versioned migrations under db/migrations/ (0001, 0002, ...)
+ * applied via `npm run db:migrate`; startup and requests run no DDL.
+ * If the recorded version is missing/older than expected, or required
+ * tables/columns are absent, this fails closed with a clear error so
+ * the operator runs the migration instead of the app silently
+ * improvising schema during a request. Verification is cached per
+ * process after success; failures are not cached, so applying the
+ * migration recovers without a restart.
+ */
+export function verifyAuthSchema() {
+  if (!schemaVerifyPromise) {
     const sql = database()
-    schemaPromise = (async () => {
-      await sql`CREATE TABLE IF NOT EXISTS workbench_users (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        email TEXT NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('OWNER', 'MANAGER', 'EMPLOYEE')),
-        status TEXT NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Disabled')),
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        last_login_at TIMESTAMPTZ
-      )`
-      await sql`CREATE UNIQUE INDEX IF NOT EXISTS workbench_users_email_lower_idx ON workbench_users (LOWER(email))`
-      await sql`CREATE TABLE IF NOT EXISTS workbench_sessions (
-        id TEXT PRIMARY KEY,
-        user_id TEXT NOT NULL REFERENCES workbench_users(id) ON DELETE CASCADE,
-        token_hash TEXT NOT NULL UNIQUE,
-        expires_at TIMESTAMPTZ NOT NULL,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`
-      await sql`CREATE INDEX IF NOT EXISTS workbench_sessions_user_idx ON workbench_sessions (user_id)`
-      await sql`CREATE INDEX IF NOT EXISTS workbench_sessions_expiry_idx ON workbench_sessions (expires_at)`
+    schemaVerifyPromise = (async () => {
+      const tableRows = (await sql`
+        SELECT table_name FROM information_schema.tables
+        WHERE table_schema = current_schema()
+          AND table_name = ANY(${[...REQUIRED_AUTH_TABLES]})`) as Array<{ table_name: string }>
+      const tables = new Set(tableRows.map((r) => r.table_name))
+      const columnRows = (await sql`
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = ANY(${Object.keys(REQUIRED_AUTH_COLUMNS)})`) as Array<{
+        table_name: string
+        column_name: string
+      }>
+      const columns = new Set(columnRows.map((r) => `${r.table_name}.${r.column_name}`))
+      let appliedVersion: number | null = null
+      if (tables.has("workbench_schema_migrations")) {
+        const rows = (await sql`
+          SELECT version FROM workbench_schema_migrations
+          ORDER BY version DESC LIMIT 1`) as Array<{ version: number }>
+        if (rows.length > 0) appliedVersion = Number(rows[0].version)
+      }
+      const verdict = evaluateAuthSchema({
+        appliedVersion,
+        missingObjects: missingAuthObjects(tables, columns),
+      })
+      if (!verdict.ok) {
+        console.error(
+          JSON.stringify({
+            event: "workbench-auth-schema-not-migrated",
+            expectedVersion: EXPECTED_AUTH_SCHEMA_VERSION,
+            appliedVersion,
+          }),
+        )
+        throw new Error(verdict.error)
+      }
     })().catch((error) => {
-      schemaPromise = null
+      schemaVerifyPromise = null
       throw error
     })
   }
-  return schemaPromise
+  return schemaVerifyPromise
 }
 
 function toUser(row: UserRow): AuthUser {
@@ -65,6 +101,31 @@ function toUser(row: UserRow): AuthUser {
 
 function hashToken(token: string) {
   return createHash("sha256").update(token).digest("hex")
+}
+
+function authSecret(): string | null {
+  const secret = process.env.WORKBENCH_AUTH_SECRET?.trim()
+  return secret && secret.length >= 32 ? secret : null
+}
+
+// Precomputed bcrypt hash so unknown/inactive accounts cost the same
+// password-compare work as real ones (enumeration timing, M3).
+const DUMMY_PASSWORD_HASH = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO7ZBJkVqJzJzJzJzJzJzJzJzJzJzJzJzJz"
+
+/** Atomic DB-backed fixed-window rate limit; true when over the limit. */
+export async function dbRateLimited(key: string, limit: number, windowSeconds: number): Promise<boolean> {
+  await verifyAuthSchema()
+  const sql = database()
+  const keyHash = hashToken(`ratelimit:${key}`)
+  const rows = (await sql`INSERT INTO workbench_rate_limits (key_hash, window_start, count)
+    VALUES (${keyHash}, NOW(), 1)
+    ON CONFLICT (key_hash) DO UPDATE SET
+      count = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
+                   THEN 1 ELSE workbench_rate_limits.count + 1 END,
+      window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
+                   THEN NOW() ELSE workbench_rate_limits.window_start END
+    RETURNING count`) as Array<{ count: number }>
+  return (rows[0]?.count ?? 0) > limit
 }
 
 function cookieOptions() {
@@ -77,15 +138,8 @@ function cookieOptions() {
   }
 }
 
-export async function authenticate(email: string, password: string) {
-  await ensureAuthSchema()
+async function issueSession(row: UserRow) {
   const sql = database()
-  const rows = (await sql`SELECT id, name, email, password_hash, role, status FROM workbench_users WHERE LOWER(email) = LOWER(${email.trim()}) LIMIT 1`) as Array<UserRow & { password_hash: string }>
-  const row = rows[0]
-  if (!row || row.status !== "Active" || !(await bcrypt.compare(password, row.password_hash))) {
-    throw new Error("Invalid email or password")
-  }
-
   const token = randomBytes(32).toString("base64url")
   const sessionId = randomUUID()
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000)
@@ -96,12 +150,302 @@ export async function authenticate(email: string, password: string) {
   return { user: toUser(row), expiresAt: expiresAt.toISOString() } satisfies AuthSession
 }
 
+async function findUserByEmail(email: string) {
+  await verifyAuthSchema()
+  const sql = database()
+  const rows = (await sql`SELECT id, name, email, password_hash, role, status, must_change_password FROM workbench_users WHERE LOWER(email) = LOWER(${email.trim()}) LIMIT 1`) as Array<UserRow & { password_hash: string; must_change_password: boolean }>
+  return rows[0] ?? null
+}
+
+/**
+ * Step 1 of login: verify password for an Active account, then email a
+ * 6-digit OTP. No session is issued here. Pending/Rejected/Disabled and
+ * unknown accounts get the same generic error.
+ */
+export async function beginLogin(email: string, password: string) {
+  const row = await findUserByEmail(email)
+  // Always run bcrypt (dummy hash for unknown accounts) and only then check
+  // status, so timing/response do not reveal existence or account state.
+  const passwordOk = await bcrypt.compare(password, row?.password_hash ?? DUMMY_PASSWORD_HASH)
+  if (!row || !passwordOk || !canLogin(row.status)) {
+    throw new Error("Invalid email or password")
+  }
+  const secret = authSecret()
+  if (!emailConfigured() || !secret) {
+    // Fail closed, but with the same generic error so a correct password is
+    // not distinguishable from a wrong one (M3). Detail is logged only.
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: !secret ? "auth-secret-missing-or-weak" : "email-not-configured" }))
+    throw new Error("Invalid email or password")
+  }
+  const sql = database()
+  // A fresh login invalidates every earlier outstanding challenge (M1).
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.id} AND purpose = 'LOGIN' AND consumed_at IS NULL`
+  const challengeId = randomUUID()
+  const challenge = randomBytes(32).toString("base64url")
+  const code = generateOtp()
+  const expiresAt = new Date(Date.now() + OTP_TTL_MS)
+  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES (${challengeId}, ${row.id}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, 'LOGIN', ${expiresAt})`
+  const msg = emailMessages.otp(code)
+  const result = await sendEmail("otp", row.email, msg.subject, msg.text)
+  if (!result.sent) {
+    await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${challengeId}`
+    throw new Error("Could not send the verification email. Try again shortly.")
+  }
+  return { otpRequired: true as const, challenge }
+}
+
+export async function resendOtp(challenge: string) {
+  await verifyAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Sign in again to get a new code.")
+  const sql = database()
+  // Atomically claim the resend slot: only a live (unconsumed, unexpired)
+  // challenge under the resend cap and past cooldown can claim, exactly
+  // once per cooldown even under concurrency. Attempts are NOT reset and
+  // expiry is NOT extended, so resends cannot mint fresh guess batches.
+  const claimed = (await sql`UPDATE workbench_login_otps o SET last_sent_at = NOW(), resends = resends + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'LOGIN'
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND u.status = 'Active'
+      AND o.resends < ${OTP_MAX_RESENDS}
+      AND o.last_sent_at <= NOW() - make_interval(secs => ${OTP_RESEND_COOLDOWN_MS / 1000})
+    RETURNING o.id, u.email`) as Array<{ id: string; email: string }>
+  const row = claimed[0]
+  if (!row) throw new Error("Please wait a minute before requesting another code, or sign in again.")
+  const code = generateOtp()
+  const msg = emailMessages.otp(code)
+  const result = await sendEmail("otp", row.email, msg.subject, msg.text)
+  if (!result.sent) {
+    // Old code stays valid (hash untouched); only the cooldown was consumed.
+    throw new Error("Could not send the verification email. Your previous code still works.")
+  }
+  // Rotate only after successful send, and only if still unconsumed.
+  await sql`UPDATE workbench_login_otps SET code_hash = ${hashOtp(row.id, code, secret)} WHERE id = ${row.id} AND consumed_at IS NULL`
+  return { otpRequired: true as const }
+}
+
+/** Step 2 of login: verify OTP, then issue the session + login notification. */
+export async function verifyOtpAndLogin(challenge: string, code: string) {
+  await verifyAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Invalid or expired code. Sign in again.")
+  const sql = database()
+  // Atomically count this attempt against a live challenge; concurrent
+  // guesses cannot exceed the cap because the increment+guard is one UPDATE.
+  const rows = (await sql`UPDATE workbench_login_otps o SET attempts = attempts + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'LOGIN'
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND o.attempts < ${OTP_MAX_ATTEMPTS}
+      AND u.status = 'Active'
+    RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email, u.role, u.status, u.must_change_password`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string; role: Role; status: AccountStatus; must_change_password: boolean }>
+  const row = rows[0]
+  if (!row) throw new Error("Invalid or expired code. Sign in again.")
+  if (!otpMatches(row.id, code.trim(), row.code_hash, secret)) {
+    throw new Error("Invalid code. Check the email and try again.")
+  }
+  // Single-use claim: exactly one concurrent correct code can consume.
+  const consumed = (await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${row.id} AND consumed_at IS NULL RETURNING id`) as unknown[]
+  if (consumed.length === 0) throw new Error("This code was already used. Sign in again.")
+  if (row.must_change_password) {
+    // Forced reset: no session until the owner replaces the temporary
+    // password. Single-use, short-lived reset challenge (hash at rest).
+    // Invalidate only prior FORCED_FIRST_LOGIN challenges; a pending
+    // FORGOT_PASSWORD token is a different purpose (and cannot be
+    // consumed while must_change_password is set — see
+    // passwordResetRejection).
+    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND purpose = 'FORCED_FIRST_LOGIN' AND used_at IS NULL`
+    const resetToken = randomBytes(32).toString("base64url")
+    await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${randomUUID()}, ${row.user_id}, ${hashToken(resetToken)}, 'FORCED_FIRST_LOGIN', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+    return { passwordChangeRequired: true as const, resetChallenge: resetToken }
+  }
+  const session = await issueSession({ id: row.user_id, name: row.name, email: row.email, role: row.role, status: row.status })
+  const msg = emailMessages.loginNotification(new Date().toISOString())
+  void sendEmail("login-notification", row.email, msg.subject, msg.text)
+  return session
+}
+
+/**
+ * Public sign-up (owner-confirmed policy): user-chosen password hashed
+ * at creation, account starts Unverified, single-use expiring email
+ * OTP (purpose SIGNUP_VERIFY) must be verified before the account
+ * becomes Pending (PENDING_APPROVAL) and the owner is notified. No
+ * session or protected access at any pre-approval stage. Returns a
+ * challenge token; for non-eligible duplicates a dummy challenge that
+ * can never verify, so responses stay generic (anti-enumeration). A
+ * duplicate Unverified signup re-issues a fresh OTP to that mailbox.
+ */
+export async function signUp(name: string, email: string, password: string): Promise<{ challenge: string }> {
+  await verifyAuthSchema()
+  const sql = database()
+  const passwordHash = await hashPassword(password)
+  const id = `USR-${randomUUID()}`
+  const cleanName = sanitizeDisplayName(name)
+  const cleanEmail = email.trim().toLowerCase()
+  const inserted = (await sql`INSERT INTO workbench_users (id, name, email, password_hash, role, status)
+    VALUES (${id}, ${cleanName}, ${cleanEmail}, ${passwordHash}, 'EMPLOYEE', 'Unverified')
+    ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`) as Array<{ id: string }>
+  let userId = inserted[0]?.id
+  if (!userId) {
+    const existing = await findUserByEmail(cleanEmail)
+    if (!existing || existing.status !== "Unverified") {
+      return { challenge: randomBytes(32).toString("base64url") } // dummy, never stored
+    }
+    userId = existing.id
+  }
+  const challenge = await issueSignupOtp(userId, cleanEmail)
+  return { challenge }
+}
+
+async function issueSignupOtp(userId: string, email: string): Promise<string> {
+  const secret = authSecret()
+  if (!secret || !emailConfigured()) {
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: !secret ? "auth-secret-missing-or-weak" : "email-not-configured" }))
+    return randomBytes(32).toString("base64url") // fail closed, generic upstream
+  }
+  const sql = database()
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${userId} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL`
+  const challengeId = randomUUID()
+  const challenge = randomBytes(32).toString("base64url")
+  const code = generateOtp()
+  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at)
+    VALUES (${challengeId}, ${userId}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, 'SIGNUP_VERIFY', ${new Date(Date.now() + OTP_TTL_MS)})`
+  const msg = emailMessages.signupOtp(code)
+  const result = await sendEmail("signup-otp", email, msg.subject, msg.text)
+  if (!result.sent) {
+    await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${challengeId}`
+  }
+  return challenge
+}
+
+/**
+ * Verify signup email OTP: purpose + Unverified state re-checked
+ * atomically, attempts capped, single-use claim. Success transitions
+ * Unverified -> Pending (PENDING_APPROVAL), stamps email_verified_at,
+ * and only then notifies the owner. Issues NO session.
+ */
+export async function verifySignupOtp(challenge: string, code: string) {
+  await verifyAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Invalid or expired code. Sign up again.")
+  const sql = database()
+  const rows = (await sql`UPDATE workbench_login_otps o SET attempts = attempts + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'SIGNUP_VERIFY'
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND o.attempts < ${OTP_MAX_ATTEMPTS}
+      AND u.status = 'Unverified'
+    RETURNING o.id, o.code_hash, u.id AS user_id, u.name, u.email`) as Array<{ id: string; code_hash: string; user_id: string; name: string; email: string }>
+  const row = rows[0]
+  if (!row) throw new Error("Invalid or expired code. Sign up again.")
+  if (!otpMatches(row.id, code.trim(), row.code_hash, secret)) {
+    throw new Error("Invalid code. Check the email and try again.")
+  }
+  const consumed = (await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE id = ${row.id} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL RETURNING id`) as unknown[]
+  if (consumed.length === 0) throw new Error("This code was already used. Sign up again.")
+  const updated = (await sql`UPDATE workbench_users SET status = 'Pending', email_verified_at = NOW(), updated_at = NOW()
+    WHERE id = ${row.user_id} AND status = 'Unverified' RETURNING id`) as unknown[]
+  if (updated.length === 0) throw new Error("This account is not awaiting email verification.")
+  await notifyOwnerOfSignup({ id: row.user_id, name: row.name, email: row.email })
+  return { emailVerified: true as const, status: "Pending" as const }
+}
+
+export async function resendSignupOtp(challenge: string) {
+  await verifyAuthSchema()
+  const secret = authSecret()
+  if (!secret) throw new Error("Sign up again to get a new code.")
+  const sql = database()
+  const claimed = (await sql`UPDATE workbench_login_otps o SET last_sent_at = NOW(), resends = resends + 1
+    FROM workbench_users u
+    WHERE o.user_id = u.id AND o.challenge_hash = ${hashToken(challenge)} AND o.purpose = 'SIGNUP_VERIFY'
+      AND o.consumed_at IS NULL AND o.expires_at > NOW() AND u.status = 'Unverified'
+      AND o.resends < ${OTP_MAX_RESENDS}
+      AND o.last_sent_at <= NOW() - make_interval(secs => ${OTP_RESEND_COOLDOWN_MS / 1000})
+    RETURNING o.id, u.email`) as Array<{ id: string; email: string }>
+  const row = claimed[0]
+  if (!row) throw new Error("Please wait a minute before requesting another code, or sign up again.")
+  const code = generateOtp()
+  const msg = emailMessages.signupOtp(code)
+  const result = await sendEmail("signup-otp", row.email, msg.subject, msg.text)
+  if (!result.sent) throw new Error("Could not send the verification email. Your previous code still works.")
+  await sql`UPDATE workbench_login_otps SET code_hash = ${hashOtp(row.id, code, secret)} WHERE id = ${row.id} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL`
+  return { otpRequired: true as const }
+}
+
+async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {
+  const owner = ownerEmail()
+  const secret = authSecret()
+  if (!owner) {
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "owner-email-missing" }))
+    return
+  }
+  let links = "Open the Workbench pending-approvals queue to decide."
+  if (secret) {
+    const sql = database()
+    const exp = Date.now() + 7 * 24 * 60 * 60 * 1000
+    const urls: string[] = []
+    for (const action of ["approve", "reject"] as const) {
+      const nonce = randomUUID()
+      await sql`INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES (${nonce}, ${user.id}, ${action}, ${new Date(exp)})`
+      const token = signApprovalToken({ userId: user.id, action, nonce, exp }, secret)
+      urls.push(`${action === "approve" ? "Approve" : "Reject"}: ${baseUrl()}/approve?token=${encodeURIComponent(token)}`)
+    }
+    links = urls.join("\n") + "\nLinks expire in 7 days and work once."
+  } else {
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "auth-secret-missing-or-weak" }))
+  }
+  const msg = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links)
+  const result = await sendEmail("approval-request", owner, msg.subject, msg.text)
+  if (!result.sent) {
+    console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
+  }
+}
+
+/** Decide via signed single-use email link. */
+export async function decideByToken(token: string) {
+  const secret = authSecret()
+  if (!secret) throw new Error("Approval links are not configured.")
+  const payload = verifyApprovalToken(token, secret)
+  if (!payload) throw new Error("This approval link is invalid or expired.")
+  await verifyAuthSchema()
+  const sql = database()
+  const claimed = (await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE nonce = ${payload.nonce} AND user_id = ${payload.userId} AND action = ${payload.action} AND used_at IS NULL AND expires_at > NOW() RETURNING nonce`) as unknown[]
+  if (claimed.length === 0) throw new Error("This approval link was already used or expired.")
+  return applyDecision(payload.userId, payload.action)
+}
+
+async function applyDecision(userId: string, action: "approve" | "reject") {
+  const sql = database()
+  const status = action === "approve" ? "Active" : "Rejected"
+  const rows = (await sql`UPDATE workbench_users SET status = ${status}, updated_at = NOW() WHERE id = ${userId} AND status = 'Pending' RETURNING email, name`) as Array<{ email: string; name: string }>
+  if (rows.length === 0) throw new Error("This request was already decided.")
+  // Invalidate any other outstanding approval links for this user.
+  await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE user_id = ${userId} AND used_at IS NULL`
+  const user = rows[0]
+  const msg = action === "approve"
+    ? emailMessages.acceptance(sanitizeDisplayName(user.name))
+    : emailMessages.rejection(sanitizeDisplayName(user.name))
+  const result = await sendEmail(action === "approve" ? "acceptance" : "rejection", user.email, msg.subject, msg.text)
+  // Decision stands even if mail fails, but the caller/UI must not claim
+  // the user was emailed when they were not (M5).
+  return { status, emailSent: result.sent }
+}
+
+export async function listPendingUsers() {
+  await verifyAuthSchema()
+  const sql = database()
+  return (await sql`SELECT id, name, email, created_at FROM workbench_users WHERE status = 'Pending' ORDER BY created_at ASC LIMIT 100`) as Array<{ id: string; name: string; email: string; created_at: string }>
+}
+
+export async function decidePendingUser(userId: string, action: "approve" | "reject") {
+  await verifyAuthSchema()
+  return applyDecision(userId, action)
+}
+
 export async function getSession(): Promise<AuthSession | null> {
   const token = (await cookies()).get(SESSION_COOKIE)?.value
   if (!token) return null
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
-  const rows = (await sql`SELECT u.id, u.name, u.email, u.role, u.status, s.expires_at FROM workbench_sessions s JOIN workbench_users u ON u.id = s.user_id WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > NOW() AND u.status = 'Active' LIMIT 1`) as Array<UserRow & { expires_at: string }>
+  const rows = (await sql`SELECT u.id, u.name, u.email, u.role, u.status, s.expires_at FROM workbench_sessions s JOIN workbench_users u ON u.id = s.user_id WHERE s.token_hash = ${hashToken(token)} AND s.expires_at > NOW() AND u.status = 'Active' AND u.must_change_password = FALSE LIMIT 1`) as Array<UserRow & { expires_at: string }>
   const row = rows[0]
   if (!row) {
     const cookieStore = await cookies()
@@ -115,9 +459,16 @@ export async function destroySession() {
   const cookieStore = await cookies()
   const token = cookieStore.get(SESSION_COOKIE)?.value
   if (token && process.env.DATABASE_URL) {
-    await ensureAuthSchema()
-    const sql = database()
-    await sql`DELETE FROM workbench_sessions WHERE token_hash = ${hashToken(token)}`
+    try {
+      await verifyAuthSchema()
+      const sql = database()
+      await sql`DELETE FROM workbench_sessions WHERE token_hash = ${hashToken(token)}`
+    } catch {
+      // Logout must always clear the cookie, even if the schema is not
+      // migrated yet or the DB is unreachable; the orphaned session row
+      // still expires on its own and getSession fails closed meanwhile.
+      console.error(JSON.stringify({ event: "workbench-logout-session-delete-failed" }))
+    }
   }
   cookieStore.delete(SESSION_COOKIE)
 }
@@ -145,8 +496,90 @@ export async function hashPassword(password: string) {
   return bcrypt.hash(password, 12)
 }
 
+/**
+ * Complete a password reset for one explicit purpose. The token row's
+ * persisted purpose must match `expectedPurpose` and the account state
+ * is re-checked at consumption (passwordResetRejection), so
+ * cross-purpose tokens and post-issuance state changes are rejected.
+ * Consumes the single-use challenge atomically, replaces the password
+ * hash, clears must_change_password, and invalidates sessions, OTPs
+ * and every outstanding reset token of either purpose (the password
+ * just changed, so no earlier token may remain usable). No session is
+ * issued: sign in normally with the new password + emailed code.
+ */
+export async function changePasswordWithResetToken(
+  resetToken: string,
+  newPassword: string,
+  expectedPurpose: PasswordResetPurpose,
+) {
+  const policyError = validateNewPassword(newPassword)
+  if (policyError) throw new Error(policyError)
+  await verifyAuthSchema()
+  const sql = database()
+  const rows = (await sql`SELECT r.id, r.user_id, r.purpose, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status
+    FROM workbench_password_resets r JOIN workbench_users u ON u.id = r.user_id
+    WHERE r.token_hash = ${hashToken(resetToken)} LIMIT 1`) as Array<{
+    id: string; user_id: string; purpose: string; expires_at: string; used_at: string | null
+    password_hash: string; must_change_password: boolean; status: AccountStatus
+  }>
+  const row = rows[0]
+  if (!row) throw new Error("This password-change step expired. Sign in again.")
+  const rejection = passwordResetRejection({
+    expiresAtMs: new Date(row.expires_at).getTime(),
+    used: row.used_at !== null,
+    mustChangePassword: row.must_change_password,
+    status: row.status,
+    purpose: row.purpose,
+    expectedPurpose,
+  })
+  if (rejection) throw new Error(rejection)
+  if (await bcrypt.compare(newPassword, row.password_hash))
+    throw new Error("Choose a password different from your current password.")
+  const claimed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${row.id} AND purpose = ${expectedPurpose} AND used_at IS NULL AND expires_at > NOW() RETURNING id`) as unknown[]
+  if (claimed.length === 0) throw new Error("This password-change step was already used. Sign in again.")
+  const passwordHash = await hashPassword(newPassword)
+  // Atomic account-state re-check: if the state flipped after the
+  // read above (forced flag set/cleared, account disabled), this
+  // update matches nothing and the reset fails closed.
+  const updated = (await sql`UPDATE workbench_users SET password_hash = ${passwordHash}, must_change_password = FALSE, updated_at = NOW()
+    WHERE id = ${row.user_id} AND status = 'Active'
+      AND must_change_password = ${expectedPurpose === "FORCED_FIRST_LOGIN"} RETURNING id`) as unknown[]
+  if (updated.length === 0) throw new Error("Password change is not available for this account. Sign in again.")
+  await sql`DELETE FROM workbench_sessions WHERE user_id = ${row.user_id}`
+  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.user_id} AND consumed_at IS NULL`
+  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND used_at IS NULL`
+  return { passwordChanged: true as const }
+}
+
+/**
+ * Forgot password: email a single-use reset link to the account address.
+ * Always resolves the same way whether or not an active account exists
+ * (no enumeration); the route returns one generic message. The token
+ * rides in the URL fragment so it is not sent to servers in request
+ * lines/logs. Owner approval/access controls are unchanged: only
+ * existing Active accounts can reset, and no session is issued.
+ */
+export async function requestPasswordReset(email: string) {
+  const row = await findUserByEmail(email)
+  if (!forgotPasswordEligible(row ? { status: row.status, mustChangePassword: row.must_change_password } : null) || !emailConfigured()) return
+  const sql = database()
+  // Invalidate only prior FORGOT_PASSWORD tokens; issuance eligibility
+  // (Active, not must-change) was checked above and is re-checked at
+  // consumption.
+  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND purpose = 'FORGOT_PASSWORD' AND used_at IS NULL`
+  const resetToken = randomBytes(32).toString("base64url")
+  const resetId = randomUUID()
+  await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${resetId}, ${row.id}, ${hashToken(resetToken)}, 'FORGOT_PASSWORD', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+  const msg = emailMessages.passwordReset(`${baseUrl()}/reset-password#token=${resetToken}`)
+  const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)
+  if (!result.sent) {
+    // Email failed: kill exactly the token just minted, nothing else.
+    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL`
+  }
+}
+
 export async function createOwner(name: string, email: string, password: string) {
-  await ensureAuthSchema()
+  await verifyAuthSchema()
   const sql = database()
   const passwordHash = await hashPassword(password)
   const id = `USR-${randomUUID()}`

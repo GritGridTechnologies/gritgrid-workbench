@@ -231,12 +231,33 @@ export function providerRoutingRows(
     .sort((a, b) => a.capability.localeCompare(b.capability))
 }
 
-/** Only http(s) artifact locations may be rendered as links/images. */
+/**
+ * Artifact URL policy (issue #8 review P2) — documented constraint.
+ *
+ * Artifact `location` values are provider-reported by the backend
+ * (ArtifactRecord.location); this repo has no artifact storage/CDN
+ * configuration and no fixed host to allowlist — providers return
+ * their own hosted URLs, so restricting to one host would silently
+ * break existing previews. Arbitrary HTTPS hosts are therefore an
+ * accepted product requirement, bounded by:
+ * - HTTPS only (plain HTTP is rejected; it was already blocked for
+ *   images by the CSP img-src https: policy, so no preview regresses);
+ * - no embedded credentials, no whitespace/control characters, and no
+ *   non-HTTPS schemes (javascript:/data:/ftp:/relative paths rejected);
+ * - the URL only ever comes from the authenticated backend through the
+ *   server-side gateway, never from user input in the browser;
+ * - preview <img> renders with referrerPolicy="no-referrer" so the
+ *   Workbench URL is not leaked to the artifact host.
+ * Revisit and allowlist specific host(s) in both this function and the
+ * CSP img-src directive (lib/security-headers.ts) once the backend
+ * publishes a fixed artifact storage/CDN host.
+ */
 export function safeArtifactUrl(location: string | null | undefined): string | null {
-  if (!location || !/^https?:\/\/[^\s]+$/i.test(location)) return null
+  if (!location || !/^https:\/\/[^\s]+$/i.test(location)) return null
   try {
     const url = new URL(location)
-    return url.protocol === "http:" || url.protocol === "https:" ? location : null
+    if (url.protocol !== "https:" || url.username || url.password) return null
+    return location
   } catch {
     return null
   }
