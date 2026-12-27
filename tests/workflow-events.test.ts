@@ -1,0 +1,139 @@
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import test from "node:test"
+import {
+  applyDelta, canViewLiveMap, computeGaps, deriveAnalytics, deriveTasksAt,
+  emptyEventLog, filterEvents, initialPlayback, parseWorkflowDelta,
+  parseWorkflowEvent, parseWorkflowSnapshot, playbackReducer,
+  type WorkflowDelta, type WorkflowEvent,
+} from "../lib/workflow-events.ts"
+import {
+  fetchWorkflowDelta, fetchWorkflowSnapshot, workflowEventsPath,
+  workflowSnapshotPath, WorkflowEventsError, type EventsFetch,
+} from "../lib/workflow-events-client.ts"
+import { isAllowedAiPath } from "../lib/ceo-centre.ts"
+import {
+  isWorkflowEventsRequest, proxyAuthRoles, selectBackendTokenKind,
+} from "../lib/workbench-helpers.ts"
+
+function ev(seq: number, over: Partial<WorkflowEvent> = {}): WorkflowEvent {
+  return {
+    event_id: `e${seq}`, seq, workflow_id: "wf1", workspace_id: "ws1",
+    task_id: "t1", task_number: 1, event_type: "assigned",
+    actor_id: "techie", actor_role: "orchestrator",
+    from_agent: null, to_agent: "sales",
+    occurred_at: `2026-12-27T00:00:0${seq}Z`, recorded_at: null,
+    correlation_id: "c1", causation_id: null, payload: {}, ...over,
+  }
+}
+function delta(events: WorkflowEvent[], over: Partial<WorkflowDelta> = {}): WorkflowDelta {
+  return { workflow_id: "wf1", events, gaps: [], next_after_seq: events.at(-1)?.seq ?? 0, has_more: false, ...over }
+}
+function fakeFetch(status: number, payload: unknown, calls: string[] = []): EventsFetch {
+  return async (input) => { calls.push(input); return { ok: status < 300, status, json: async () => payload } }
+}
+
+test("fail-closed parsing: malformed/forbidden/unknown events rejected whole", () => {
+  assert.equal(parseWorkflowEvent(ev(1))?.seq, 1)
+  for (const bad of [
+    null, [], { ...ev(1), seq: 0 }, { ...ev(1), seq: 1.5 },
+    { ...ev(1), event_type: "gemini_reviewed" }, // never invent review states
+    { ...ev(1), event_id: "" }, { ...ev(1), occurred_at: "yesterday" },
+    { ...ev(1), payload: { api_key: "x" } },
+    { ...ev(1), payload: { note: "x".repeat(2001) } },
+    { ...ev(1), task_number: 0 },
+  ]) assert.equal(parseWorkflowEvent(bad), null, JSON.stringify(bad)?.slice(0, 60))
+  assert.equal(parseWorkflowDelta({ workflow_id: "wf1", events: [ev(1), { bad: 1 }], gaps: [], next_after_seq: 1, has_more: false }), null)
+  assert.equal(parseWorkflowDelta({ workflow_id: "wf1", events: [ev(1, { workflow_id: "other" })], gaps: [], next_after_seq: 1, has_more: false }), null)
+  assert.equal(parseWorkflowSnapshot({ workflow_id: "wf1", at_seq: 1, tasks: {}, gaps: [], derived: false }), null)
+  const snap = parseWorkflowSnapshot({ workflow_id: "wf1", at_seq: 1, gaps: [], derived: true,
+    tasks: { t1: { task_id: "t1", task_number: 1, state: "assigned", holder: "sales", last_seq: 1, last_event_id: "e1" } } })
+  assert.equal(snap?.tasks.t1.state, "assigned") // assigned is not accepted
+})
+
+test("reducer: dedupe, out-of-order, gaps, contiguous, seq conflict, cross-workflow", () => {
+  let s = applyDelta(emptyEventLog, delta([ev(3), ev(1)]))
+  assert.deepEqual(s.events.map((e) => e.seq), [1, 3])
+  assert.deepEqual(s.gaps, [{ from_seq: 2, to_seq: 2 }])
+  assert.equal(s.contiguousThrough, 1)
+  s = applyDelta(s, delta([ev(1), ev(2)])) // duplicate e1 idempotent, fills gap
+  assert.deepEqual(s.events.map((e) => e.seq), [1, 2, 3])
+  assert.deepEqual(s.gaps, [])
+  assert.equal(s.contiguousThrough, 3)
+  const conflict = applyDelta(s, delta([ev(2, { event_id: "other" })]))
+  assert.equal(conflict.events.length, 3); assert.equal(conflict.rejected, 1)
+  const cross = applyDelta(s, { ...delta([ev(4)]), workflow_id: "wf2" })
+  assert.equal(cross.events.length, 3); assert.equal(cross.rejected, 1)
+  assert.deepEqual(computeGaps([1, 4, 5]), [{ from_seq: 2, to_seq: 3 }])
+})
+
+test("deriveTasksAt only from events at/before cursor; analytics from events", () => {
+  const events = [ev(1), ev(2, { event_type: "accepted", actor_id: "sales", to_agent: null }),
+    ev(3, { event_type: "handoff", from_agent: "sales", to_agent: "qa", task_id: "t2", task_number: 2 })]
+  assert.equal(deriveTasksAt(events, 1)[0].state, "assigned")
+  assert.equal(deriveTasksAt(events, 2)[0].state, "accepted")
+  assert.deepEqual(deriveTasksAt(events, 3).map((t) => t.task_number), [1, 2])
+  const a = deriveAnalytics(events)
+  assert.equal(a.totalEvents, 3); assert.equal(a.handoffs, 1); assert.equal(a.spanMs, 2000)
+  assert.equal(deriveAnalytics([]).spanMs, null)
+})
+
+test("playback machine: play/pause/step/scrub/speed/filter, ends paused", () => {
+  let p = playbackReducer(initialPlayback, { type: "play" }, 3)
+  assert.equal(p.playing, true)
+  p = playbackReducer(p, { type: "tick" }, 3); assert.equal(p.cursor, 0)
+  p = playbackReducer(p, { type: "pause" }, 3)
+  p = playbackReducer(p, { type: "tick" }, 3); assert.equal(p.cursor, 0) // paused tick no-op
+  p = playbackReducer(p, { type: "step", delta: 1 }, 3); assert.equal(p.cursor, 1)
+  p = playbackReducer(p, { type: "scrub", cursor: 99 }, 3); assert.equal(p.cursor, 2)
+  p = playbackReducer(p, { type: "step", delta: 1 }, 3); assert.equal(p.cursor, 2)
+  p = playbackReducer(p, { type: "speed", speed: 4 }, 3); assert.equal(p.speed, 4)
+  p = playbackReducer(p, { type: "play" }, 3); assert.equal(p.cursor, -1) // replay from start
+  for (let i = 0; i < 5; i++) p = playbackReducer(p, { type: "tick" }, 3)
+  assert.equal(p.cursor, 2); assert.equal(p.playing, false)
+  assert.equal(playbackReducer(initialPlayback, { type: "play" }, 0).playing, false)
+  const f = { ...initialPlayback, agentFilter: "sales", statusFilter: "accepted" as const }
+  assert.equal(filterEvents([ev(1), ev(2, { event_type: "accepted", actor_id: "sales" })], f).length, 1)
+})
+
+test("client: exact paths, 404 unavailable (not empty), malformed contract fails", async () => {
+  assert.equal(workflowEventsPath("wf1", 5, 100), "/api/ai/orchestrator/workflows/wf1/events?after_seq=5&limit=100")
+  assert.equal(workflowSnapshotPath("wf1"), "/api/ai/orchestrator/workflows/wf1/events/snapshot")
+  for (const bad of ["", "a/b", "../x", "a b"]) assert.equal(workflowEventsPath(bad), null, bad)
+  assert.equal(workflowEventsPath("wf1", -1), null)
+  assert.equal(workflowEventsPath("wf1", 0, 501), null)
+  const calls: string[] = []
+  const d = await fetchWorkflowDelta("wf1", 0, 100, { fetchImpl: fakeFetch(200,
+    { workflow_id: "wf1", events: [ev(1)], gaps: [], next_after_seq: 1, has_more: false }, calls) })
+  assert.equal(d.events.length, 1); assert.match(calls[0], /after_seq=0/)
+  await assert.rejects(fetchWorkflowDelta("wf1", 0, 100, { fetchImpl: fakeFetch(404, { detail: "not found" }) }),
+    (e: unknown) => e instanceof WorkflowEventsError && e.kind === "unavailable")
+  await assert.rejects(fetchWorkflowDelta("wf1", 0, 100, { fetchImpl: fakeFetch(403, {}) }),
+    (e: unknown) => e instanceof WorkflowEventsError && e.kind === "forbidden")
+  await assert.rejects(fetchWorkflowSnapshot("wf1", { fetchImpl: fakeFetch(200, { nope: true }) }),
+    (e: unknown) => e instanceof WorkflowEventsError && e.kind === "contract")
+})
+
+test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", () => {
+  for (const path of ["orchestrator/workflows/wf1/events", "orchestrator/workflows/wf1/events/snapshot"]) {
+    assert.equal(isAllowedAiPath(path), true, path)
+    assert.deepEqual(proxyAuthRoles("GET", path), ["OWNER"], path)
+    assert.deepEqual(proxyAuthRoles("POST", path), ["OWNER"], path)
+    assert.equal(isWorkflowEventsRequest("GET", path), true)
+    assert.equal(isWorkflowEventsRequest("POST", path), false)
+    assert.equal(selectBackendTokenKind("GET", path), "general")
+  }
+  for (const bad of ["orchestrator/workflows/wf1/events/extra", "orchestrator/workflows//events",
+    "orchestrator/workflows/wf1/events/", "Orchestrator/workflows/wf1/events"])
+    assert.equal(isAllowedAiPath(bad), false, bad)
+  assert.equal(canViewLiveMap("OWNER"), true)
+  for (const role of ["MANAGER", "EMPLOYEE", null, undefined]) assert.equal(canViewLiveMap(role), false)
+  // Ordinary reads unchanged.
+  assert.deepEqual(proxyAuthRoles("GET", "tasks"), ["OWNER", "MANAGER", "EMPLOYEE"])
+  const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
+  assert.match(route, /Workflow events are read-only/)
+  assert.ok(route.indexOf("Workflow events are read-only") < route.indexOf("await requireRole"))
+  const ui = readFileSync(new URL("../components/workbench/live-workforce-map.tsx", import.meta.url), "utf8")
+  assert.match(ui, /canViewLiveMap/)
+  assert.doesNotMatch(ui, /Math\.random/)
+})

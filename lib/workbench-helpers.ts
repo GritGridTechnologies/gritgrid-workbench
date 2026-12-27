@@ -53,10 +53,19 @@ export function selectBackendTokenKind(method: string, path: string): BackendTok
  * EMPLOYEE) may read; mutations stay OWNER/MANAGER; approval decisions
  * stay OWNER-only (B3).
  */
+const WORKFLOW_EVENTS_PATH = /^orchestrator\/workflows\/[^/]+\/events(?:\/snapshot)?$/
+
+/** Exact Live Map/Playback event reads (backend contract is OWNER-scoped). */
+export function isWorkflowEventsRequest(method: string, path: string): boolean {
+  return method.toUpperCase() === "GET" && WORKFLOW_EVENTS_PATH.test(path)
+}
+
 export function proxyAuthRoles(method: string, path: string): readonly WorkbenchRole[] | null {
   const verb = method.toUpperCase()
   if (verb === "GET" && path === "health") return null
   if (isApprovalDecisionRequest(verb, path)) return ["OWNER"]
+  // Workflow event history is OWNER-only, stricter than ordinary reads.
+  if (WORKFLOW_EVENTS_PATH.test(path)) return ["OWNER"]
   if (verb === "GET") return ["OWNER", "MANAGER", "EMPLOYEE"]
   return ["OWNER", "MANAGER"]
 }

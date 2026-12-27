@@ -33,6 +33,11 @@ const ALLOWED_PATHS = [
   /^memory(?:\/\d+)?$/,
   /^approvals(?:\/\d+\/(?:approve|reject))?$/,
   /^events$/,
+  // Live Map/Playback (gritgrid-ai PR #65 contract; backend route not
+  // wired yet): exact workflow-events shapes only, OWNER-only + GET-only
+  // enforced in lib/workbench-helpers.ts and the proxy route.
+  /^orchestrator\/workflows\/[^/]+\/events$/,
+  /^orchestrator\/workflows\/[^/]+\/events\/snapshot$/,
   /^runs$/,
 ]
 

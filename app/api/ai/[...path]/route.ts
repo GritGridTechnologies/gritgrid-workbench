@@ -7,7 +7,7 @@ import {
   proxyAiRequest,
 } from "@/lib/ai/client"
 import { AuthError, requireRole } from "@/lib/auth-server"
-import { isApprovalDecisionRequest, proxyAuthRoles, selectBackendTokenKind } from "@/lib/workbench-helpers"
+import { isApprovalDecisionRequest, isWorkflowEventsRequest, proxyAuthRoles, selectBackendTokenKind } from "@/lib/workbench-helpers"
 import { isAllowedAiPath } from "@/lib/ceo-centre"
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0" }
@@ -28,6 +28,12 @@ async function handle(
     // Techie intake is POST-only. Reject other methods before auth/upstream
     // so a GET can never ride the read-role policy into the submit route.
     return NextResponse.json({ detail: "Techie submission requires POST" }, { status: 405, headers: noStore })
+  }
+
+  if (/^orchestrator\/workflows\/[^/]+\/events(?:\/snapshot)?$/.test(path) && !isWorkflowEventsRequest(request.method, path)) {
+    // Live Map/Playback events are GET-only; reject other methods before
+    // auth/upstream so they can never ride another role policy.
+    return NextResponse.json({ detail: "Workflow events are read-only" }, { status: 405, headers: noStore })
   }
 
   const decision = isApprovalDecisionRequest(request.method, path)
