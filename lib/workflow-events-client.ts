@@ -1,12 +1,14 @@
 /**
- * Typed client for the workflow event contract (gritgrid-ai PR #65).
+ * Typed client for the workflow event contract (gritgrid-ai PR #66).
  *
- * PROPOSED proxy paths (exact-path, OWNER-only server-side):
+ * PROPOSED proxy paths only (exact-path, OWNER-only server-side); these
+ * are proposals, not an agreed or activated backend endpoint:
  *   GET /api/ai/orchestrator/workflows/{workflow_id}/events?after_seq=N&limit=M
  *   GET /api/ai/orchestrator/workflows/{workflow_id}/events/snapshot
- * The backend API route does NOT exist yet (contract/in-memory only), so
- * a 404 is surfaced truthfully as "unavailable" — never as empty data,
- * and no events are ever invented client-side. Fetch is injectable.
+ * #66 is a repository event-store/playback contract, not a live API: it
+ * supplies no activated HTTP route or emission, so a 404 is surfaced
+ * truthfully as "unavailable" — never as empty data, and no events are
+ * ever invented client-side. Fetch is injectable.
  */
 import {
   parseWorkflowDelta, parseWorkflowSnapshot,
@@ -53,7 +55,7 @@ async function getJson(path: string, fetchImpl?: EventsFetch): Promise<unknown> 
       if (res.status === 401) throw new WorkflowEventsError("auth", 401, "Your session has expired. Sign in again.")
       if (res.status === 403) throw new WorkflowEventsError("forbidden", 403, "Live workflow events are restricted to the owner.")
       if (res.status === 404) throw new WorkflowEventsError("unavailable", 404,
-        "Workflow event source unavailable: the backend event API (gritgrid-ai PR #65 contract) is not wired yet. No events are shown rather than simulated ones.")
+        "Workflow event source unavailable: gritgrid-ai PR #66 is a repository playback contract, not a live API, and no backend event route is activated yet. No events are shown rather than simulated ones.")
       throw new WorkflowEventsError("backend", res.status, `Workflow events request failed (backend ${res.status}).`)
     }
     return payload

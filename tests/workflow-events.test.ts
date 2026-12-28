@@ -142,8 +142,15 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
     assert.equal(selectBackendTokenKind("GET", path), "general")
   }
   for (const bad of ["orchestrator/workflows/wf1/events/extra", "orchestrator/workflows//events",
-    "orchestrator/workflows/wf1/events/", "Orchestrator/workflows/wf1/events"])
+    "orchestrator/workflows/wf1/events/", "Orchestrator/workflows/wf1/events",
+    // Dot segments must never allowlist: upstream URL normalisation would
+    // otherwise turn them into a different path than the one checked.
+    "orchestrator/workflows/../events", "orchestrator/workflows/./events/snapshot",
+    "orchestrator/workflows/-wf1/events", "orchestrator/workflows/wf 1/events"])
     assert.equal(isAllowedAiPath(bad), false, bad)
+  // OWNER policy stays broad for the events shape (defence in depth if a
+  // near-match ever reached auth), while the allowlist above is exact.
+  assert.deepEqual(proxyAuthRoles("GET", "orchestrator/workflows/../events"), ["OWNER"])
   assert.equal(canViewLiveMap("OWNER"), true)
   for (const role of ["MANAGER", "EMPLOYEE", null, undefined]) assert.equal(canViewLiveMap(role), false)
   // Ordinary reads unchanged.
@@ -151,6 +158,20 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
   assert.match(route, /Workflow events are read-only/)
   assert.ok(route.indexOf("Workflow events are read-only") < route.indexOf("await requireRole"))
+  // OWNER session check precedes the upstream call, and no user-supplied
+  // auth headers are forwarded (route passes only method/body upstream).
+  assert.ok(route.indexOf("await requireRole") < route.indexOf("proxyAiRequest("))
+  assert.doesNotMatch(route, /request\.headers/)
+  // Contract references cite #66 repository playback, never stale #65,
+  // and state it is not a live API.
+  for (const rel of ["../lib/workflow-events-client.ts", "../lib/ceo-centre.ts",
+    "../lib/workflow-events.ts", "../docs/live-workforce-map.md",
+    "../components/workbench/live-workforce-map.tsx"]) {
+    const text = readFileSync(new URL(rel, import.meta.url), "utf8")
+    assert.doesNotMatch(text, /#65/, rel)
+    assert.match(text, /#66/, rel)
+    assert.match(text, /not a live API/i, rel)
+  }
   const ui = readFileSync(new URL("../components/workbench/live-workforce-map.tsx", import.meta.url), "utf8")
   assert.match(ui, /canViewLiveMap/)
   assert.doesNotMatch(ui, /Math\.random/)

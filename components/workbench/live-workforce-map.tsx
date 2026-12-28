@@ -11,8 +11,10 @@ import { fetchWorkflowDelta, WorkflowEventsError } from "@/lib/workflow-events-c
 
 /**
  * Owner-only Live Workflow / Historical Playback section.
- * Renders ONLY from fetched persisted events (gritgrid-ai PR #66 contract).
- * Backend API route is not wired yet, so the truthful default after a load
+ * Renders ONLY from fetched persisted events (gritgrid-ai PR #66
+ * repository contract; #66 playback is not a live API and supplies no
+ * activated HTTP route). The proposed proxy paths are proposals only,
+ * so the truthful default after a load
  * attempt is "unavailable" — never simulated dots/movement/reviews.
  * Numbered task dots transition only when a real event at the playback
  * cursor changes that task's state or holder.

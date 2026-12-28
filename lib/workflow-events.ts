@@ -5,9 +5,10 @@
  * (app/orchestrator/workflow_events.py, feature/ai-events-v1, head
  * 80869647): schema_version 1 events on ai_events, per-workflow
  * monotonic `seq`, event_id dedupe, snapshot + delta, explicit gaps,
- * OWNER/workspace scope. #65 separate-table design is superseded.
+ * OWNER/workspace scope. The earlier separate-table design is superseded.
  *
- * There is NO live API route or emission yet (migration unapplied,
+ * #66 repository playback is NOT a live API: there is no activated
+ * HTTP route or emission yet (migration unapplied,
  * OWNER/workspace claim gated). Nothing here fabricates events,
  * states, acceptance, QA or completion; a missing seq is a gap, and an
  * unavailable endpoint is reported as unavailable by the client.

@@ -8,13 +8,15 @@ until a persisted event source exists.
 
 Backend contract: gritgrid-ai PR #66 `feature/ai-events-v1` head
 `80869647` (`app/orchestrator/workflow_events.py`) — schema_version 1
-events extending `ai_events` (#65 separate table superseded), per-workflow
+events extending `ai_events` (the earlier separate-table design is
+superseded), per-workflow
 monotonic `seq`, `event_id` dedupe, snapshot + delta, explicit gaps,
 OWNER + workspace scope, bounded payload. Snapshot tasks split
 `assignee` from `holder` (holder only after accepted/working/started;
 handoff = assigned, never delivered; unblocked never working; explicit
-`new_status` may only restate the implied status). **No API route or
-emission yet; migration unapplied** (claim/route/emission gated).
+`new_status` may only restate the implied status). **#66 repository
+playback is not a live API: no activated HTTP route or emission yet;
+migration unapplied** (claim/route/emission gated).
 
 This Workbench slice therefore renders only from fetched events and shows
 an explicit *unavailable* state until the backend route exists. It never
@@ -25,10 +27,17 @@ simulates dots, movement, acceptance, QA, reviews or completion.
 - `GET /api/ai/orchestrator/workflows/{workflow_id}/events?after_seq=N&limit=M`
 - `GET /api/ai/orchestrator/workflows/{workflow_id}/events/snapshot`
 
-Allowlisted as exact patterns in `lib/ceo-centre.ts`; role policy in
+These proposed paths remain proposals, not an agreed backend endpoint.
+Allowlisted as exact patterns in `lib/ceo-centre.ts` (workflow id
+restricted to `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, so dot segments cannot
+normalise upstream into a different path); role policy in
 `lib/workbench-helpers.ts` (`proxyAuthRoles`) returns `["OWNER"]` for
-these paths, and the proxy route rejects non-GET with 405 before auth.
-The approver credential is never selected for these reads.
+these paths, the proxy route checks the server-side OWNER session
+(`requireRole`) before any upstream call and rejects non-GET with 405
+before auth. The approver credential is never selected for these reads
+(general server-side token only), and no user-supplied auth headers are
+forwarded. Until a backend route is activated, upstream 404 is surfaced
+truthfully as unavailable, never as empty data.
 
 ## UI
 
