@@ -38,6 +38,7 @@ import type {
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
 import { TechieSubmitPanel } from "@/components/workbench/techie-submit"
+import { LiveWorkforceMap } from "@/components/workbench/live-workforce-map"
 import { canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
@@ -273,6 +274,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
         {notice && <div className="actionNotice" role="status"><CheckCircle2 className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
         {error && <div className="errorBanner" role="alert"><XCircle className="size-4" /><div><strong>{bannerTitle}</strong><span>{error}</span></div></div>}
         {(view === "Dashboard" || view === "CEO") && <Dashboard ceoOnly={view === "CEO"} backendStatus={backendStatus} status={status} statusErrorStatus={resourceErrorStatuses.status ?? null} agents={agents} agentsErrorStatus={resourceErrorStatuses.agents ?? null} tasks={tasks} approvals={approvals} approvalsErrorStatus={resourceErrorStatuses.approvals ?? null} artifacts={artifacts} artifactsErrorStatus={resourceErrorStatuses.artifacts ?? null} providers={providers} providersErrorStatus={resourceErrorStatuses.providers ?? null} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo"} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={(nextView) => router.push(routeForView(nextView).path)} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}
+        {(view === "Dashboard" || view === "CEO") && <LiveWorkforceMap role={user?.role} signedIn={Boolean(user)} />}
         {(view === "Dashboard" || view === "CEO") && <TechieSubmitPanel canAct={canMutate(user?.role)} signedIn={Boolean(user)} onSubmitted={() => loadData(true)} />}
         {view === "Agents" && <Agents agents={agents} loading={loading} errorStatus={resourceErrorStatuses.agents ?? null} />}
         {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role)} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
