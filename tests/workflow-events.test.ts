@@ -19,7 +19,10 @@ import {
 function ev(seq: number, over: Partial<WorkflowEvent> = {}): WorkflowEvent {
   return {
     event_id: `e${seq}`, seq, workflow_id: "wf1", workspace_id: "ws1",
-    task_id: "t1", task_number: 1, event_type: "assigned",
+    schema_version: 1, task_id: "t1", task_number: 1, event_type: "assigned",
+    prev_status: null, new_status: "assigned", dependency_task_ids: [],
+    approval_id: null, reviewer_id: null, findings: [], artifact_ids: [],
+    failure_code: null, retry_attempt: null, retry_of_event_id: null,
     actor_id: "techie", actor_role: "orchestrator",
     from_agent: null, to_agent: "sales",
     occurred_at: `2026-12-27T00:00:0${seq}Z`, recorded_at: null,
@@ -42,13 +45,20 @@ test("fail-closed parsing: malformed/forbidden/unknown events rejected whole", (
     { ...ev(1), payload: { api_key: "x" } },
     { ...ev(1), payload: { note: "x".repeat(2001) } },
     { ...ev(1), task_number: 0 },
+    { ...ev(1), schema_version: 2 },
+    { ...ev(1), event_type: "handoff", new_status: "delivered" }, // fabricated ack
+    { ...ev(1), event_type: "unblocked", new_status: "working" },
+    { ...ev(1), event_type: "decomposed", new_status: "assigned" },
+    { ...ev(1), artifact_ids: "a1" },
   ]) assert.equal(parseWorkflowEvent(bad), null, JSON.stringify(bad)?.slice(0, 60))
   assert.equal(parseWorkflowDelta({ workflow_id: "wf1", events: [ev(1), { bad: 1 }], gaps: [], next_after_seq: 1, has_more: false }), null)
   assert.equal(parseWorkflowDelta({ workflow_id: "wf1", events: [ev(1, { workflow_id: "other" })], gaps: [], next_after_seq: 1, has_more: false }), null)
   assert.equal(parseWorkflowSnapshot({ workflow_id: "wf1", at_seq: 1, tasks: {}, gaps: [], derived: false }), null)
   const snap = parseWorkflowSnapshot({ workflow_id: "wf1", at_seq: 1, gaps: [], derived: true,
-    tasks: { t1: { task_id: "t1", task_number: 1, state: "assigned", holder: "sales", last_seq: 1, last_event_id: "e1" } } })
+    tasks: { t1: { task_id: "t1", task_number: 1, state: "assigned", holder: null, assignee: "sales", last_seq: 1, last_event_id: "e1" } } })
   assert.equal(snap?.tasks.t1.state, "assigned") // assigned is not accepted
+  assert.equal(snap?.tasks.t1.holder, null)
+  assert.equal(snap?.complete, true)
 })
 
 test("reducer: dedupe, out-of-order, gaps, contiguous, seq conflict, cross-workflow", () => {
@@ -68,10 +78,18 @@ test("reducer: dedupe, out-of-order, gaps, contiguous, seq conflict, cross-workf
 })
 
 test("deriveTasksAt only from events at/before cursor; analytics from events", () => {
-  const events = [ev(1), ev(2, { event_type: "accepted", actor_id: "sales", to_agent: null }),
-    ev(3, { event_type: "handoff", from_agent: "sales", to_agent: "qa", task_id: "t2", task_number: 2 })]
+  const events = [ev(1), ev(2, { event_type: "accepted", actor_id: "sales", to_agent: null, new_status: "accepted" }),
+    ev(3, { event_type: "handoff", from_agent: "sales", to_agent: "qa", task_id: "t2", task_number: 2, new_status: "assigned" })]
   assert.equal(deriveTasksAt(events, 1)[0].state, "assigned")
+  assert.equal(deriveTasksAt(events, 1)[0].holder, null) // assignee, not holder
+  assert.equal(deriveTasksAt(events, 1)[0].assignee, "sales")
   assert.equal(deriveTasksAt(events, 2)[0].state, "accepted")
+  assert.equal(deriveTasksAt(events, 2)[0].holder, "sales")
+  const handed = deriveTasksAt([...events,
+    ev(4, { event_type: "handoff", actor_id: "sales", from_agent: "sales", to_agent: "qa", new_status: "assigned" }),
+    ev(5, { event_type: "unblocked", actor_id: "qa", to_agent: null, new_status: "unblocked" })], 5)[0]
+  assert.equal(handed.state, "unblocked") // never delivered/working by inference
+  assert.equal(handed.holder, null); assert.equal(handed.assignee, "qa")
   assert.deepEqual(deriveTasksAt(events, 3).map((t) => t.task_number), [1, 2])
   const a = deriveAnalytics(events)
   assert.equal(a.totalEvents, 3); assert.equal(a.handoffs, 1); assert.equal(a.spanMs, 2000)
@@ -93,7 +111,7 @@ test("playback machine: play/pause/step/scrub/speed/filter, ends paused", () => 
   assert.equal(p.cursor, 2); assert.equal(p.playing, false)
   assert.equal(playbackReducer(initialPlayback, { type: "play" }, 0).playing, false)
   const f = { ...initialPlayback, agentFilter: "sales", statusFilter: "accepted" as const }
-  assert.equal(filterEvents([ev(1), ev(2, { event_type: "accepted", actor_id: "sales" })], f).length, 1)
+  assert.equal(filterEvents([ev(1), ev(2, { event_type: "accepted", actor_id: "sales", new_status: "accepted" })], f).length, 1)
 })
 
 test("client: exact paths, 404 unavailable (not empty), malformed contract fails", async () => {

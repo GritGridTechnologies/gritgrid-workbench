@@ -5,13 +5,13 @@ import { Pause, Play, ShieldCheck, SkipBack, SkipForward } from "lucide-react"
 import {
   applyDelta, canViewLiveMap, deriveAnalytics, deriveTasksAt, emptyEventLog,
   filterEvents, initialPlayback, playbackReducer, WORKFLOW_EVENT_TYPES,
-  type EventLogState, type PlaybackState, type WorkflowEventType,
+  type EventLogState, type PlaybackState, type WorkflowEventType, type WorkflowTaskStatus,
 } from "@/lib/workflow-events"
 import { fetchWorkflowDelta, WorkflowEventsError } from "@/lib/workflow-events-client"
 
 /**
  * Owner-only Live Workflow / Historical Playback section.
- * Renders ONLY from fetched persisted events (gritgrid-ai PR #65 contract).
+ * Renders ONLY from fetched persisted events (gritgrid-ai PR #66 contract).
  * Backend API route is not wired yet, so the truthful default after a load
  * attempt is "unavailable" — never simulated dots/movement/reviews.
  * Numbered task dots transition only when a real event at the playback
@@ -23,11 +23,10 @@ type LoadState =
   | { kind: "unavailable" | "error"; message: string }
   | { kind: "ready" }
 
-const STAGE: Record<WorkflowEventType, number> = {
-  created: 0, decomposed: 1, assigned: 2, delivered: 3, accepted: 4,
-  started: 5, blocked: 5, unblocked: 5, handoff: 6, reassigned: 6,
-  qa_review: 7, approval_requested: 7, approved: 8, rejected: 8,
-  completed: 9, failed: 9,
+const STAGE: Record<WorkflowTaskStatus, number> = {
+  created: 0, assigned: 2, delivered: 3, accepted: 4, working: 5,
+  blocked: 5, unblocked: 5, reassigned: 6, waiting_review: 7,
+  waiting_approval: 7, rejected: 8, completed: 9, failed: 9, cancelled: 9,
 }
 
 export function LiveWorkforceMap({ role, signedIn }: { role: string | null | undefined; signedIn: boolean }) {
@@ -164,12 +163,12 @@ export function LiveWorkforceMap({ role, signedIn }: { role: string | null | und
                   <div aria-label="Numbered task map">
                     {tasks.map((t) => (
                       <button key={t.task_id} type="button" onClick={() => setSelectedTask(t.task_id)}
-                        aria-label={`Task ${t.task_number ?? t.task_id}, ${t.state}, held by ${t.holder}`}
+                        aria-label={`Task ${t.task_number ?? t.task_id}, ${t.state ?? "no recorded status"}, ${t.holder ? `held by ${t.holder}` : `assigned to ${t.assignee ?? "nobody yet"}, not yet accepted`}`}
                         style={{
-                          transform: `translateX(${STAGE[t.state] * 28}px)`,
+                          transform: `translateX(${(t.state ? STAGE[t.state] : 0) * 28}px)`,
                           transition: "transform 600ms ease",
                         }}>
-                        {t.task_number ?? "·"} {t.holder} · {t.state}
+                        {t.task_number ?? "·"} {t.holder ?? t.assignee ?? "—"} · {t.state ?? "recorded"}
                       </button>
                     ))}
                   </div>
@@ -179,13 +178,15 @@ export function LiveWorkforceMap({ role, signedIn }: { role: string | null | und
               {inspected ? (
                 <div>
                   <p>Task {inspected.task_number ?? inspected.task_id} ({inspected.task_id}) — {inspected.state},
-                    held by {inspected.holder}, last seq {inspected.last_seq}.</p>
+                    {inspected.holder ? `held by ${inspected.holder}` : `assigned to ${inspected.assignee ?? "nobody yet"} (not yet accepted)`},
+                    last seq {inspected.last_seq}.</p>
                   <ul>{inspectedEvents.map((e) => (
                     <li key={e.event_id}>#{e.seq} {e.event_type} · {e.actor_id}
                       {e.from_agent || e.to_agent ? ` · ${e.from_agent ?? "—"} → ${e.to_agent ?? "—"}` : ""}
                       {" "}· {e.occurred_at}
-                      {typeof e.payload.approval_id !== "undefined" ? ` · approval ${String(e.payload.approval_id)}` : ""}
-                      {typeof e.payload.artifact_id !== "undefined" ? ` · artifact ${String(e.payload.artifact_id)}` : ""}
+                      {e.approval_id ? ` · approval ${e.approval_id}` : ""}
+                      {e.reviewer_id ? ` · reviewer ${e.reviewer_id}` : ""}
+                      {e.artifact_ids.length ? ` · artifacts ${e.artifact_ids.join(", ")}` : ""}
                     </li>))}
                   </ul>
                 </div>
