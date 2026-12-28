@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import test from "node:test"
 import {
   applyDelta, canViewLiveMap, computeGaps, deriveAnalytics, deriveTasksAt,
-  emptyEventLog, filterEvents, initialPlayback, parseWorkflowDelta,
+  emptyEventLog, filterEvents, loadDeltaPages, initialPlayback, parseWorkflowDelta,
   parseWorkflowEvent, parseWorkflowSnapshot, playbackReducer,
   type WorkflowDelta, type WorkflowEvent,
 } from "../lib/workflow-events.ts"
@@ -154,4 +154,27 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
   const ui = readFileSync(new URL("../components/workbench/live-workforce-map.tsx", import.meta.url), "utf8")
   assert.match(ui, /canViewLiveMap/)
   assert.doesNotMatch(ui, /Math\.random/)
+})
+
+test("paging truncation explicit at 10 pages, resume dedupes, terminates", async () => {
+  const page = (after: number) => Promise.resolve(delta([ev(after + 1)],
+    { next_after_seq: after + 1, has_more: after + 1 < 12 }))
+  const first = await loadDeltaPages(page, emptyEventLog, 0, 10)
+  assert.equal(first.truncated, true); assert.equal(first.nextAfterSeq, 10)
+  assert.equal(first.state.events.length, 10)
+  // Resume overlaps last event (duplicate) then continues to has_more=false.
+  const resume = (after: number) => Promise.resolve(delta(
+    after === 10 ? [ev(10), ev(11)] : [ev(12)],
+    { next_after_seq: after === 10 ? 11 : 12, has_more: after === 10 }))
+  const rest = await loadDeltaPages(resume, first.state, first.nextAfterSeq, 10)
+  assert.equal(rest.truncated, false); assert.equal(rest.nextAfterSeq, 12)
+  assert.deepEqual(rest.state.events.map((e) => e.seq), [1,2,3,4,5,6,7,8,9,10,11,12])
+  assert.equal(rest.state.contiguousThrough, 12); assert.deepEqual(rest.state.gaps, [])
+  const done = await loadDeltaPages(
+    () => Promise.resolve(delta([ev(1)], { next_after_seq: 1, has_more: false })),
+    emptyEventLog, 0, 10)
+  assert.equal(done.truncated, false)
+  const ui = readFileSync(new URL("../components/workbench/live-workforce-map.tsx", import.meta.url), "utf8")
+  assert.match(ui, /More history available/); assert.match(ui, /Load more history/)
+  assert.match(ui, /truncated: r\.truncated/)
 })

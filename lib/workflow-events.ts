@@ -337,6 +337,21 @@ export function applyDelta(state: EventLogState, delta: WorkflowDelta): EventLog
   return { workflow_id: delta.workflow_id, events, gaps, contiguousThrough, rejected }
 }
 
+export interface DeltaPageLoad { state: EventLogState; nextAfterSeq: number; truncated: boolean }
+/** Bounded paging: truncated=true iff cap reached while has_more; resume from nextAfterSeq. */
+export async function loadDeltaPages(
+  fetchPage: (afterSeq: number) => Promise<WorkflowDelta>,
+  initial: EventLogState, afterSeq: number, maxPages = 10,
+): Promise<DeltaPageLoad> {
+  let state = initial, after = afterSeq
+  for (let page = 0; page < maxPages; page++) {
+    const delta = await fetchPage(after)
+    state = applyDelta(state, delta); after = delta.next_after_seq
+    if (!delta.has_more) return { state, nextAfterSeq: after, truncated: false }
+  }
+  return { state, nextAfterSeq: after, truncated: true }
+}
+
 /** Task states derived ONLY from events with seq <= cursorSeq (#66 builder). */
 export function deriveTasksAt(events: readonly WorkflowEvent[], cursorSeq: number): WorkflowSnapshotTask[] {
   const tasks = new Map<string, WorkflowSnapshotTask>()

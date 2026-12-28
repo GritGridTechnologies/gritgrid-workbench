@@ -3,7 +3,7 @@
 import * as React from "react"
 import { Pause, Play, ShieldCheck, SkipBack, SkipForward } from "lucide-react"
 import {
-  applyDelta, canViewLiveMap, deriveAnalytics, deriveTasksAt, emptyEventLog,
+  canViewLiveMap, loadDeltaPages, deriveAnalytics, deriveTasksAt, emptyEventLog,
   filterEvents, initialPlayback, playbackReducer, WORKFLOW_EVENT_TYPES,
   type EventLogState, type PlaybackState, type WorkflowEventType, type WorkflowTaskStatus,
 } from "@/lib/workflow-events"
@@ -21,7 +21,7 @@ type LoadState =
   | { kind: "idle" }
   | { kind: "loading" }
   | { kind: "unavailable" | "error"; message: string }
-  | { kind: "ready" }
+  | { kind: "ready"; truncated: boolean; nextAfterSeq: number }
 
 const STAGE: Record<WorkflowTaskStatus, number> = {
   created: 0, assigned: 2, delivered: 3, accepted: 4, working: 5,
@@ -49,24 +49,28 @@ export function LiveWorkforceMap({ role, signedIn }: { role: string | null | und
     return () => clearInterval(id)
   }, [playback.playing, playback.speed, dispatch])
 
+  async function loadPages(initial: EventLogState, after: number) {
+    // Bounded paging: at most 10 pages x 500 events per load; truncation explicit.
+    const r = await loadDeltaPages((a) => fetchWorkflowDelta(workflowId.trim(), a, 500), initial, after, 10)
+    setLog(r.state)
+    setPlayback({ ...initialPlayback, cursor: r.state.events.length - 1 })
+    setSelectedTask(null)
+    setLoad({ kind: "ready", truncated: r.truncated, nextAfterSeq: r.nextAfterSeq })
+  }
+  async function onLoadMore() {
+    if (!isOwner || load.kind !== "ready" || !load.truncated) return
+    const after = load.nextAfterSeq
+    setLoad({ kind: "loading" })
+    try { await loadPages(log, after) } catch (err) {
+      setLoad({ kind: "error", message: err instanceof Error ? err.message : "More history could not be loaded." })
+    }
+  }
   async function onLoad(event: React.FormEvent) {
     event.preventDefault()
     if (!isOwner || load.kind === "loading") return
     setLoad({ kind: "loading" })
     try {
-      let state = emptyEventLog
-      let after = 0
-      // Bounded paging: at most 10 pages x 500 events per load.
-      for (let page = 0; page < 10; page++) {
-        const delta = await fetchWorkflowDelta(workflowId.trim(), after, 500)
-        state = applyDelta(state, delta)
-        after = delta.next_after_seq
-        if (!delta.has_more) break
-      }
-      setLog(state)
-      setPlayback({ ...initialPlayback, cursor: state.events.length - 1 })
-      setSelectedTask(null)
-      setLoad({ kind: "ready" })
+      await loadPages(emptyEventLog, 0)
     } catch (err) {
       setLog(emptyEventLog)
       setPlayback(initialPlayback)
@@ -118,6 +122,10 @@ export function LiveWorkforceMap({ role, signedIn }: { role: string | null | und
           )}
           {load.kind === "ready" && log.events.length === 0 && (
             <p role="status">This workflow has no persisted events yet. No map is drawn from empty data.</p>
+          )}
+          {load.kind === "ready" && load.truncated && (
+            <p role="alert">More history available — this view is incomplete (truncated at the page cap).
+              <button type="button" className="primaryButton" onClick={onLoadMore}>Load more history</button></p>
           )}
           {load.kind === "ready" && log.events.length > 0 && (
             <>
