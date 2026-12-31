@@ -39,7 +39,7 @@ export type TechieFetch = (
 
 export class TechieSubmitError extends Error {
   readonly status: number
-  readonly kind: "validation" | "auth" | "forbidden" | "backend" | "timeout" | "unavailable"
+  readonly kind: "validation" | "auth" | "forbidden" | "backend" | "timeout" | "unavailable" | "outcome_unconfirmed"
   constructor(kind: TechieSubmitError["kind"], status: number, message: string) {
     super(message)
     this.name = "TechieSubmitError"
@@ -59,8 +59,10 @@ function errorForStatus(status: number, detail: string | null): TechieSubmitErro
     )
   if (status === 422)
     return new TechieSubmitError("validation", status, detail ?? "The backend rejected the objective data.")
-  if (status === 404 || status === 502 || status === 503)
+  if (status === 404)
     return new TechieSubmitError("unavailable", status, "Techie backend is unavailable (route not activated yet). Nothing was executed.")
+  if (status === 502 || status === 503)
+    return new TechieSubmitError("outcome_unconfirmed", status, "Techie outcome unconfirmed: the backend may have received this submission. Do not resubmit; check Tasks/Approvals first.")
   if (status === 504)
     return new TechieSubmitError("timeout", status, "Techie timed out. Check Tasks/Approvals before resubmitting to avoid duplicates.")
   return new TechieSubmitError("backend", status, detail ?? `Techie submission failed (backend ${status}). Nothing is claimed executed.`)
