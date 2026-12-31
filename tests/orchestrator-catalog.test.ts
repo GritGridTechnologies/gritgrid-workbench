@@ -52,3 +52,60 @@ test("component consumption is wired into Agents page, unknown-only", async () =
   assert.match(comp, /status unknown/i)
   assert.doesNotMatch(comp, /healthy|ready/i)
 })
+
+const full = { orchestrators: [{ id: "techie", name: "techie", display_name: "Techie",
+  kind: "orchestrator", delegatable: false, registration_state: "registered",
+  description: "Central orchestration.", capabilities: ["intake", "policy_gate"],
+  required_model_capabilities: [], permissions: ["orchestration", "task_creation", "gated_executor_dispatch"],
+  limitations: ["Non-delegatable orchestrator."],
+  entrypoint: "POST /orchestrator/techie/run", version: "1", contract_schema_version: "1",
+  status: "unknown", availability: "unknown", health: "unknown" }], health: "unknown" }
+
+test("full allowlisted metadata is consumed, gated permissions visible", () => {
+  const r = parseOrchestratorCatalog(full)
+  assert.equal(r.state, "loaded")
+  if (r.state === "loaded") {
+    const e = r.entries[0]
+    assert.equal(e.displayName, "Techie")
+    assert.deepEqual(e.capabilities, ["intake", "policy_gate"])
+    assert.deepEqual(e.permissions, ["orchestration", "task_creation", "gated_executor_dispatch"])
+    assert.equal(e.permissions.includes("read_only"), false)
+    assert.deepEqual(e.limitations, ["Non-delegatable orchestrator."])
+    assert.equal(e.version, "1")
+    assert.equal(e.health, "unknown")
+  }
+})
+test("non-allowlisted field fails closed whole response, never rendered", () => {
+  const leaked = { orchestrators: [{ ...full.orchestrators[0], internal_endpoint: "http://10.0.0.1/admin" }] }
+  assert.equal(parseOrchestratorCatalog(leaked).state, "unavailable")
+  assert.equal(parseOrchestratorCatalog({ ...full, operator_note: "x" }).state, "unavailable")
+})
+test("canonical root shape only, root health claim rejected", () => {
+  assert.equal(parseOrchestratorCatalog(full.orchestrators).state, "unavailable")
+  assert.equal(parseOrchestratorCatalog({ catalog: full.orchestrators }).state, "unavailable")
+  assert.equal(parseOrchestratorCatalog({ entries: full.orchestrators }).state, "unavailable")
+  assert.equal(parseOrchestratorCatalog({ ...full, health: "healthy" }).state, "unavailable")
+})
+test("type-confused or unbounded metadata fails closed", () => {
+  const base = full.orchestrators[0]
+  for (const bad of [
+    { ...base, capabilities: "intake" },
+    { ...base, capabilities: ["intake", "intake"] },
+    { ...base, capabilities: [{ nested: true }] },
+    { ...base, permissions: Array(33).fill("x") },
+    { ...base, limitations: [42] },
+    { ...base, description: "x".repeat(501) },
+    { ...base, version: 1 },
+    { ...base, name: "other" },
+    { ...base, registration_state: "live" },
+    { ...base, id: "Techie/../admin" },
+  ]) assert.equal(parseOrchestratorCatalog({ orchestrators: [bad] }).state, "unavailable")
+})
+test("entrypoint must be a same-origin route, never a host or traversal", () => {
+  const base = full.orchestrators[0]
+  for (const entrypoint of [
+    "POST http://10.0.0.1/admin", "POST /orchestrator/../admin",
+    "POST //evil.example/run", "DELETE /orchestrator/techie/run",
+    "POST /orchestrator/techie/run?token=x", "",
+  ]) assert.equal(parseOrchestratorCatalog({ orchestrators: [{ ...base, entrypoint }] }).state, "unavailable")
+})
