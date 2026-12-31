@@ -21,7 +21,7 @@ async function handle(
   const { path: segments } = await context.params
   const path = segments.map((segment) => encodeURIComponent(segment)).join("/")
   if (!isAllowedAiPath(path)) {
-    return NextResponse.json({ detail: "AI endpoint is not available" }, { status: 404, headers: noStore })
+    return NextResponse.json({ detail: "AI endpoint is not available" }, { status: 404, headers: { ...noStore, "X-Workbench-Pre-Forward": "route-not-allowed" } })
   }
 
   if (path === "orchestrator/techie/run" && request.method !== "POST") {
@@ -93,6 +93,8 @@ async function handle(
       status: response.status,
       headers: {
         ...noStore,
+        // Deliberately no X-Workbench-Pre-Forward: upstream headers are
+        // never copied, so a forwarded response cannot spoof pre-forward.
         "X-Request-Id": requestId,
         "Content-Type": response.headers.get("Content-Type") ?? "application/json",
       },

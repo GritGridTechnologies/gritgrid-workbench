@@ -25,6 +25,9 @@ import {
 
 export const TECHIE_PROXY_PATH = "/api/ai/orchestrator/techie/run" as const
 export const TECHIE_SUBMIT_TIMEOUT_MS = 75_000
+/** Trusted proxy-generated marker: set ONLY on the pre-forward allowlist-miss 404. */
+export const PRE_FORWARD_HEADER = "x-workbench-pre-forward"
+export const PRE_FORWARD_ROUTE_NOT_ALLOWED = "route-not-allowed"
 
 export type TechieFetch = (
   input: string,
@@ -35,11 +38,11 @@ export type TechieFetch = (
     cache: string
     signal: AbortSignal
   },
-) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>
+) => Promise<{ ok: boolean; status: number; headers?: { get: (name: string) => string | null }; json: () => Promise<unknown> }>
 
 export class TechieSubmitError extends Error {
   readonly status: number
-  readonly kind: "validation" | "auth" | "forbidden" | "backend" | "timeout" | "unavailable"
+  readonly kind: "validation" | "auth" | "forbidden" | "backend" | "timeout" | "unavailable" | "outcome_unconfirmed"
   constructor(kind: TechieSubmitError["kind"], status: number, message: string) {
     super(message)
     this.name = "TechieSubmitError"
@@ -48,7 +51,7 @@ export class TechieSubmitError extends Error {
   }
 }
 
-function errorForStatus(status: number, detail: string | null): TechieSubmitError {
+function errorForStatus(status: number, detail: string | null, preForward = false): TechieSubmitError {
   if (status === 401)
     return new TechieSubmitError("auth", status, "Your session has expired. Sign in again to submit to Techie.")
   if (status === 403)
@@ -59,6 +62,13 @@ function errorForStatus(status: number, detail: string | null): TechieSubmitErro
     )
   if (status === 422)
     return new TechieSubmitError("validation", status, detail ?? "The backend rejected the objective data.")
+  if (status === 404 && preForward)
+    return new TechieSubmitError("unavailable", status, "Techie backend is unavailable (route not activated yet). Nothing was executed.")
+  if (status === 404)
+    // Undifferentiated/upstream 404: request was forwarded, outcome unknown.
+    return new TechieSubmitError("outcome_unconfirmed", status, "Techie outcome unconfirmed: the backend returned 404 after forwarding and may have received this submission. Do not resubmit; check Tasks/Approvals first.")
+  if (status === 502 || status === 503)
+    return new TechieSubmitError("outcome_unconfirmed", status, "Techie outcome unconfirmed: the backend may have received this submission. Do not resubmit; check Tasks/Approvals first.")
   if (status === 504)
     return new TechieSubmitError("timeout", status, "Techie timed out. Check Tasks/Approvals before resubmitting to avoid duplicates.")
   return new TechieSubmitError("backend", status, detail ?? `Techie submission failed (backend ${status}). Nothing is claimed executed.`)
@@ -100,7 +110,7 @@ export async function submitTechieObjective(
         typeof (payload as { detail: unknown }).detail === "string"
           ? ((payload as { detail: string }).detail)
           : null
-      throw errorForStatus(response.status, detail)
+      throw errorForStatus(response.status, detail, response.headers?.get(PRE_FORWARD_HEADER) === PRE_FORWARD_ROUTE_NOT_ALLOWED)
     }
     return parseTechieRunResult(payload)
   } catch (error) {
@@ -188,6 +198,12 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
         ...base,
         headline: "Outcome unknown — execution may or may not have happened.",
         detail: "Do not resubmit; check Tasks/Approvals for reconciliation first.",
+      }
+    case "unavailable":
+      return {
+        ...base,
+        headline: "Techie is unavailable — backend route not activated yet; nothing was executed.",
+        detail: result.error ?? "Retry only after the backend Techie route is live; check Tasks first.",
       }
     case "running":
     case "pending":

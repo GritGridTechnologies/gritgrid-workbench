@@ -26,6 +26,7 @@ export type TechieStatus =
   | "qa_pending"
   | "qa_reviewing"
   | "outcome_unknown"
+  | "unavailable"
   | "unknown"
 
 export interface TechieRunRequest {
@@ -52,7 +53,7 @@ export interface TechieRunResult {
 const KNOWN: ReadonlySet<string> = new Set([
   "completed", "waiting_for_approval", "blocked", "failed",
   "cancelled", "running", "pending", "qa_pending", "qa_reviewing",
-  "outcome_unknown",
+  "outcome_unknown", "unavailable",
 ])
 
 /** Normalise any backend status string; unrecognised -> "unknown". */
@@ -75,6 +76,7 @@ export function techieStatusTone(status: unknown): StatusTone {
     case "qa_pending":
     case "qa_reviewing":
     case "outcome_unknown":
+    case "unavailable":
       return "warning"
     case "blocked":
     case "failed":
@@ -100,6 +102,7 @@ const LABELS: Record<TechieStatus, string> = {
   qa_pending: "QA pending",
   qa_reviewing: "QA reviewing",
   outcome_unknown: "Outcome unknown",
+  unavailable: "Techie unavailable",
   unknown: "Status not reported",
 }
 
@@ -136,6 +139,17 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
   const approvalRequired =
     root.approval_required === true || root.requires_approval === true
   if (status === "completed" && approvalRequired) status = "waiting_for_approval"
+  if (status === "unavailable") {
+    // Backend route absent/not activated: truthful unavailable, never
+    // success, no result, no approval claim whatever payload says.
+    return {
+      status, actionPerformed: false, approvalRequired: false,
+      approvalId: null,
+      correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
+      agent: null, result: null,
+      error: typeof root.error === "string" ? root.error : "Techie backend route is not available yet.",
+    }
+  }
   if (status === "waiting_for_approval") {
     // Waiting never performed the action, whatever the payload claims.
     return {
