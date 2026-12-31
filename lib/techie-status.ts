@@ -144,16 +144,40 @@ function identityOf(root: Record<string, unknown>) {
   const assignedAgent = assigned !== null && agent !== null && assigned !== agent ? null : (assigned ?? agent)
   return { taskPk, taskPublicId, runId: positiveInt(root.run_id), assignedAgent }
 }
+/** Strict #110 receipt binding (P2): a receipt verifies only against a
+ *  complete, non-conflicting authoritative identity. Missing task_pk /
+ *  task_public_id / run_id / assigned_agent, alias conflicts, pending
+ *  approval flags, extra receipt keys, or an approver equal to the
+ *  requester all fail closed — an unbound receipt is never verified. */
 function receiptVerifiedOf(root: Record<string, unknown>, status: TechieStatus): boolean {
   if (status !== "completed" && status !== "qa_pending") return false
   if (root.approval_approved !== true) return false
+  if (root.approval_required !== false || root.requires_approval !== false) return false
   const approvalId = positiveInt(root.approval_id)
+  const identity = identityOf(root)
+  const taskPk = positiveInt(root.task_pk)
+  if (approvalId === null || taskPk === null || identity.taskPk !== taskPk) return false
+  if (boundedString(root.task_public_id) === null || identity.taskPublicId === null) return false
+  if (identity.runId === null) return false
+  if (boundedString(root.assigned_agent) === null || identity.assignedAgent === null) return false
+  if (typeof root.correlation_id !== "string" ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(root.correlation_id)) return false
+  const requestedBy = boundedString(root.requested_by)
+  if (requestedBy === null) return false
   const receipt = root.execution_receipt
-  if (approvalId === null || receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return false
+  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return false
   const r = receipt as Record<string, unknown>
-  if (r.approval_id !== approvalId || r.id !== `approval:${approvalId}`) return false
-  const taskPk = positiveInt(root.task_pk) ?? positiveInt(root.task_id)
-  return taskPk === null || r.task_id === taskPk
+  if (Object.keys(r).sort().join(",") !== "approval_id,approved_by,id,task_id") return false
+  const approvedBy = boundedString(r.approved_by)
+  if (approvedBy === null || approvedBy.toLowerCase() === requestedBy.toLowerCase()) return false
+  return r.approval_id === approvalId && r.id === `approval:${approvalId}` &&
+    r.task_id === taskPk
+}
+/** Any approval/receipt claim on a result must verify, or nothing performs. */
+function hasApprovalClaim(root: Record<string, unknown>): boolean {
+  return (root.approval_approved !== undefined && root.approval_approved !== false) ||
+    root.execution_receipt != null || root.approval_id != null ||
+    root.approved_by != null
 }
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -209,7 +233,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
     status,
     // An approval claim without a verified bound receipt never performs.
     actionPerformed: status === "completed" && root.action_performed === true &&
-      (root.approval_approved !== true || receiptVerified),
+      (!hasApprovalClaim(root) || receiptVerified),
     approvalRequired,
     approvalId: approvalIdOf(root.approval_id),
     approvalApproved: receiptVerified, receiptVerified,
