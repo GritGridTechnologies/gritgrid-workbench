@@ -3,7 +3,7 @@
 import * as React from "react"
 import { Pause, Play, ShieldCheck, SkipBack, SkipForward } from "lucide-react"
 import {
-  canViewLiveMap, loadDeltaPages, deriveAnalytics, deriveTasksAt, emptyEventLog,
+  canViewLiveMap, loadDeltaPages, deriveAnalyticsAt, deriveTasksAt, emptyEventLog, eventsAtCursor,
   filterEvents, initialPlayback, playbackReducer, WORKFLOW_EVENT_TYPES,
   type EventLogState, type PlaybackState, type WorkflowEventType, type WorkflowTaskStatus,
 } from "@/lib/workflow-events"
@@ -85,10 +85,10 @@ export function LiveWorkforceMap({ role, signedIn }: { role: string | null | und
   const cursorSeq = playback.cursor >= 0 ? (log.events[playback.cursor]?.seq ?? 0) : 0
   const tasks = deriveTasksAt(log.events, cursorSeq)
   const visibleEvents = filterEvents(log.events, playback)
-  const analytics = deriveAnalytics(log.events)
+  const analytics = deriveAnalyticsAt(log.events, cursorSeq)
   const agents = [...new Set(log.events.flatMap((e) => [e.actor_id, e.to_agent].filter(Boolean) as string[]))]
   const inspected = tasks.find((t) => t.task_id === selectedTask) ?? null
-  const inspectedEvents = inspected ? log.events.filter((e) => e.task_id === inspected.task_id) : []
+  const inspectedEvents = inspected ? eventsAtCursor(log.events, cursorSeq).filter((e) => e.task_id === inspected.task_id) : []
 
   return (
     <section className="surfacePanel" aria-label="Live AI workforce map">
@@ -211,7 +211,7 @@ export function LiveWorkforceMap({ role, signedIn }: { role: string | null | und
                     </li>))}
                   </ol>}
 
-              <h4>Analytics</h4>
+              <h4>Analytics at playback cursor</h4>
               <p>{analytics.totalEvents} events · {analytics.handoffs} handoffs · {analytics.blockedEvents} blocked
                 {analytics.spanMs !== null ? ` · span ${Math.round(analytics.spanMs / 1000)}s (first→last recorded event)` : ""}</p>
               <ul>{Object.entries(analytics.byType).map(([k, v]) => <li key={k}>{k}: {v}</li>)}</ul>

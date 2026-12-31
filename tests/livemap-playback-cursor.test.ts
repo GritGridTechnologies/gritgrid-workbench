@@ -1,0 +1,5 @@
+import test from "node:test"; import assert from "node:assert/strict"
+import { deriveAnalyticsAt, eventsAtCursor, type WorkflowEvent } from "../lib/workflow-events.ts"
+const ev=(seq:number,type:WorkflowEvent["event_type"]):WorkflowEvent=>({event_id:`e${seq}`,seq,schema_version:1,workflow_id:"w",workspace_id:"ws",task_id:"t",task_number:1,event_type:type,prev_status:null,new_status:null,actor_id:"a",actor_role:"agent",from_agent:null,to_agent:null,dependency_task_ids:[],approval_id:null,reviewer_id:null,findings:[],artifact_ids:[],failure_code:null,retry_attempt:null,retry_of_event_id:null,occurred_at:`2026-01-01T00:00:0${seq}Z`,recorded_at:null,correlation_id:"c",causation_id:null,payload:{}})
+test("cursor analytics/inspector exclude future",()=>{const es=[ev(1,"assigned"),ev(2,"accepted"),ev(3,"completed")];assert.deepEqual(eventsAtCursor(es,2).map(e=>e.seq),[1,2]);const a=deriveAnalyticsAt(es,2);assert.equal(a.totalEvents,2);assert.equal(a.byType.completed,undefined)})
+test("before first / invalid cursor empty",()=>{assert.equal(deriveAnalyticsAt([ev(1,"assigned")],0).totalEvents,0);assert.deepEqual(eventsAtCursor([ev(1,"assigned")],-1),[])})

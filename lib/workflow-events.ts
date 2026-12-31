@@ -472,3 +472,12 @@ export function deriveAnalytics(events: readonly WorkflowEvent[]): WorkflowAnaly
 export function canViewLiveMap(role: string | null | undefined): boolean {
   return role === "OWNER"
 }
+
+/** Events recorded at/before playback cursor seq; future never leaks. */
+export function eventsAtCursor(events: readonly WorkflowEvent[], cursorSeq: number): WorkflowEvent[] {
+  if (!Number.isInteger(cursorSeq) || cursorSeq < 0) return []
+  return events.filter((e) => e.seq <= cursorSeq)
+}
+export function deriveAnalyticsAt(events: readonly WorkflowEvent[], cursorSeq: number): WorkflowAnalytics {
+  return deriveAnalytics(eventsAtCursor(events, cursorSeq))
+}
