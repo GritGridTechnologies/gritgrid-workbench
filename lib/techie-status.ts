@@ -43,6 +43,10 @@ export interface TechieRunResult {
   actionPerformed: boolean
   approvalRequired: boolean
   approvalId: number | string | null
+  /** #110 approved-run: true only with a verified bound receipt (below). */
+  approvalApproved: boolean
+  /** Receipt id/approval/task binding verified; raw receipt never exposed. */
+  receiptVerified: boolean
   correlationId: string | null
   agent: string | null
   /** Authoritative executor identity (gritgrid-ai #98): numeric DB PK. */
@@ -140,6 +144,41 @@ function identityOf(root: Record<string, unknown>) {
   const assignedAgent = assigned !== null && agent !== null && assigned !== agent ? null : (assigned ?? agent)
   return { taskPk, taskPublicId, runId: positiveInt(root.run_id), assignedAgent }
 }
+/** Strict #110 receipt binding (P2): a receipt verifies only against a
+ *  complete, non-conflicting authoritative identity. Missing task_pk /
+ *  task_public_id / run_id / assigned_agent, alias conflicts, pending
+ *  approval flags, extra receipt keys, or an approver equal to the
+ *  requester all fail closed — an unbound receipt is never verified. */
+function receiptVerifiedOf(root: Record<string, unknown>, status: TechieStatus): boolean {
+  if (status !== "completed" && status !== "qa_pending") return false
+  if (root.approval_approved !== true) return false
+  if (root.approval_required !== false || root.requires_approval !== false) return false
+  const approvalId = positiveInt(root.approval_id)
+  const identity = identityOf(root)
+  const taskPk = positiveInt(root.task_pk)
+  if (approvalId === null || taskPk === null || identity.taskPk !== taskPk) return false
+  if (boundedString(root.task_public_id) === null || identity.taskPublicId === null) return false
+  if (identity.runId === null) return false
+  if (boundedString(root.assigned_agent) === null || identity.assignedAgent === null) return false
+  if (typeof root.correlation_id !== "string" ||
+      !/^[A-Za-z0-9_-]{8,128}$/.test(root.correlation_id)) return false
+  const requestedBy = boundedString(root.requested_by)
+  if (requestedBy === null) return false
+  const receipt = root.execution_receipt
+  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) return false
+  const r = receipt as Record<string, unknown>
+  if (Object.keys(r).sort().join(",") !== "approval_id,approved_by,id,task_id") return false
+  const approvedBy = boundedString(r.approved_by)
+  if (approvedBy === null || approvedBy.toLowerCase() === requestedBy.toLowerCase()) return false
+  return r.approval_id === approvalId && r.id === `approval:${approvalId}` &&
+    r.task_id === taskPk
+}
+/** Any approval/receipt claim on a result must verify, or nothing performs. */
+function hasApprovalClaim(root: Record<string, unknown>): boolean {
+  return (root.approval_approved !== undefined && root.approval_approved !== false) ||
+    root.execution_receipt != null || root.approval_id != null ||
+    root.approved_by != null
+}
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -156,7 +195,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
   if (!root) {
     return {
       status: "unknown", actionPerformed: false, approvalRequired: false,
-      approvalId: null, correlationId: null, agent: null,
+      approvalId: null, approvalApproved: false, receiptVerified: false, correlationId: null, agent: null,
       taskPk: null, taskPublicId: null, runId: null, assignedAgent: null, result: null,
       error: "Backend returned a malformed Techie result.",
     }
@@ -170,7 +209,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
     // success, no result, no approval claim whatever payload says.
     return {
       status, actionPerformed: false, approvalRequired: false,
-      approvalId: null,
+      approvalId: null, approvalApproved: false, receiptVerified: false,
       correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
       agent: null, taskPk: null, taskPublicId: null, runId: null,
       assignedAgent: null, result: null,
@@ -182,17 +221,22 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
     return {
       status, actionPerformed: false, approvalRequired: true,
       approvalId: approvalIdOf(root.approval_id),
+      approvalApproved: false, receiptVerified: false,
       correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
       agent: identityOf(root).assignedAgent, ...identityOf(root),
       result: null,
       error: typeof root.error === "string" ? root.error : null,
     }
   }
+  const receiptVerified = receiptVerifiedOf(root, status)
   return {
     status,
-    actionPerformed: status === "completed" && root.action_performed === true,
+    // An approval claim without a verified bound receipt never performs.
+    actionPerformed: status === "completed" && root.action_performed === true &&
+      (!hasApprovalClaim(root) || receiptVerified),
     approvalRequired,
     approvalId: approvalIdOf(root.approval_id),
+    approvalApproved: receiptVerified, receiptVerified,
     correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
     agent: identityOf(root).assignedAgent, ...identityOf(root),
     result: status === "completed" ? (root.result ?? null) : null,
