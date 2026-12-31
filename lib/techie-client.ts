@@ -5,7 +5,9 @@
  * "orchestrator/techie/run" in lib/ceo-centre.ts). The approved-run
  * route is deliberately NOT admitted or referenced here: approval
  * decisions go through the existing owner-only approvals surface, and
- * re-entry/auto-resume is a later, separately reviewed slice.
+ * re-entry/auto-resume stays out until session identity reaches the
+ * backend (shared principal would break approver != requester, #110);
+ * this slice only parses/displays approved-run results truthfully.
  *
  * No identity/approval fields are ever sent: the principal comes from
  * backend authentication (server-side proxy token) and sensitive work
@@ -132,6 +134,7 @@ export interface TechieResultDisplay {
   headline: string
   detail: string
   approvalId: number | string | null
+  receiptVerified: boolean
   correlationId: string | null
   agent: string | null
   taskPk: number | null
@@ -147,7 +150,7 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
   const base = {
     label: techieStatusLabel(result.status),
     tone: techieStatusTone(result.status),
-    approvalId: result.approvalId,
+    approvalId: result.approvalId, receiptVerified: result.receiptVerified,
     correlationId: result.correlationId,
     agent: result.agent,
     taskPk: result.taskPk,
@@ -160,7 +163,9 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
     case "completed":
       return {
         ...base,
-        headline: result.actionPerformed
+        headline: result.receiptVerified && result.actionPerformed
+          ? "Techie completed the approved objective; approval consumption and the action are receipt-verified."
+          : result.actionPerformed
           ? "Techie completed the objective; the backend verified the action."
           : "Techie completed the objective (no external action was performed).",
         detail: result.agent ? `Specialist: ${result.agent}.` : "See Tasks/Artifacts for evidence.",
@@ -199,7 +204,9 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
       return {
         ...base,
         headline: "Executed output is awaiting QA — not yet completed.",
-        detail: "Do not treat this as done until QA finalizes it; refresh Tasks.",
+        detail: result.receiptVerified
+          ? "Approval consumption is receipt-verified, but QA has not finalized it; refresh Tasks."
+          : "Do not treat this as done until QA finalizes it; refresh Tasks.",
       }
     case "outcome_unknown":
       return {
