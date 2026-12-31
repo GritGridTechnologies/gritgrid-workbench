@@ -33,3 +33,22 @@ test("fetch errors unavailable unknown, no throw", async () => {
   const r2 = await fetchOrchestratorCatalog(async () => ({ ok: false, status: 404, json: async () => ({}) }))
   assert.equal(r2.state, "unavailable")
 })
+
+test("mixed valid+malformed/delegatable/duplicate fails closed whole response", () => {
+  const valid = good.orchestrators[0]
+  for (const bad of [
+    { orchestrators: [valid, { id: "x", kind: "orchestrator", delegatable: true }] },
+    { orchestrators: [valid, null] },
+    { orchestrators: [valid, { ...valid }] },
+    { orchestrators: [{ id: "x", kind: "agent", delegatable: false }, valid] },
+  ]) assert.equal(parseOrchestratorCatalog(bad).state, "unavailable")
+})
+test("component consumption is wired into Agents page, unknown-only", async () => {
+  const { readFileSync } = await import("node:fs")
+  const page = readFileSync(new URL("../app/agents/page.tsx", import.meta.url), "utf8")
+  const comp = readFileSync(new URL("../components/workbench/orchestrator-catalog.tsx", import.meta.url), "utf8")
+  assert.match(page, /OrchestratorCatalog/)
+  assert.match(comp, /fetchOrchestratorCatalog/)
+  assert.match(comp, /status unknown/i)
+  assert.doesNotMatch(comp, /healthy|ready/i)
+})

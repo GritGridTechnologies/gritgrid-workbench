@@ -160,7 +160,10 @@ test("B3 proxy route: OWNER-only decision guard runs before upstream, query reje
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
   assert.match(route, /proxyAuthRoles\(request\.method, path\)/)
   assert.match(route, /await requireRole\(authRoles\)/)
-  assert.doesNotMatch(route, /request\.method !== "GET"/)
+  // No generic GET rejection; the only method!=="GET" guard is the exact
+  // read-only orchestrator catalog path (405 before auth/upstream).
+  assert.match(route, /path === "orchestrator\/catalog" && request\.method !== "GET"/)
+  assert.equal(route.match(/request\.method !== "GET"/g)?.length, 1)
   assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
   assert.match(route, /decision && request\.nextUrl\.search/)
   assert.match(route, /selectBackendTokenKind\(request\.method, path\)/)

@@ -30,9 +30,15 @@ export function parseOrchestratorCatalog(payload: unknown): OrchestratorCatalogR
   const list = Array.isArray(payload) ? payload : root?.orchestrators ?? root?.catalog ?? root?.entries
   if (!Array.isArray(list)) return { state: "unavailable", entries: [], detail: "Orchestrator catalog unavailable; status unknown." }
   const entries: OrchestratorCatalogEntry[] = []
+  const seen = new Set<string>()
   for (const raw of list) {
     const e = rec(raw)
-    if (!e || typeof e.id !== "string" || !e.id || e.kind !== "orchestrator" || e.delegatable !== false) continue
+    // Fail closed on the WHOLE response: a mixed valid+malformed/delegatable
+    // or duplicate-id catalog is never silently filtered into a partial truth.
+    if (!e || typeof e.id !== "string" || !e.id || e.kind !== "orchestrator" || e.delegatable !== false || seen.has(e.id)) {
+      return { state: "unavailable", entries: [], detail: "Orchestrator catalog unavailable; status unknown." }
+    }
+    seen.add(e.id)
     entries.push({
       id: e.id, kind: "orchestrator", delegatable: false,
       registrationState: e.registration_state === "registered" ? "registered" : "unknown",
