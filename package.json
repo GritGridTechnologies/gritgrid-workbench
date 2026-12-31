@@ -14,7 +14,8 @@
     "seed-owners": "node scripts/seed-owners.mjs",
     "db:migrate": "node scripts/migrate.mjs",
     "db:migrate:check": "node scripts/migrate.mjs --check",
-    "db:migrate:rollback": "node scripts/migrate.mjs --rollback"
+    "db:migrate:rollback": "node scripts/migrate.mjs --rollback",
+    "audit": "npm audit --json --audit-level=high"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
