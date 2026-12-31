@@ -110,3 +110,19 @@ test("route: GET /health remains intentionally public (logged out)", async () =>
   assert.equal(response.status, 200)
   assert.deepEqual(upstream, [{ path: "/health", method: "GET", tokenKind: "general" }])
 })
+
+test("route: logged-out GET orchestrator/catalog -> 401, upstream not called", async () => {
+  const { response, upstream } = await call("GET", "orchestrator/catalog", null)
+  assert.equal(response.status, 401); assert.equal(upstream.length, 0)
+})
+test("route: EMPLOYEE GET orchestrator/catalog -> proxied once, general token", async () => {
+  const { response, upstream } = await call("GET", "orchestrator/catalog", "EMPLOYEE")
+  assert.equal(response.status, 200)
+  assert.deepEqual(upstream, [{ path: "/orchestrator/catalog", method: "GET", tokenKind: "general" }])
+})
+test("route: POST orchestrator/catalog -> 405 before auth/upstream, even OWNER", async () => {
+  for (const role of ["OWNER", null] as const) {
+    const { response, upstream } = await call("POST", "orchestrator/catalog", role)
+    assert.equal(response.status, 405); assert.equal(upstream.length, 0)
+  }
+})

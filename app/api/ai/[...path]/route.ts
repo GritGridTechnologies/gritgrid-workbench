@@ -30,6 +30,10 @@ async function handle(
     return NextResponse.json({ detail: "Techie submission requires POST" }, { status: 405, headers: noStore })
   }
 
+  if (path === "orchestrator/catalog" && request.method !== "GET") {
+    return NextResponse.json({ detail: "Orchestrator catalog is read-only" }, { status: 405, headers: noStore })
+  }
+
   if (/^orchestrator\/workflows\/[^/]+\/events(?:\/snapshot)?$/.test(path) && !isWorkflowEventsRequest(request.method, path)) {
     // Live Map/Playback events are GET-only; reject other methods before
     // auth/upstream so they can never ride another role policy.
