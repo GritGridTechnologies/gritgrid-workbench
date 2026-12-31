@@ -134,6 +134,10 @@ export interface TechieResultDisplay {
   approvalId: number | string | null
   correlationId: string | null
   agent: string | null
+  taskPk: number | null
+  taskPublicId: string | null
+  runId: number | null
+  assignedAgent: string | null
   /** Stringified completed result only; null otherwise. */
   resultText: string | null
 }
@@ -146,6 +150,10 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
     approvalId: result.approvalId,
     correlationId: result.correlationId,
     agent: result.agent,
+    taskPk: result.taskPk,
+    taskPublicId: result.taskPublicId,
+    runId: result.runId,
+    assignedAgent: result.assignedAgent,
     resultText: null as string | null,
   }
   switch (result.status) {

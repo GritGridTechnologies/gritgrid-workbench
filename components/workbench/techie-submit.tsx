@@ -109,6 +109,11 @@ export function TechieSubmitPanel({
               <ShieldCheck className="size-4" /> Approval ID: {String(display.approvalId)}
             </p>
           )}
+          {display.assignedAgent && <p>Assigned agent: {display.assignedAgent}</p>}
+          {(display.taskPublicId || display.taskPk !== null) && (
+            <small>Task: {display.taskPublicId ?? `#${display.taskPk}`}{display.taskPublicId && display.taskPk !== null ? ` (#${display.taskPk})` : ""}</small>
+          )}
+          {display.runId !== null && <small>Run: #{display.runId}</small>}
           {display.correlationId && <small>Correlation: {display.correlationId}</small>}
           {display.resultText && <pre>{display.resultText}</pre>}
         </div>

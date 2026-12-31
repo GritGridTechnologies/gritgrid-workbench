@@ -45,6 +45,11 @@ export interface TechieRunResult {
   approvalId: number | string | null
   correlationId: string | null
   agent: string | null
+  /** Authoritative executor identity (gritgrid-ai #98): numeric DB PK. */
+  taskPk: number | null
+  taskPublicId: string | null
+  runId: number | null
+  assignedAgent: string | null
   /** Present only for completed results; never synthesised. */
   result: unknown
   error: string | null
@@ -115,6 +120,26 @@ function approvalIdOf(v: unknown): number | string | null {
   if (typeof v === "string" && /^[1-9][0-9]*$/.test(v)) return v
   return null
 }
+function positiveInt(v: unknown): number | null {
+  return typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : null
+}
+function boundedString(v: unknown): string | null {
+  return typeof v === "string" && v.trim() && v.trim().length <= 200 ? v.trim() : null
+}
+/** Identity is display/reconciliation only, never authority. Conflicting
+ *  task_id/task_pk or agent/assigned_agent aliases fail closed to null. */
+function identityOf(root: Record<string, unknown>) {
+  const pk = positiveInt(root.task_pk)
+  const legacyPk = positiveInt(root.task_id)
+  const taskPk = pk !== null && legacyPk !== null && pk !== legacyPk ? null : (pk ?? legacyPk)
+  const pub = boundedString(root.task_public_id)
+  const legacyPub = boundedString(root.task_id)
+  const taskPublicId = pub !== null && legacyPub !== null && pub !== legacyPub ? null : (pub ?? legacyPub)
+  const assigned = boundedString(root.assigned_agent)
+  const agent = boundedString(root.agent)
+  const assignedAgent = assigned !== null && agent !== null && assigned !== agent ? null : (assigned ?? agent)
+  return { taskPk, taskPublicId, runId: positiveInt(root.run_id), assignedAgent }
+}
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -131,7 +156,8 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
   if (!root) {
     return {
       status: "unknown", actionPerformed: false, approvalRequired: false,
-      approvalId: null, correlationId: null, agent: null, result: null,
+      approvalId: null, correlationId: null, agent: null,
+      taskPk: null, taskPublicId: null, runId: null, assignedAgent: null, result: null,
       error: "Backend returned a malformed Techie result.",
     }
   }
@@ -146,7 +172,8 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
       status, actionPerformed: false, approvalRequired: false,
       approvalId: null,
       correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
-      agent: null, result: null,
+      agent: null, taskPk: null, taskPublicId: null, runId: null,
+      assignedAgent: null, result: null,
       error: typeof root.error === "string" ? root.error : "Techie backend route is not available yet.",
     }
   }
@@ -156,7 +183,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
       status, actionPerformed: false, approvalRequired: true,
       approvalId: approvalIdOf(root.approval_id),
       correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
-      agent: typeof root.agent === "string" ? root.agent : null,
+      agent: identityOf(root).assignedAgent, ...identityOf(root),
       result: null,
       error: typeof root.error === "string" ? root.error : null,
     }
@@ -167,7 +194,7 @@ export function parseTechieRunResult(payload: unknown): TechieRunResult {
     approvalRequired,
     approvalId: approvalIdOf(root.approval_id),
     correlationId: typeof root.correlation_id === "string" ? root.correlation_id : null,
-    agent: typeof root.agent === "string" ? root.agent : null,
+    agent: identityOf(root).assignedAgent, ...identityOf(root),
     result: status === "completed" ? (root.result ?? null) : null,
     error: typeof root.error === "string" ? root.error : null,
   }
