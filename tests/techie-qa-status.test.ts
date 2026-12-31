@@ -29,10 +29,15 @@ test("unavailable status truthful, never success/result/approval", () => {
   assert.match(techieResultDisplay(r).headline,/unavailable.*nothing was executed/)
   assert.equal(parseTechieRunResult({status:"unavailable_completed"}).status,"unknown")
 })
-test("404 maps to unavailable; 502/503 outcome unconfirmed, never nothing-executed", async () => {
+test("pre-forward marked 404 unavailable; undifferentiated 404 + 502/503 outcome unconfirmed", async () => {
   await assert.rejects(
-    submitTechieObjective("do x",{fetchImpl: async()=>({ok:false,status:404,json:async()=>({detail:"no"})})}),
+    submitTechieObjective("do x",{fetchImpl: async()=>({ok:false,status:404,headers:{get:(n:string)=>n==="x-workbench-pre-forward"?"route-not-allowed":null},json:async()=>({detail:"no"})})}),
     (e:unknown)=> e instanceof TechieSubmitError && e.kind==="unavailable" && /Nothing was executed/.test(e.message))
+  for (const hdrs of [undefined,{get:()=>null},{get:()=>"spoofed"}]) {
+    await assert.rejects(
+      submitTechieObjective("do x",{fetchImpl: async()=>({ok:false,status:404,headers:hdrs,json:async()=>({detail:"no"})})}),
+      (e:unknown)=> e instanceof TechieSubmitError && e.kind==="outcome_unconfirmed" && !/Nothing was executed/.test(e.message) && /Do not resubmit; check Tasks\/Approvals first/.test(e.message))
+  }
   for (const code of [502,503]) {
     await assert.rejects(
       submitTechieObjective("do x",{fetchImpl: async()=>({ok:false,status:code,json:async()=>({detail:"no"})})}),
