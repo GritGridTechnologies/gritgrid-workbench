@@ -59,6 +59,8 @@ function errorForStatus(status: number, detail: string | null): TechieSubmitErro
     )
   if (status === 422)
     return new TechieSubmitError("validation", status, detail ?? "The backend rejected the objective data.")
+  if (status === 404 || status === 502 || status === 503)
+    return new TechieSubmitError("unavailable", status, "Techie backend is unavailable (route not activated yet). Nothing was executed.")
   if (status === 504)
     return new TechieSubmitError("timeout", status, "Techie timed out. Check Tasks/Approvals before resubmitting to avoid duplicates.")
   return new TechieSubmitError("backend", status, detail ?? `Techie submission failed (backend ${status}). Nothing is claimed executed.`)
@@ -188,6 +190,12 @@ export function techieResultDisplay(result: TechieRunResult): TechieResultDispla
         ...base,
         headline: "Outcome unknown — execution may or may not have happened.",
         detail: "Do not resubmit; check Tasks/Approvals for reconciliation first.",
+      }
+    case "unavailable":
+      return {
+        ...base,
+        headline: "Techie is unavailable — backend route not activated yet; nothing was executed.",
+        detail: result.error ?? "Retry only after the backend Techie route is live; check Tasks first.",
       }
     case "running":
     case "pending":

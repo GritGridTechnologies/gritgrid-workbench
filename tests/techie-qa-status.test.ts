@@ -20,3 +20,19 @@ test("near-miss qa statuses unknown", () => {
   for (const st of ["qa-pending","qa_pending_completed","not_qa_pending"])
     assert.equal(parseTechieRunResult({status: st}).status, "unknown")
 })
+
+import { submitTechieObjective, TechieSubmitError } from "../lib/techie-client.ts"
+test("unavailable status truthful, never success/result/approval", () => {
+  const r = parseTechieRunResult({status:"unavailable", action_performed:true, approval_required:true, approval_id:9, result:{x:1}})
+  assert.equal(r.status,"unavailable"); assert.equal(r.actionPerformed,false); assert.equal(r.result,null); assert.equal(r.approvalId,null)
+  assert.equal(techieStatusTone("unavailable"),"warning"); assert.equal(isTechieSuccess("unavailable"),false)
+  assert.match(techieResultDisplay(r).headline,/unavailable.*nothing was executed/)
+  assert.equal(parseTechieRunResult({status:"unavailable_completed"}).status,"unknown")
+})
+test("404/502/503 map to unavailable kind, not backend success", async () => {
+  for (const code of [404,502,503]) {
+    await assert.rejects(
+      submitTechieObjective("do x",{fetchImpl: async()=>({ok:false,status:code,json:async()=>({detail:"no"})})}),
+      (e:unknown)=> e instanceof TechieSubmitError && e.kind==="unavailable" && e.status===code)
+  }
+})
