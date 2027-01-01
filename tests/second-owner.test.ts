@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { register } from "node:module"
 import test from "node:test"
 import {
-  OWNER_PROMOTION_SQL,
+  OWNER_PROMOTION_SQL, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   ownerPromotionDecision,
   ownerPromotionOutcome,
   type OwnerPromotionRow,
@@ -297,4 +297,27 @@ test("route: queue listing is OWNER-only and includes owners/promotable", async 
   assert.equal(payload.pending.length, 1)
   assert.equal(payload.promotable[0].role, "MANAGER")
   assert.equal(payload.owners.length, 1)
+})
+
+test("Q1: promotion-first aborts stale-role session issue and reset completion", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-race", "EMPLOYEE", "Active")
+    const promoted = await promote(db, "USR-owner1", "USR-race")
+    assert.equal(promoted.promoted, true)
+    // In-flight OTP completion holding pre-promotion EMPLOYEE snapshot.
+    const issued = await db.query(SESSION_ISSUE_SQL,
+      ["S-race", "USR-race", "h-race", new Date(Date.now() + 3600_000), "EMPLOYEE"])
+    assert.equal(issued.rows.length, 0)
+    // In-flight reset holding pre-promotion snapshot cannot rotate password.
+    const reset = await db.query(PASSWORD_RESET_COMPLETION_SQL,
+      ["new-hash", "USR-race", false, "EMPLOYEE"])
+    assert.equal(reset.rows.length, 0)
+    const row = await db.query("SELECT password_hash FROM workbench_users WHERE id='USR-race'")
+    assert.equal((row.rows[0] as any).password_hash, "x")
+    // Control: current OWNER snapshot completes both.
+    const ok = await db.query(SESSION_ISSUE_SQL,
+      ["S-ok", "USR-race", "h-ok", new Date(Date.now() + 3600_000), "OWNER"])
+    assert.equal(ok.rows.length, 1)
+  } finally { await db.close() }
 })
