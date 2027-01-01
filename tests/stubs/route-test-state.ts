@@ -4,12 +4,13 @@ import type { WorkbenchRole } from "../../lib/workbench-helpers.ts"
 export interface RouteTestState {
   sessionRole: WorkbenchRole | null
   upstreamCalls: Array<{ path: string; method: string; tokenKind: string }>
+  upstreamStatus: number
 }
 
 const KEY = "__aiProxyRouteTestState"
 
 export function routeTestState(): RouteTestState {
   const holder = globalThis as unknown as Record<string, RouteTestState | undefined>
-  holder[KEY] ??= { sessionRole: null, upstreamCalls: [] }
+  holder[KEY] ??= { sessionRole: null, upstreamCalls: [], upstreamStatus: 200 }
   return holder[KEY]
 }

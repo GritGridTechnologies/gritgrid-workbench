@@ -201,13 +201,26 @@ export async function proxyAiRequest(
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
   const token =
-    tokenKind === "approver"
-      ? process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
-      : process.env.GRITGRID_AI_API_TOKEN?.trim()
+    tokenKind === "none"
+      ? undefined
+      : tokenKind === "approver"
+        ? process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
+        : process.env.GRITGRID_AI_API_TOKEN?.trim()
   if (tokenKind === "approver" && !token) {
     clearTimeout(timeout)
     throw new BackendConfigError(
       "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
+    )
+  }
+  if (tokenKind === "general" && !token && process.env.NODE_ENV === "production") {
+    // Fail closed before forwarding: in production a missing general
+    // token must surface as a named Workbench config error, never as an
+    // unauthenticated upstream request (which misreports as a backend
+    // auth failure). Tokenless local development stays allowed, and
+    // public GET health uses tokenKind "none", so it is exempt.
+    clearTimeout(timeout)
+    throw new BackendConfigError(
+      "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable",
     )
   }
   if (token) headers.set("Authorization", `Bearer ${token}`)
