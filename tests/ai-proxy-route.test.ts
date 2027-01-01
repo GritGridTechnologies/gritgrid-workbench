@@ -473,6 +473,8 @@ test("route: persisted-then-429 mutation -> 504 outcome-unknown; read 429 + Retr
     assert.match(body.detail, /do not resubmit/)
     assert.doesNotMatch(body.detail, /safe to retry/)
     assert.equal(response.headers.get("x-workbench-pre-forward"), null)
+    // Outcome-unknown 504 must not carry Retry-After wait guidance.
+    assert.equal(response.headers.get("retry-after"), null)
   }
   // Read 429 is definitive and retryable: status/detail pass through and
   // a strictly numeric Retry-After is forwarded for wait messaging.

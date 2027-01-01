@@ -133,16 +133,18 @@ async function request<T>(
       // exception is an explicitly pre-forward proxy failure (config
       // 503 etc.), which was never forwarded and keeps its diagnostic.
       const preForward = response.headers.get("X-Workbench-Pre-Forward") !== null
-      const detail =
-        mutation && (response.status >= 500 || response.status === 408 || response.status === 429) && !preForward
-          ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
-          : payload && typeof payload === "object" && "detail" in payload && String(payload.detail).trim() !== ""
-            ? String(payload.detail)
-            : mutation && (response.status >= 500 || response.status === 408 || response.status === 429)
-              ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
-              : `AI backend returned ${response.status}`
       const outcomeUnknown =
         mutation && (response.status >= 500 || response.status === 408 || response.status === 429) && !preForward
+      // Pre-forward means never forwarded (Astra 8278117487 P2-1): an
+      // empty/missing detail there must NOT synthesise the canonical
+      // outcome-unknown message while keeping a retryable 429/408/5xx
+      // status — message and status must agree. It gets the generic
+      // diagnostic at its original status instead.
+      const detail = outcomeUnknown
+        ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+        : payload && typeof payload === "object" && "detail" in payload && String(payload.detail).trim() !== ""
+          ? String(payload.detail)
+          : `AI backend returned ${response.status}`
       // Synthesised outcome-unknown carries 504, never the upstream
       // 429/408: a status-only classifier must not re-read it as a
       // safe wait-and-retry (Astra review 6582378988 P2-2).
