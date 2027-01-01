@@ -419,6 +419,19 @@ test("UI governance: countersign is demote-only, pending, unexpired; reject clea
     assert.equal(canReject(govRequest({ status })), false, status)
 })
 
+test("UI governance: actor-aware execute/countersign hiding with GET actorId", () => {
+  // Initiator may execute; the other owner may not.
+  assert.equal(canExecute(govRequest(), NOW, "USR-owner1"), true)
+  assert.equal(canExecute(govRequest(), NOW, "USR-owner2"), false)
+  // Countersign: only the owner who did not initiate.
+  const demote = govRequest({ kind: "demote" })
+  assert.equal(canCountersign(demote, NOW, "USR-owner2"), true)
+  assert.equal(canCountersign(demote, NOW, "USR-owner1"), false)
+  // Unknown actor (older payload): advisory true, server authoritative.
+  assert.equal(canExecute(govRequest(), NOW, null), true)
+  assert.equal(canCountersign(demote, NOW, null), true)
+})
+
 test("UI governance: phase and notice copy never claims a change took effect early", () => {
   assert.match(requestPhaseLabel(govRequest({ not_before: "2027-01-04T00:00:00Z" }), NOW), /Cooling off/)
   assert.match(requestPhaseLabel(govRequest({ kind: "demote" }), NOW), /Awaiting countersign by the owner who did not initiate/)

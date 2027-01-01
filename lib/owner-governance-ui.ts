@@ -7,9 +7,10 @@
  * can label requests and enable buttons truthfully. They are advisory
  * only: the server re-verifies actor, step-up password, eligibility,
  * cooling-off and expiry on every POST, and its refusal is final. The
- * page does not know the signed-in owner's id (GET /api/auth/pending does
- * not return it), so initiator/other-owner eligibility cannot be decided
- * here and is stated in copy instead of being guessed.
+ * GET /api/auth/pending returns the signed-in owner's own id as
+ * actorId, so initiator-only / other-owner controls can be hidden
+ * when it is present; when absent the helpers stay advisory and
+ * the server refusal is final.
  */
 
 export type GovernanceRequest = {
@@ -90,11 +91,17 @@ export function isLiveRequest(request: GovernanceRequest): boolean {
 /** Countersign exists only for demotions, while pending and unexpired.
  *  The server additionally requires the countersigner to be the owner who
  *  did not initiate; the UI cannot know that, so copy must say so. */
-export function canCountersign(request: GovernanceRequest, now: number): boolean {
+export function canCountersign(
+  request: GovernanceRequest,
+  now: number,
+  actorId?: string | null,
+): boolean {
   return (
     request.kind === "demote" &&
     request.status === "pending" &&
-    !isExpired(request, now)
+    !isExpired(request, now) &&
+    // Only the owner who did not initiate may countersign.
+    (!actorId || request.initiator_id !== actorId)
   )
 }
 
@@ -117,12 +124,19 @@ export function executeActionFor(
 
 /** Execution needs the right status (promotion: pending; demotion:
  *  countersigned), the cooling-off elapsed and the request unexpired.
- *  The server additionally requires the executor to be the initiator. */
-export function canExecute(request: GovernanceRequest, now: number): boolean {
+ *  The server additionally requires the executor to be the initiator;
+ *  hidden here when actorId is known. */
+export function canExecute(
+  request: GovernanceRequest,
+  now: number,
+  actorId?: string | null,
+): boolean {
   return (
     executeActionFor(request) !== null &&
     !isCoolingOff(request, now) &&
-    !isExpired(request, now)
+    !isExpired(request, now) &&
+    // Only the initiating owner may execute.
+    (!actorId || request.initiator_id === actorId)
   )
 }
 

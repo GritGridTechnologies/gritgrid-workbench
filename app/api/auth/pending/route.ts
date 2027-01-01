@@ -28,7 +28,12 @@ export async function GET() {
       listOwners(),
       listOwnerGovernance(session.user),
     ])
-    return NextResponse.json({ pending, promotable, owners, governance }, { headers: noStoreHeaders })
+    // actorId is the signed-in owner's own id (already known to
+    // them), returned only so the page can hide initiator-only /
+    // other-owner controls; server checks remain authoritative.
+    return NextResponse.json(
+      { pending, promotable, owners, governance, actorId: session.user.id },
+      { headers: noStoreHeaders })
   } catch (error) {
     const status = error instanceof AuthError ? error.status : 503
     return NextResponse.json({ detail: "Not available" }, { status, headers: noStoreHeaders })

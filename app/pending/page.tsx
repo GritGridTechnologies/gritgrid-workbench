@@ -29,6 +29,7 @@ type Queue = {
     requests: GovernanceRequest[]
     audit: GovernanceAuditEntry[]
   } | null
+  actorId?: string | null
 }
 
 type DecidePayload = { detail?: string; status?: string; emailSent?: boolean }
@@ -420,7 +421,7 @@ export default function PendingPage() {
             {requests.map((request) => {
               const targetLabel = labelFor(request.target_id)
               const executeAction = executeActionFor(request)
-              const executable = canExecute(request, now)
+              const executable = canExecute(request, now, queue?.actorId)
               return (
                 <div key={request.id} className="loginForm">
                   <p className="loginIntro">
@@ -443,7 +444,7 @@ export default function PendingPage() {
                     Expires: {formatDateTime(request.expires_at)}
                   </p>
                   <p className="loginIntro">{requestPhaseLabel(request, now)}</p>
-                  {canCountersign(request, now) && (
+                  {canCountersign(request, now, queue?.actorId) && (
                     <button
                       type="button"
                       className="outlineButton"
@@ -466,7 +467,7 @@ export default function PendingPage() {
                         })
                       }
                     >
-                      Countersign demotion (other owner only)
+                      Countersign demotion
                     </button>
                   )}
                   {executeAction && (
@@ -501,8 +502,8 @@ export default function PendingPage() {
                       }
                     >
                       {executeAction === "execute-promotion"
-                        ? "Execute promotion (initiating owner only)"
-                        : "Execute demotion (initiating owner only)"}
+                        ? "Execute promotion"
+                        : "Execute demotion"}
                     </button>
                   )}
                   {canReject(request) && (
