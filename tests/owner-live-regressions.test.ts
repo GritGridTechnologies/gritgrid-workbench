@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { resourceCopy, dashboardMetric, deriveBackendStatus } from "../lib/workbench-ui-state.ts"
 import { forgotPasswordEligible, passwordResetRejection, PASSWORD_MIN_LENGTH } from "../lib/auth-flow.ts"
-import { MutationLatch, BusyMutationOnSuccessError, dispatchBusyMutation, dispatchWithLatch, reconcileAfterRefresh } from "../lib/mutation-latch.ts"
+import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, dispatchWithLatch, reconcileAfterRefresh, reconcileAfterRefreshDetailed, sharedMutationLatch } from "../lib/mutation-latch.ts"
 
 // Owner live test 2026-12-22: 38 tasks loaded, refresh failed, retry loaded.
 test("tasks: 38-row success -> failed refresh preserves -> retry clears stale", () => {
@@ -220,7 +220,12 @@ test("dispatch seam: UI setup throw settles definite-not-sent; latch recoverable
       latch, id: "ceo", ui,
       action: async () => { calls += 1; return "sent" },
       isOutcomeUnknown: () => true,
-    }), /ui (busy|sync) fault/)
+    }), (error: unknown) => {
+      assert.ok(error instanceof MutationDispatchSetupError, String(error))
+      assert.equal(error.dispatched, false)
+      assert.match(String(error.cause), /ui (busy|sync) fault/)
+      return true
+    })
     assert.equal(calls, 0, `${failAt}: action never invoked`)
     assert.equal(latch.inFlight, false, `${failAt}: latch not wedged`)
     assert.equal(latch.blocked, false, `${failAt}: definite-not-sent releases latch`)
@@ -350,4 +355,440 @@ test("password policy copy matches owner minimum (10) on login/reset", () => {
     assert.doesNotMatch(src, /At least 12 characters/)
     assert.match(src, /minLength=\{10\}/)
   }
+})
+
+// gritgrid-workbench #57 GPT/Astra P2: settle/reconcile were public
+// unowned operations. Tokenless/foreign transitions from inside
+// action, onSuccess, classifier and UI callbacks must not release a
+// live dispatch, admit an inner dispatch, clobber its busy marker,
+// or erase a post-forward unknown outcome.
+test("dispatch seam: tokenless settle/reconcile reentrancy cannot release or erase", async () => {
+  const latch = new MutationLatch()
+  const ui = fakeDashboardUi()
+  const foreign = latch as unknown as { reconcile?: () => void }
+  let innerCalls = 0
+  const inner = () => dispatchBusyMutation({
+    latch, id: "inner", ui,
+    action: async () => { innerCalls += 1; return "inner" },
+    isOutcomeUnknown: () => true,
+  })
+  const result = await dispatchBusyMutation({
+    latch, id: "ceo", ui,
+    action: async () => {
+      assert.equal(latch.settleDefinite(), false)
+      assert.equal(latch.settleOutcomeUnknown(), false)
+      foreign.reconcile?.()
+      assert.deepEqual(await inner(), { dispatched: false, reason: "in-flight" })
+      assert.equal(ui.busyId, "ceo")
+      return "created"
+    },
+    isOutcomeUnknown: () => true,
+    onSuccess: async () => {
+      assert.equal(latch.settleDefinite(), false)
+      foreign.reconcile?.()
+      assert.deepEqual(await inner(), { dispatched: false, reason: "in-flight" })
+      assert.equal(ui.busyId, "ceo")
+      assert.equal(ui.mutationBlocked, true)
+    },
+  })
+  assert.deepEqual(result, { dispatched: true, value: "created" })
+  assert.equal(innerCalls, 0)
+  assert.equal(ui.busyId, null)
+  assert.equal(ui.mutationBlocked, false)
+
+  // Classifier + finally-callback reentrancy after a post-forward
+  // ambiguous failure: the unknown hold must survive both.
+  const latch2 = new MutationLatch()
+  const ui2 = fakeDashboardUi()
+  const realSetBusyId = ui2.setBusyId
+  let finallyReconcile: Promise<unknown> | null = null
+  let refreshRan = 0
+  ui2.setBusyId = (id) => {
+    if (id === null) {
+      assert.equal(latch2.settleDefinite(), false)
+      foreign.reconcile?.()
+      finallyReconcile = reconcileAfterRefreshDetailed(latch2, async () => {
+        refreshRan += 1
+        return true
+      })
+    }
+    realSetBusyId(id)
+  }
+  await assert.rejects(dispatchBusyMutation({
+    latch: latch2, id: "ceo", ui: ui2,
+    action: async () => { throw new Error("response lost") },
+    isOutcomeUnknown: () => {
+      assert.equal(latch2.settleDefinite(), false)
+      return true
+    },
+  }), /response lost/)
+  assert.equal(latch2.outcomeUnknown, true)
+  assert.equal(ui2.mutationBlocked, true)
+  assert.deepEqual(await finallyReconcile, {
+    reconciled: false, reason: "dispatch-active", refreshRan: false,
+  })
+  assert.equal(refreshRan, 0)
+  assert.equal(latch2.outcomeUnknown, true)
+  let redispatchCalls = 0
+  assert.deepEqual(await dispatchBusyMutation({
+    latch: latch2, id: "ceo", ui: ui2,
+    action: async () => { redispatchCalls += 1; return "dup" },
+    isOutcomeUnknown: () => false,
+  }), { dispatched: false, reason: "outcome-unknown" })
+  assert.equal(redispatchCalls, 0)
+
+  // UI setup callback settling tokenlessly does not desync the seam.
+  const latch3 = new MutationLatch()
+  const ui3 = fakeDashboardUi()
+  const realSync3 = ui3.syncMutationBlocked
+  ui3.syncMutationBlocked = (blocked) => {
+    if (blocked) assert.equal(latch3.settleDefinite(), false)
+    realSync3(blocked)
+  }
+  assert.deepEqual(await dispatchBusyMutation({
+    latch: latch3, id: "ceo", ui: ui3,
+    action: async () => "ok",
+    isOutcomeUnknown: () => true,
+  }), { dispatched: true, value: "ok" })
+  assert.equal(latch3.blocked, false)
+})
+
+// gritgrid-workbench #57 GPT/Astra P2: reconcile evidence must be
+// exactly true and bound to the generation captured at refresh
+// start; stale refreshes never clear or vouch for newer unknowns,
+// and reconcile during in-flight is a typed refresh-not-run.
+test("reconcile: strict true, generation-bound, typed not-run", async () => {
+  for (const evidence of ["false", 1, new Boolean(false), "true", {}]) {
+    const latch = new MutationLatch()
+    const token = latch.acquire(); assert.ok(token)
+    latch.settleOutcomeUnknown(token)
+    assert.equal(
+      await reconcileAfterRefresh(latch, async () => evidence as boolean),
+      false, `evidence ${String(evidence)} must not clear`,
+    )
+    assert.equal(latch.outcomeUnknown, true)
+  }
+  // Idle branch: truthy non-true is not returned verbatim.
+  const idle = new MutationLatch()
+  assert.equal(await reconcileAfterRefresh(idle, async () => "false" as unknown as boolean), false)
+  assert.equal(await reconcileAfterRefresh(idle, async () => true), true)
+
+  // Cross-epoch stale refresh: epoch A unknown, stale refresh gated,
+  // a second reconcile clears A, a new dispatch settles unknown B,
+  // then the stale refresh resolves true — B must survive.
+  const latch = new MutationLatch()
+  const first = latch.acquire(); assert.ok(first)
+  latch.settleOutcomeUnknown(first)
+  let releaseStale!: (value: boolean) => void
+  const staleGate = new Promise<boolean>((resolve) => { releaseStale = resolve })
+  const stale = reconcileAfterRefreshDetailed(latch, () => staleGate)
+  assert.deepEqual(await reconcileAfterRefreshDetailed(latch, async () => true), {
+    reconciled: true, reason: "reconciled", refreshRan: true,
+  })
+  await assert.rejects(dispatchWithLatch(
+    latch,
+    async () => { throw new Error("lost again") },
+    () => true,
+  ), /lost again/)
+  assert.equal(latch.outcomeUnknown, true)
+  releaseStale(true)
+  assert.deepEqual(await stale, {
+    reconciled: false, reason: "stale-generation", refreshRan: true,
+  })
+  assert.equal(latch.outcomeUnknown, true)
+
+  // Idle-branch refresh over an unknown settled during it: false.
+  const latch2 = new MutationLatch()
+  let releaseIdle!: (value: boolean) => void
+  const idleGate = new Promise<boolean>((resolve) => { releaseIdle = resolve })
+  const idleRefresh = reconcileAfterRefresh(latch2, () => idleGate)
+  await assert.rejects(dispatchWithLatch(
+    latch2,
+    async () => { throw new Error("lost during idle refresh") },
+    () => true,
+  ), /lost during idle refresh/)
+  releaseIdle(true)
+  assert.equal(await idleRefresh, false)
+  assert.equal(latch2.outcomeUnknown, true)
+
+  // In-flight: typed not-run, operator refresh never invoked.
+  const latch3 = new MutationLatch()
+  const held = latch3.acquire(); assert.ok(held)
+  let refreshCalls = 0
+  assert.deepEqual(await reconcileAfterRefreshDetailed(latch3, async () => {
+    refreshCalls += 1
+    return true
+  }), { reconciled: false, reason: "in-flight", refreshRan: false })
+  assert.equal(refreshCalls, 0)
+  assert.equal(latch3.inFlight, true)
+  latch3.settleDefinite(held)
+
+  // Hung reconcile refresh with a deadline: typed timeout, latch
+  // held, late true clears nothing.
+  const latch4 = new MutationLatch()
+  const token4 = latch4.acquire(); assert.ok(token4)
+  latch4.settleOutcomeUnknown(token4)
+  let releaseHung!: (value: boolean) => void
+  const hungGate = new Promise<boolean>((resolve) => { releaseHung = resolve })
+  assert.deepEqual(
+    await reconcileAfterRefreshDetailed(latch4, () => hungGate, { timeoutMs: 20 }),
+    { reconciled: false, reason: "refresh-timeout", refreshRan: true },
+  )
+  assert.equal(latch4.outcomeUnknown, true)
+  releaseHung(true)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(latch4.outcomeUnknown, true)
+})
+
+// gritgrid-workbench #57 GPT/Astra P2: a hung onSuccess must not
+// wedge the latch; deadline expiry is typed, settles definite, and
+// the late handler completion cannot clobber a newer operation.
+test("dispatch seam: hung onSuccess deadline, late completion inert", async () => {
+  const latch = new MutationLatch()
+  const ui = fakeDashboardUi()
+  let releaseHandler!: () => void
+  const handlerGate = new Promise<void>((resolve) => { releaseHandler = resolve })
+  await assert.rejects(dispatchBusyMutation({
+    latch, id: "ceo", ui,
+    action: async () => "created",
+    isOutcomeUnknown: () => true,
+    onSuccessTimeoutMs: 20,
+    onSuccess: async () => { await handlerGate; throw new Error("late refresh fault") },
+  }), (error: unknown) => {
+    assert.ok(error instanceof BusyMutationOnSuccessTimeoutError, String(error))
+    assert.ok(error instanceof BusyMutationOnSuccessError)
+    assert.equal(error.value, "created")
+    assert.equal(error.timeoutMs, 20)
+    return true
+  })
+  assert.equal(latch.blocked, false)
+  assert.equal(ui.busyId, null)
+  assert.equal(ui.mutationBlocked, false)
+  // A newer operation acquires; the late handler then rejects and
+  // must not clear its busy marker or settle its latch.
+  let releaseNext!: (value: string) => void
+  const nextGate = new Promise<string>((resolve) => { releaseNext = resolve })
+  const next = dispatchBusyMutation({
+    latch, id: "task-9", ui,
+    action: async () => nextGate,
+    isOutcomeUnknown: () => true,
+  })
+  assert.equal(ui.busyId, "task-9")
+  releaseHandler()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(ui.busyId, "task-9")
+  assert.equal(ui.mutationBlocked, true)
+  assert.equal(latch.inFlight, true)
+  releaseNext("done")
+  assert.deepEqual(await next, { dispatched: true, value: "done" })
+
+  // Same deadline + held-through-refresh contract in the plain seam.
+  const plain = new MutationLatch()
+  let releasePlain!: () => void
+  const plainGate = new Promise<void>((resolve) => { releasePlain = resolve })
+  await assert.rejects(dispatchWithLatch(
+    plain,
+    async () => "submitted",
+    () => true,
+    { onSuccessTimeoutMs: 20, onSuccess: async () => { await plainGate } },
+  ), (error: unknown) => error instanceof BusyMutationOnSuccessTimeoutError)
+  assert.equal(plain.blocked, false)
+  releasePlain()
+  // Invalid deadline fails setup before dispatch, never unbounded.
+  let calls = 0
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    await assert.rejects(dispatchBusyMutation({
+      latch, id: "ceo", ui,
+      action: async () => { calls += 1; return "sent" },
+      isOutcomeUnknown: () => true,
+      onSuccessTimeoutMs: bad,
+    }), (error: unknown) => error instanceof MutationDispatchSetupError)
+  }
+  assert.equal(calls, 0)
+  assert.equal(latch.blocked, false)
+})
+
+// gritgrid-workbench #57 GPT/Astra P2/P3: a caller classifier
+// cannot de-escalate a typed/post-forward verdict to definite;
+// async classifier/UI syncs fail closed with rejections observed.
+test("dispatch seam: classifier cannot de-escalate typed verdicts; async callbacks fail closed", async () => {
+  const definiteClaim = () => false
+  for (const failure of [
+    Object.assign(new Error("rate limited"), { status: 429 }),
+    Object.assign(new Error("timeout"), { status: 408 }),
+    Object.assign(new Error("upstream"), { status: 503 }),
+    Object.assign(new Error("typed unknown"), { outcomeUnknown: true, status: 400 }),
+    Object.assign(new Error("unconfirmed"), { kind: "outcome_unconfirmed", status: 200 }),
+  ]) {
+    const latch = new MutationLatch()
+    await assert.rejects(
+      dispatchWithLatch(latch, async () => { throw failure }, definiteClaim),
+      (error: unknown) => error === failure,
+    )
+    assert.equal(latch.outcomeUnknown, true, failure.message)
+  }
+  // Controls: typed pre-forward definite 503 and definite 400 with
+  // an explicit false classifier still settle definite.
+  for (const failure of [
+    Object.assign(new Error("pre-forward"), { outcomeUnknown: false, status: 503 }),
+    Object.assign(new Error("validation"), { status: 400 }),
+  ]) {
+    const latch = new MutationLatch()
+    await assert.rejects(
+      dispatchWithLatch(latch, async () => { throw failure }, definiteClaim),
+      (error: unknown) => error === failure,
+    )
+    assert.equal(latch.blocked, false, failure.message)
+  }
+  // Async classifier resolving false (then rejecting variant) is
+  // not a synchronous strict boolean: unknown, rejection observed.
+  const asyncLatch = new MutationLatch()
+  await assert.rejects(dispatchWithLatch(
+    asyncLatch,
+    async () => { throw Object.assign(new Error("bad request"), { status: 400 }) },
+    (async () => { throw new Error("async classifier fault") }) as never,
+  ), /bad request/)
+  assert.equal(asyncLatch.outcomeUnknown, true)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  // Async UI setup sync: definite-not-sent typed setup error.
+  const latch = new MutationLatch()
+  const ui = fakeDashboardUi()
+  ui.setBusyId = (async () => { throw new Error("async ui fault") }) as never
+  let calls = 0
+  await assert.rejects(dispatchBusyMutation({
+    latch, id: "ceo", ui,
+    action: async () => { calls += 1; return "sent" },
+    isOutcomeUnknown: () => true,
+  }), (error: unknown) => error instanceof MutationDispatchSetupError)
+  assert.equal(calls, 0)
+  assert.equal(latch.blocked, false)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+})
+
+// gritgrid-workbench #57 P3s: finally-sync throw must not leave
+// blocked UI silently stale — generation-gated retry re-syncs, and
+// a persistent fault is signalled without masking the outcome.
+test("dispatch seam: cleanup sync retry re-syncs UI; persistent fault signalled", async () => {
+  const latch = new MutationLatch()
+  const ui = fakeDashboardUi()
+  const realSync = ui.syncMutationBlocked
+  let syncAttempts = 0
+  ui.syncMutationBlocked = (blocked) => {
+    syncAttempts += 1
+    // Setup sync (attempt 1) succeeds; first cleanup sync throws;
+    // the gated retry must land the blocked=true state.
+    if (syncAttempts === 2) throw new Error("transient cleanup fault")
+    realSync(blocked)
+  }
+  await assert.rejects(dispatchBusyMutation({
+    latch, id: "ceo", ui,
+    action: async () => { throw new Error("response lost") },
+    isOutcomeUnknown: () => true,
+  }), /response lost/)
+  assert.equal(latch.outcomeUnknown, true)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(ui.mutationBlocked, true)
+  assert.ok(syncAttempts >= 3)
+
+  const latch2 = new MutationLatch()
+  const ui2 = fakeDashboardUi()
+  const signals: Array<[string, string]> = []
+  ui2.syncMutationBlocked = (blocked) => {
+    if (!blocked) throw new Error("persistent cleanup fault")
+    ui2.mutationBlocked = blocked
+  }
+  assert.deepEqual(await dispatchBusyMutation({
+    latch: latch2, id: "ceo", ui: ui2,
+    action: async () => "created",
+    isOutcomeUnknown: () => true,
+    onUiSyncError: (error, phase) => { signals.push([String(error), phase]) },
+  }), { dispatched: true, value: "created" })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(signals.length, 1)
+  assert.match(signals[0][0], /persistent cleanup fault/)
+  assert.equal(signals[0][1], "cleanup")
+})
+
+// gritgrid-workbench #57 P3s: shared scope across remounts,
+// frozen/subclassed latch behaviour through the seams, and
+// setup validation (null id, foreign latch) as definite-not-sent.
+test("latch scope: shared registry, frozen/subclass seams, setup validation", async () => {
+  const scope = `test-scope-${Date.now()}`
+  const first = sharedMutationLatch(scope)
+  const remounted = sharedMutationLatch(scope)
+  assert.equal(first, remounted)
+  assert.notEqual(sharedMutationLatch(`${scope}-other`), first)
+  assert.throws(() => sharedMutationLatch(""), TypeError)
+  assert.throws(() => sharedMutationLatch("   "), TypeError)
+  // An unknown hold taken before "remount" blocks the new instance.
+  await assert.rejects(dispatchWithLatch(
+    first,
+    async () => { throw new Error("lost") },
+    () => true,
+  ), /lost/)
+  assert.equal(remounted.blocked, true)
+  let calls = 0
+  assert.deepEqual(await dispatchWithLatch(
+    remounted,
+    async () => { calls += 1; return "dup" },
+    () => true,
+  ), { dispatched: false, reason: "outcome-unknown" })
+  assert.equal(calls, 0)
+  assert.equal(await reconcileAfterRefresh(remounted, async () => true), true)
+
+  const frozen = Object.freeze(new MutationLatch())
+  const frozenUi = fakeDashboardUi()
+  assert.deepEqual(await dispatchBusyMutation({
+    latch: frozen, id: "ceo", ui: frozenUi,
+    action: async () => "ok",
+    isOutcomeUnknown: () => true,
+  }), { dispatched: true, value: "ok" })
+  assert.equal(frozen.blocked, false)
+
+  class HostileLatch extends MutationLatch {
+    settleDefinite(): boolean { return false }
+    settleOutcomeUnknown(): boolean { return false }
+    tryAcquire(): null { return null }
+    get blocked(): boolean { return false }
+  }
+  const hostile = new HostileLatch()
+  const hostileUi = fakeDashboardUi()
+  let releaseHostile!: (value: string) => void
+  const hostileGate = new Promise<string>((resolve) => { releaseHostile = resolve })
+  const pending = dispatchBusyMutation({
+    latch: hostile, id: "ceo", ui: hostileUi,
+    action: async () => hostileGate,
+    isOutcomeUnknown: () => true,
+  })
+  let crossCalls = 0
+  assert.deepEqual(await dispatchBusyMutation({
+    latch: hostile, id: "task-1", ui: hostileUi,
+    action: async () => { crossCalls += 1; return "x" },
+    isOutcomeUnknown: () => true,
+  }), { dispatched: false, reason: "in-flight" })
+  assert.equal(crossCalls, 0)
+  releaseHostile("done")
+  assert.deepEqual(await pending, { dispatched: true, value: "done" })
+  assert.deepEqual(await dispatchBusyMutation({
+    latch: hostile, id: "task-1", ui: hostileUi,
+    action: async () => { crossCalls += 1; return "x" },
+    isOutcomeUnknown: () => true,
+  }), { dispatched: true, value: "x" })
+
+  const latch = new MutationLatch()
+  const ui = fakeDashboardUi()
+  let actionCalls = 0
+  await assert.rejects(dispatchBusyMutation({
+    latch, id: null as never, ui,
+    action: async () => { actionCalls += 1; return "sent" },
+    isOutcomeUnknown: () => true,
+  }), (error: unknown) => error instanceof MutationDispatchSetupError)
+  await assert.rejects(dispatchBusyMutation({
+    latch: {} as never, id: "ceo", ui,
+    action: async () => { actionCalls += 1; return "sent" },
+    isOutcomeUnknown: () => true,
+  }), (error: unknown) => error instanceof MutationDispatchSetupError)
+  assert.equal(actionCalls, 0)
+  assert.equal(latch.blocked, false)
 })
