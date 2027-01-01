@@ -2,7 +2,11 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
 import { isAllowedAiMethodPath, isBackendAbsentAiPath } from "../lib/ceo-centre.ts"
-import { proxyAuthRoles, selectBackendTokenKind } from "../lib/workbench-helpers.ts"
+import {
+  backendHealthIsOk,
+  proxyAuthRoles,
+  selectBackendTokenKind,
+} from "../lib/workbench-helpers.ts"
 
 const doc = readFileSync(new URL("../docs/dashboard-backend-contract.md", import.meta.url), "utf8")
 
@@ -22,7 +26,7 @@ const EXPECTED: Array<[string, string, string]> = [
   ["GET", "health", "health"],
   ["GET", "agents", "agents"],
   ["GET", "agents/{name}", "agents/ceo"],
-  ["POST", "agents/ceo/tasks", "agents/ceo/tasks"],
+  ["POST", "api/agents/ceo/tasks", "agents/ceo/tasks"],
   ["GET", "workforce/status", "workforce/status"],
   ["GET", "tasks", "tasks"],
   ["POST", "tasks", "tasks"],
@@ -116,6 +120,79 @@ function malformedContractTableLines(markdown: string): string[] {
   return malformed
 }
 
+
+// Prose claims that are part of the contract, not decoration (Astra
+// F2-F5, gritgrid-ai Issue #70 comment 8279068964): deleting the
+// backend-absent section, the CEO rewrite exception, the scoped
+// approver/fail-closed caveat, or the HTTP-200-degraded health caveat
+// must fail this check, not stay green. Compared with whitespace
+// collapsed so line wrapping alone is not drift.
+const REQUIRED_DOC_PHRASES = [
+  "Explicitly not forwarded (backend-absent)",
+  "`POST orchestrator/techie/run`",
+  "`GET orchestrator/catalog`",
+  "`GET orchestrator/workflows/{id}/events`",
+  "`GET orchestrator/workflows/{id}/events/snapshot`",
+  "sole rewrite exception: proxy path `agents/ceo/tasks` is rewritten " +
+    "to backend path `/api/agents/ceo/tasks`",
+  "`approvals/{id}` and `memory/{id}` ids are numeric only",
+  "intended backend principal `workbench-approver`",
+  "Scope of the fail-closed claim (Workbench code only)",
+  "rather than accepting any named principal",
+  "is backend-side and NOT proven",
+  "can return HTTP 200 with a degraded body, so a 200 is not proof of health",
+  "`api` may be absent, but if present it must also report `healthy`",
+] as const
+
+function missingRequiredPhrases(markdown: string): string[] {
+  const normalized = markdown.replace(/\s+/g, " ")
+  return REQUIRED_DOC_PHRASES.filter((phrase) => !normalized.includes(phrase)).map(
+    (phrase) => `missing required contract statement: ${phrase}`,
+  )
+}
+
+// The allowlist itself is pinned by source, not only by the hand-kept
+// EXPECTED inventory above: adding a forwarded shape to
+// ALLOWED_METHOD_PATHS (or a backend-absent shape) without updating
+// EXPECTED, the document and this pin in the same slice fails here
+// (Astra F2: an undocumented new shape must not stay green).
+const PINNED_ALLOWED_METHOD_PATHS = [
+  '[["GET"], /^health$/]',
+  '[["GET"], /^agents(?:\\/[^/]+)?$/]',
+  '[["POST"], /^agents\\/ceo\\/tasks$/]',
+  '[["GET"], /^workforce\\/status$/]',
+  '[["GET", "POST"], /^tasks$/]',
+  '[["GET"], /^tasks\\/[^/]+$/]',
+  '[["POST"], /^tasks\\/[^/]+\\/(?:execute|cancel)$/]',
+  '[["POST"], /^orchestrator\\/run$/]',
+  '[["POST"], /^orchestrator\\/workflows\\/[^/]+\\/resume$/]',
+  '[["GET"], /^artifacts(?:\\/[^/]+)?$/]',
+  '[["GET"], /^providers$/]',
+  '[["GET", "POST"], /^memory$/]',
+  '[["PUT", "DELETE"], /^memory\\/\\d+$/]',
+  '[["GET"], /^approvals$/]',
+  '[["POST"], /^approvals\\/\\d+\\/(?:approve|reject)$/]',
+  '[["GET"], /^events$/]',
+  '[["GET"], /^runs$/]',
+]
+const PINNED_BACKEND_ABSENT_PATHS = [
+  "/^orchestrator\\/techie\\/run$/",
+  "/^orchestrator\\/catalog$/",
+  "/^orchestrator\\/workflows\\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\/events(?:\\/snapshot)?$/",
+]
+
+function pinnedListEntries(source: string, name: string): string[] {
+  const start = source.indexOf(`const ${name}`)
+  if (start === -1) return [`missing ${name}`]
+  const end = source.indexOf("\n]", start)
+  if (end === -1) return [`unterminated ${name}`]
+  return source
+    .slice(start, end)
+    .split("\n")
+    .map((line) => line.trim().replace(/,$/, ""))
+    .filter((line) => line.startsWith("[[") || line.startsWith("/^"))
+}
+
 /**
  * Every way the documented table can drift from the code, as messages.
  * An empty list means the document and the helpers agree exactly:
@@ -124,7 +201,10 @@ function malformedContractTableLines(markdown: string): string[] {
  * proxyAuthRoles / selectBackendTokenKind return for that shape.
  */
 function contractDocErrors(markdown: string): string[] {
-  const errors: string[] = [...malformedContractTableLines(markdown)]
+  const errors: string[] = [
+    ...malformedContractTableLines(markdown),
+    ...missingRequiredPhrases(markdown),
+  ]
   const rows = parseContractRows(markdown)
   const expectedByKey = new Map(EXPECTED.map(([method, docPath, concrete]) => [`${method} ${docPath}`, concrete]))
   const seen = new Set<string>()
@@ -288,4 +368,106 @@ test("backend-absent shapes stay denied and documented as such", () => {
     assert.equal(isAllowedAiMethodPath(method, path), false, `${method} ${path}`)
   }
   assert.ok(doc.includes("NOT VERIFIED"))
+})
+
+
+test("completeness mutations: deleted sections and caveats fail (Astra F2/F4/F5)", () => {
+  // Deleting the whole backend-absent section stays green no longer.
+  const absentStart = doc.indexOf("## Explicitly not forwarded")
+  const absentEnd = doc.indexOf("## Authenticated smoke checklist")
+  assert.ok(absentStart !== -1 && absentEnd > absentStart)
+  const withoutAbsent = doc.slice(0, absentStart) + doc.slice(absentEnd)
+  assert.ok(
+    contractDocErrors(withoutAbsent).some((e) => e.includes("backend-absent")),
+    contractDocErrors(withoutAbsent).join("; "),
+  )
+  // Each load-bearing caveat, removed on its own, fails.
+  for (const fragment of [
+    "sole rewrite exception",
+    "intended\n  backend principal `workbench-approver`",
+    "Scope of the fail-closed claim (Workbench code only)",
+    "can return HTTP 200 with a\ndegraded body",
+    "`api` may be absent",
+    "`approvals/{id}` and `memory/{id}` ids are numeric only",
+  ]) {
+    const mutated = doc.replace(fragment, "REMOVED")
+    assert.notEqual(mutated, doc, fragment)
+    assert.ok(
+      contractDocErrors(mutated).some((e) => e.includes("missing required contract statement")),
+      `${fragment}: ${contractDocErrors(mutated).join("; ")}`,
+    )
+  }
+  // The pre-F3 backend path (proxy path documented as backend path)
+  // is drift: missing the real row, unexpected old row.
+  const oldCeoPath = doc.replace(
+    "| POST | `api/agents/ceo/tasks` | mutate | general |",
+    "| POST | `agents/ceo/tasks` | mutate | general |",
+  )
+  assert.notEqual(oldCeoPath, doc)
+  assert.ok(contractDocErrors(oldCeoPath).some((e) => e.includes("missing row: POST api/agents/ceo/tasks")))
+  assert.ok(contractDocErrors(oldCeoPath).some((e) => e.includes("unexpected row: POST agents/ceo/tasks")))
+  // Control: unmodified document clean.
+  assert.deepEqual(contractDocErrors(doc), [])
+})
+
+test("allowlist source pin: undocumented new shape fails (Astra F2)", () => {
+  const ceoCentre = readFileSync(new URL("../lib/ceo-centre.ts", import.meta.url), "utf8")
+  assert.deepEqual(
+    pinnedListEntries(ceoCentre, "ALLOWED_METHOD_PATHS"),
+    PINNED_ALLOWED_METHOD_PATHS,
+  )
+  assert.deepEqual(
+    pinnedListEntries(ceoCentre, "BACKEND_ABSENT_PATHS"),
+    PINNED_BACKEND_ABSENT_PATHS,
+  )
+  // Mutation: a new forwarded shape added to the allowlist without a
+  // documented row / EXPECTED / pin update is caught by the pin.
+  const withNewShape = ceoCentre.replace(
+    '  [["GET"], /^runs$/],',
+    '  [["GET"], /^runs$/],\n  [["GET"], /^secret-shape$/],',
+  )
+  assert.notEqual(withNewShape, ceoCentre)
+  assert.notDeepEqual(
+    pinnedListEntries(withNewShape, "ALLOWED_METHOD_PATHS"),
+    PINNED_ALLOWED_METHOD_PATHS,
+  )
+  // Mutation: widening a verb on an existing shape is likewise caught.
+  const widened = ceoCentre.replace('[["GET"], /^runs$/]', '[["GET", "POST"], /^runs$/]')
+  assert.notEqual(widened, ceoCentre)
+  assert.notDeepEqual(
+    pinnedListEntries(widened, "ALLOWED_METHOD_PATHS"),
+    PINNED_ALLOWED_METHOD_PATHS,
+  )
+})
+
+test("CEO rewrite exception and placeholder types match the proxy code (Astra F3)", () => {
+  const route = readFileSync(
+    new URL("../app/api/ai/[...path]/route.ts", import.meta.url),
+    "utf8",
+  )
+  const rewrite = 'const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`'
+  assert.equal(route.split(rewrite).length - 1, 1, "exactly one rewrite exception")
+  // Numeric-only ids vs single opaque segments, as documented.
+  assert.equal(isAllowedAiMethodPath("POST", "approvals/4/approve"), true)
+  assert.equal(isAllowedAiMethodPath("POST", "approvals/abc/approve"), false)
+  assert.equal(isAllowedAiMethodPath("PUT", "memory/3"), true)
+  assert.equal(isAllowedAiMethodPath("PUT", "memory/abc"), false)
+  assert.equal(isAllowedAiMethodPath("GET", "tasks/abc"), true)
+  assert.equal(isAllowedAiMethodPath("GET", "tasks/a/b"), false)
+  assert.equal(isAllowedAiMethodPath("GET", "agents/ceo"), true)
+})
+
+test("health guard behaviour matches the documented caveat (Astra F5)", () => {
+  // HTTP status is not an input: a 200 with a degraded body is not
+  // healthy, and `api` may be absent while status/database must be
+  // positively healthy (trimmed, case-insensitive).
+  assert.equal(backendHealthIsOk({ api: "healthy", status: "healthy", database: "healthy" }), true)
+  assert.equal(backendHealthIsOk({ status: "healthy", database: "healthy" }), true)
+  assert.equal(backendHealthIsOk({ status: " Healthy ", database: "HEALTHY" }), true)
+  assert.equal(backendHealthIsOk({ api: "degraded", status: "healthy", database: "healthy" }), false)
+  assert.equal(backendHealthIsOk({ api: "healthy", status: "degraded", database: "healthy" }), false)
+  assert.equal(backendHealthIsOk({ api: "healthy", status: "healthy", database: "unavailable" }), false)
+  assert.equal(backendHealthIsOk({ status: "healthy" }), false)
+  assert.equal(backendHealthIsOk(null), false)
+  assert.equal(backendHealthIsOk(undefined), false)
 })

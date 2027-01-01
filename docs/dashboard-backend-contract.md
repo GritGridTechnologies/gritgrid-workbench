@@ -1,7 +1,7 @@
 # Dashboard ↔ backend contract (Workbench → Render)
 
-Status: contract of record for the draft Workbench stack (tip
-gritgrid-workbench #43). This document describes what the Workbench
+Status: contract of record for the draft Workbench stack (stacked
+successor on gritgrid-workbench #48). This document describes what the Workbench
 proxy will forward today; it is not proof of live authenticated
 integration. Authenticated/backend-linked E2E remains NOT VERIFIED
 until an owner-controlled session completes the smoke checklist at
@@ -25,11 +25,19 @@ authorised by this document.
   with the role in the table (`proxyAuthRoles`).
 - Credential selection (`selectBackendTokenKind`): `GET health`
   carries no credential; exact approval decisions carry the
-  approver credential (`GRITGRID_AI_APPROVER_TOKEN`, backend
-  principal `workbench-approver`); every other forwarded request
-  carries the general credential (`GRITGRID_AI_API_TOKEN`). The two
-  credentials must be distinct; equal or missing values fail closed
-  pre-forward with a named 503 diagnostic.
+  approver credential (`GRITGRID_AI_APPROVER_TOKEN`, intended
+  backend principal `workbench-approver`); every other forwarded
+  request carries the general credential (`GRITGRID_AI_API_TOKEN`).
+  Scope of the fail-closed claim (Workbench code only): a missing
+  approver credential fails closed pre-forward, equal general and
+  approver values fail closed pre-forward on any credentialed
+  request, and a missing general credential fails closed
+  pre-forward in production (tokenless local development is
+  allowed, and public `GET health` is exempt). That the backend
+  enforces the intended `workbench-approver` principal — rather
+  than accepting any named principal — is backend-side and NOT
+  proven by this document or the Workbench code; it must be
+  verified against a disposable backend before any live claim.
 - Failure honesty: a post-forward ambiguous mutation failure
   (5xx/408/429, timeout, network, invalid/empty/scalar JSON 2xx,
   304) is outcome-unknown — check persisted state, do not resubmit
@@ -46,7 +54,7 @@ Roles: `public` = no session; `read` = OWNER/MANAGER/EMPLOYEE;
 | GET | `health` | public | none |
 | GET | `agents` | read | general |
 | GET | `agents/{name}` | read | general |
-| POST | `agents/ceo/tasks` | mutate | general |
+| POST | `api/agents/ceo/tasks` | mutate | general |
 | GET | `workforce/status` | read | general |
 | GET | `tasks` | read | general |
 | POST | `tasks` | mutate | general |
@@ -68,8 +76,22 @@ Roles: `public` = no session; `read` = OWNER/MANAGER/EMPLOYEE;
 | GET | `events` | read | general |
 | GET | `runs` | read | general |
 
+Backend-path column: paths are the upstream paths on the backend
+origin, without the leading slash. Every forwarded shape maps
+1:1 from its proxy path (`/api/ai/<path>` to `/<path>`) except the
+sole rewrite exception: proxy path `agents/ceo/tasks` is rewritten
+to backend path `/api/agents/ceo/tasks`. Placeholder types:
+`approvals/{id}` and `memory/{id}` ids are numeric only;
+`agents/{name}`, `tasks/{id}`, `artifacts/{id}` and
+`orchestrator/workflows/{id}` are single opaque path segments.
+
 Response-shape guards the dashboard applies before showing data as
-live: health must positively report healthy api/status/database;
+live: health is judged from the response body, never the HTTP
+status alone — the backend `/health` can return HTTP 200 with a
+degraded body, so a 200 is not proof of health. The guard
+(`backendHealthIsOk`) requires `status` and `database` to report
+`healthy` (trimmed, case-insensitive); `api` may be absent, but
+if present it must also report `healthy`.
 `workforce/status` must carry a positive status and exact
 non-negative integer counts; approval lists are deduped by id with
 terminal records winning and partial-list failure labelled, never
@@ -96,7 +118,9 @@ the routes and a fresh review accepts the wiring:
    backend is stopped.
 3. EMPLOYEE can read but cannot mutate or decide approvals;
    MANAGER can mutate but cannot decide approvals; OWNER decision
-   succeeds only with the distinct approver credential configured.
+   succeeds only with the distinct approver credential configured,
+   and the backend rejects the general credential for a decision
+   (intended-principal enforcement, F4 above).
 4. A mutation against a stopped backend reports outcome-unknown
    or unreachable truthfully and creates no duplicate on retry
    after state is checked.
