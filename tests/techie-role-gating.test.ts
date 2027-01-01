@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import test from "node:test"
-import { isAllowedAiPath } from "../lib/ceo-centre.ts"
+import { isAllowedAiMethodPath, isAllowedAiPath } from "../lib/ceo-centre.ts"
 import {
   canDecideApproval,
   canMutate,
@@ -39,15 +39,25 @@ test("Techie submit: non-POST methods never get read/public treatment", () => {
   for (const method of ["PUT", "PATCH", "DELETE"]) {
     assert.deepEqual(proxyAuthRoles(method, TECHIE), ["OWNER", "MANAGER"], method)
   }
-  // Route additionally rejects non-POST Techie calls outright (405)
-  // before auth/upstream; assert the guard exists in route source.
+  // Route rejects non-POST Techie calls outright (405) before
+  // auth/upstream via the method+path allowlist (#28 G-W3): POST is
+  // the only verb admitted for this path, every other verb is denied
+  // by the same table the route checks before requireRole/proxying.
+  assert.equal(isAllowedAiMethodPath("POST", TECHIE), true)
+  for (const method of ["GET", "PUT", "PATCH", "DELETE"]) {
+    assert.equal(isAllowedAiMethodPath(method, TECHIE), false, method)
+  }
   const route = readFileSync(
     new URL("../app/api/ai/[...path]/route.ts", import.meta.url),
     "utf8",
   )
-  assert.match(route, /path === "orchestrator\/techie\/run" && request\.method !== "POST"/)
+  assert.match(route, /isAllowedAiMethodPath\(request\.method, path\)/)
   assert.ok(
-    route.indexOf("orchestrator/techie/run") < route.indexOf("proxyAiRequest("),
+    route.indexOf("isAllowedAiMethodPath") < route.indexOf("await requireRole"),
+    "method guard must run before auth",
+  )
+  assert.ok(
+    route.indexOf("isAllowedAiMethodPath") < route.indexOf("proxyAiRequest("),
     "method guard must run before upstream proxying",
   )
 })
