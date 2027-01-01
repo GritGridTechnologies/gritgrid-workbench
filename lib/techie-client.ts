@@ -38,6 +38,7 @@ export type TechieFetch = (
     headers: Record<string, string>
     body: string
     cache: string
+    redirect: string
     signal: AbortSignal
   },
 ) => Promise<{ ok: boolean; status: number; headers?: { get: (name: string) => string | null }; json: () => Promise<unknown> }>
@@ -103,8 +104,23 @@ export async function submitTechieObjective(
       headers: { Accept: "application/json", "Content-Type": "application/json" },
       body: JSON.stringify(body),
       cache: "no-store",
+      // Never replay the submission body to a redirect target (an
+      // auth redirect must surface as a failure, not a followed
+      // 200 that could read as a result).
+      redirect: "error",
       signal: controller.signal,
     })
+    if (response.status === 304 || response.status === 204 || response.status === 205) {
+      // This client sends no conditional headers and Techie always
+      // returns a JSON result object: a no-content/not-modified
+      // reply to a submission is a contract violation whose outcome
+      // is unconfirmed, never a definite "nothing executed".
+      throw new TechieSubmitError(
+        "outcome_unconfirmed",
+        response.status,
+        "Techie outcome unconfirmed: the backend returned no result for this submission and may have received it. Do not resubmit; check Tasks/Approvals first.",
+      )
+    }
     const payload: unknown = await response.json().catch(() => null)
     if (!response.ok) {
       const detail =
