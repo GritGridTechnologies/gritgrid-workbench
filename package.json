@@ -2,6 +2,7 @@
   "name": "gritgrid-workbench",
   "version": "1.0.0",
   "private": true,
+  "packageManager": "npm@10.9.2",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -9,7 +10,13 @@
     "lint": "next lint",
     "test:auth": "node scripts/auth-smoke.mjs",
     "create-owner": "node scripts/create-owner.mjs",
-    "test:unit": "node --test tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts"
+    "test:unit": "node --test tests/package-manager.test.ts tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts tests/workbench-hardening.test.ts tests/auth-flow.test.ts tests/second-owner.test.ts tests/auth-gate.test.ts tests/email.test.ts tests/owner-provisioning.test.ts tests/auth-schema-migration.test.ts tests/owner-live-regressions.test.ts tests/techie-status.test.ts tests/techie-client.test.ts tests/techie-role-gating.test.ts tests/workflow-events.test.ts tests/orchestrator-catalog.test.ts tests/techie-run-status.test.ts tests/techie-approved-run.test.ts tests/livemap-playback-cursor.test.ts tests/dashboard-backend-contract.test.ts",
+    "test:e2e": "node --experimental-transform-types --test tests/e2e/auth-email.e2e.test.ts",
+    "seed-owners": "node scripts/seed-owners.mjs",
+    "db:migrate": "node scripts/migrate.mjs",
+    "db:migrate:check": "node scripts/migrate.mjs --check",
+    "db:migrate:rollback": "node scripts/migrate.mjs --rollback",
+    "audit": "npm audit --json --audit-level=high"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
@@ -34,11 +41,11 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.45.0",
-    "next": "15.5.24",
+    "next": "15.5.31",
     "next-themes": "^0.4.6",
-    "postcss": "^8.5.28",
-    "react": "19.1.1",
-    "react-dom": "19.1.1",
+    "postcss": "^8.5.35",
+    "react": "19.1.10",
+    "react-dom": "19.1.10",
     "recharts": "^3.10.1",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.6.0",
@@ -46,9 +53,15 @@
     "tailwindcss-animate": "^1.0.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "typescript": "^5"
+  },
+  "overrides": {
+    "next": {
+      "postcss": "$postcss"
+    }
   }
 }
