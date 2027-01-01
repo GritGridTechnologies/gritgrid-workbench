@@ -39,12 +39,14 @@ addresses, a fake Resend key that is never sent anywhere, a
 
 ## Journeys covered (8 tests)
 
-1. **Seeded-owner provisioning** — insert-only plan preserves a
-   pre-existing owner (credential byte-identical, rerun is a no-op);
-   new owner is created `OWNER`/`Active` with `must_change_password`.
-   Drives the exported `scripts/owner-provisioning.mjs` helpers and the
-   identical `INSERT ... ON CONFLICT DO NOTHING` the seed CLI runs
-   (the CLI itself is a top-level script and is not imported).
+1. **Seeded-owner provisioning** — the initial equal-owner pair is
+   created atomically by the production bootstrap insert from a
+   zero-owner, zero-history state, both `OWNER`/`Active` with
+   `must_change_password`; a further seed mint then refuses
+   (bootstrap expired) and a rerun plan is a no-op. Drives the
+   exported `scripts/owner-provisioning.mjs` helpers and the
+   identical production SQL the seed CLI runs (the CLI itself is a
+   top-level script and is not imported).
 2. **Sign-up** — creates a `Pending` EMPLOYEE, emails the owner signed
    approve/reject links, pending login fails generically, duplicate
    sign-up creates no second row and sends no second owner email.

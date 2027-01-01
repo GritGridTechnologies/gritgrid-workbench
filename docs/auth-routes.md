@@ -15,7 +15,7 @@ GPT re-review, migration, seed, Resend domain + email e2e, owner retest).
 | Forced first-login password change | `/login` reset step, `POST /api/auth/change-password` with `purpose: FORCED_FIRST_LOGIN` | Yes (purpose persisted, migration 0002; only after temp password + OTP, re-checked at consumption) | No | No |
 | Forgot password request | `/forgot-password`, `POST /api/auth/forgot-password` | Yes (2026-12-22 owner-test fix; generic anti-enumeration response, rate-limited) | No | No |
 | Reset password (emailed single-use link, fragment token) | `/reset-password`, `POST /api/auth/change-password` with `purpose: FORGOT_PASSWORD` | Yes (same fix; cross-purpose tokens rejected; sessions invalidated on reset) | No | No |
-| Owner bootstrap/recovery | `scripts/seed-owners.mjs` (insert-only, env-only emails, distinct generated temporary passwords, forced change after OTP); recovery = forgot-password email link for Active owners, else owner-run seed/DB procedure | Yes | No (seed not run) | No |
+| Owner bootstrap/recovery | `scripts/seed-owners.mjs` (initial pair only, atomic, insert-only, env-only emails, distinct generated temporary passwords, forced change after OTP; bootstrap authority expires once any OWNER row or governance history exists); later owners only via governance promotion; recovery = forgot-password email link for Active owners | Yes | No (seed not run) | No |
 
 Account lifecycle (owner-confirmed 2026-12-22): sign-up with user-chosen
 password (hashed at creation) creates an Unverified account -> single-use
@@ -67,11 +67,14 @@ storage; reset tokens travel in the URL fragment and are single-use,
 2. Apply auth migrations (`npm run db:migrate`, schema v5 incl.
    0004 governance + 0005 decision-audit/outbox) to the
    production Neon database.
-3. Provision the first owner account owner-side
-   (`scripts/seed-owners.mjs` with `OWNER_SEED_EMAILS` in an
-   owner-controlled terminal; temporary password shown once there, then
-   forced set-permanent-password after emailed OTP at first login), or
-   confirm an existing Active owner row.
+3. Provision the initial owner pair owner-side in one run
+   (`scripts/seed-owners.mjs` with both emails in `OWNER_SEED_EMAILS`
+   in an owner-controlled terminal; temporary passwords shown once
+   there, then forced set-permanent-password after emailed OTP at
+   first login). Bootstrap expires once any OWNER row or governance
+   history exists, so if an owner already exists the second owner
+   must instead sign up, be approved, and be promoted through the
+   governance flow (24h cooling-off, audit, notify).
 4. Merge/deploy gate: this stack is draft; production deploy needs the
    usual exact-head review + CI + owner approval. Until then the live
    site does not have this gate or the PR #12+ auth flows.
@@ -92,7 +95,13 @@ Step-up attempts are capped per actor (20/15 min, both owners
 identically), >72-byte input is refused, failures are logged with
 actor+action context, and hitting the cap notifies every owner.
 `scripts/create-owner.mjs` is first-owner-only with password policy
-and forced rotation; second owners use seed-owners or governance.
+and forced rotation. Bootstrap authority (seed-owners initial pair
+and create-owner alike) expires permanently once any OWNER row of
+any status or any owner-change/audit history exists, with cap-2
+counting pending/in-flight promotion reservations, so no operator
+script can mint a second or replacement owner outside governance
+(initiate, 24h cooling-off, execute, durable audit, notify owners;
+demotion additionally countersigned).
 Non-secret notification mail uses the durable outbox with a leased,
 attempt-capped retry (`retryNotificationOutbox`, invoked
 opportunistically on the owner governance read; a dedicated
