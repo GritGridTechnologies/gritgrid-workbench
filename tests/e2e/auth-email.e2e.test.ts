@@ -37,7 +37,6 @@ register("./module-hooks.mjs", import.meta.url)
 process.env.DATABASE_URL = "postgres://disposable.invalid/workbench_e2e"
 process.env.RESEND_API_KEY = "re_test_fake_key_not_a_credential"
 process.env.WORKBENCH_EMAIL_FROM = "GritGrid Workbench <no-reply@example.test>"
-process.env.WORKBENCH_OWNER_EMAIL = "owner@example.test"
 process.env.WORKBENCH_AUTH_SECRET = "e2e-test-secret-at-least-32-characters-long"
 process.env.WORKBENCH_BASE_URL = "https://workbench.example.test"
 
@@ -65,13 +64,20 @@ function otpFromEmail(to: string): string {
   assert.ok(match, `OTP email to ${to} must contain a 6-digit code`)
   return match[1]
 }
-function approvalTokensFromEmail(): { approve: string; reject: string } {
-  const mail = lastEmailTo("owner@example.test")
-  assert.ok(mail, "owner approval-request email must be captured")
-  const approve = mail.text.match(/Approve: \S+\/approve\?token=(\S+)/)?.[1]
-  const reject = mail.text.match(/Reject: \S+\/approve\?token=(\S+)/)?.[1]
-  assert.ok(approve && reject, "approval email must carry approve and reject links")
-  return { approve, reject }
+function approvalMailIsQueueOnly() {
+  // Bearer links retired: every Active OWNER row is notified with a
+  // queue link only, carrying no decision authority.
+  for (const owner of ["existing-owner@example.test", "seeded-owner@example.test"]) {
+    const mail = lastEmailTo(owner)
+    assert.ok(mail, `approval-request email to ${owner} must be captured`)
+    assert.match(mail.text, /pending-approvals queue/)
+    assert.doesNotMatch(mail.text, /approve\?token=/)
+  }
+}
+async function existingOwnerActor() {
+  const row = await userRow("existing-owner@example.test")
+  return { id: row.id, name: "Existing Owner", email: "existing-owner@example.test",
+    role: "OWNER" as const, status: "Active" as const }
 }
 async function userRow(email: string) {
   const { rows } = await db.query(
@@ -84,7 +90,7 @@ async function userRow(email: string) {
 before(async () => {
   db = new PGlite()
   ;(globalThis as any).__e2eDb = db
-  for (const name of ["0001_auth_schema", "0002_password_reset_purpose", "0003_signup_email_verification", "0004_owner_promotion_audit"]) {
+  for (const name of ["0001_auth_schema", "0002_password_reset_purpose", "0003_signup_email_verification", "0004_owner_promotion_audit", "0005_decision_audit_outbox"]) {
     await db.exec(
       readFileSync(new URL(`../../db/migrations/${name}.sql`, import.meta.url), "utf8"),
     )
@@ -148,14 +154,14 @@ test("seeded owner: insert-only provisioning preserves existing owner, new owner
 
 test("sign-up: chosen password hashed, Unverified, OTP verify -> Pending, owner notified only then", async () => {
   cookieJar.clear()
-  const ownerBefore = emailsTo("owner@example.test").length
+  const ownerBefore = emailsTo("existing-owner@example.test").length
   const { challenge } = await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
   let row = await userRow("employee@example.test")
   assert.equal(row.status, "Unverified")
   assert.equal(row.role, "EMPLOYEE")
   assert.notEqual(row.password_hash, "employee-password-1")
   assert.equal(await bcrypt.compare("employee-password-1", row.password_hash), true)
-  assert.equal(emailsTo("owner@example.test").length, ownerBefore, "owner not notified before email verification")
+  assert.equal(emailsTo("existing-owner@example.test").length, ownerBefore, "owner not notified before email verification")
   assert.match(lastEmailTo("employee@example.test")!.subject, /verify/i)
   // No login/session/protected access while unverified; not in approval queue.
   await assert.rejects(auth.beginLogin("employee@example.test", "employee-password-1"), /Invalid email or password/)
@@ -174,29 +180,44 @@ test("sign-up: chosen password hashed, Unverified, OTP verify -> Pending, owner 
   assert.equal(cookieJar.has("gg_session"), false, "no session issued at verification")
   assert.equal(await auth.getSession(), null)
   await assert.rejects(auth.verifySignupOtp(challenge, code), /Invalid or expired code/, "OTP single-use")
-  const mail = lastEmailTo("owner@example.test")
+  const mail = lastEmailTo("existing-owner@example.test")
   assert.match(mail!.subject, /approval request/i)
-  approvalTokensFromEmail()
+  approvalMailIsQueueOnly()
   // Pending still cannot log in; duplicate sign-up generic, no second owner email.
   await assert.rejects(auth.beginLogin("employee@example.test", "employee-password-1"), /Invalid email or password/)
-  const beforeCount = emailsTo("owner@example.test").length
+  const beforeCount = emailsTo("existing-owner@example.test").length
   const dup = await auth.signUp("New Employee", "employee@example.test", "employee-password-1")
   assert.ok(dup.challenge)
-  assert.equal(emailsTo("owner@example.test").length, beforeCount)
+  assert.equal(emailsTo("existing-owner@example.test").length, beforeCount)
   const { rows } = await db.query(
     "SELECT count(*)::int AS n FROM workbench_users WHERE email = 'employee@example.test'",
   )
   assert.equal((rows[0] as any).n, 1)
 })
 
-test("owner approval via signed link activates account, sends acceptance, links are single-use", async () => {
-  const { approve, reject } = approvalTokensFromEmail()
-  const result = await auth.decideByToken(approve)
+test("owner approval via queue + step-up activates account; bearer links retired", async () => {
+  await assert.rejects(auth.decideByToken("legacy-token"), /Approval links are retired/)
+  const actor = await existingOwnerActor()
+  const target = await userRow("employee@example.test")
+  // Wrong step-up password decides nothing.
+  await assert.rejects(
+    auth.decidePendingUser(actor, target.id, "approve", "wrong-password-1"),
+    /Step-up/)
+  assert.equal((await userRow("employee@example.test")).status, "Pending")
+  const result = await auth.decidePendingUser(
+    actor, target.id, "approve", "existing-owner-password-1")
   assert.equal(result.status, "Active")
   assert.equal(result.emailSent, true)
   assert.match(lastEmailTo("employee@example.test")!.subject, /approved/i)
-  await assert.rejects(auth.decideByToken(approve), /already used or expired/)
-  await assert.rejects(auth.decideByToken(reject), /already used or expired/)
+  // Repeat decision fails closed and is audited as a denial.
+  await assert.rejects(
+    auth.decidePendingUser(actor, target.id, "reject", "existing-owner-password-1"),
+    /already decided/)
+  const { rows } = await db.query(
+    "SELECT action FROM workbench_owner_audit WHERE target_id = $1 ORDER BY created_at, id",
+    [target.id])
+  assert.deepEqual(rows.map((r: any) => r.action),
+    ["signup-approved", "signup-decision-denied"])
   assert.equal((await userRow("employee@example.test")).status, "Active")
 })
 
@@ -218,11 +239,13 @@ test("approved user logs in with password + emailed OTP; wrong/replayed codes fa
   await assert.rejects(auth.verifyOtpAndLogin(challenge, code), /Invalid or expired code/)
 })
 
-test("rejection journey: signed reject link rejects, sends rejection email, login stays generic", async () => {
+test("rejection journey: queue reject with step-up rejects, sends rejection email, login stays generic", async () => {
   const rej = await auth.signUp("Rejected Person", "rejected@example.test", "rejected-password-1")
   await auth.verifySignupOtp(rej.challenge, otpFromEmail("rejected@example.test"))
-  const { reject } = approvalTokensFromEmail()
-  const result = await auth.decideByToken(reject)
+  approvalMailIsQueueOnly()
+  const result = await auth.decidePendingUser(
+    await existingOwnerActor(), (await userRow("rejected@example.test")).id,
+    "reject", "existing-owner-password-1")
   assert.equal(result.status, "Rejected")
   assert.match(lastEmailTo("rejected@example.test")!.text, /not approved/i)
   await assert.rejects(

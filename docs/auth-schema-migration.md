@@ -10,6 +10,7 @@ and not the seed scripts.
 | `db/migrations/0001_auth_schema.sql` | Authoritative schema definition, version 1 |
 | `db/migrations/0002_password_reset_purpose, 0003_signup_email_verification.sql` | `workbench_password_resets.purpose` discriminator (`FORCED_FIRST_LOGIN` / `FORGOT_PASSWORD`), version 2 |
 | `db/migrations/0004_owner_promotion_audit.sql` | Option C equal-owner governance: owner-change requests + append-only owner audit, version 4 (draft in PR; apply is a separate owner-approved operation) |
+| `db/migrations/0005_decision_audit_outbox.sql` | Actor-named signup-decision + governance-denial audit actions, durable non-secret notification outbox, version 5 (draft in PR #77 successor; apply is a separate owner-approved operation; no outbox retry worker yet) |
 | `db/auth-schema.json` | Shared manifest: expected version + required tables/columns (read by app and scripts) |
 | `scripts/migrate.mjs` | Explicit runner: preflight, transactional apply, verify, guarded rollback |
 | `workbench_schema_migrations` | Ledger table recording applied version + file checksum |
