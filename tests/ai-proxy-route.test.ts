@@ -1047,21 +1047,29 @@ test("client abort pin: pre-send definite, post-send mutation outcome-unknown", 
   }
 })
 
-test("mutation latch: double dispatch blocked, outcome-unknown held until reconcile", () => {
+test("mutation latch: double dispatch blocked, outcome-unknown held until reconcile", async () => {
   const latch = new MutationLatch()
-  assert.equal(latch.tryAcquire(), true)
-  assert.equal(latch.tryAcquire(), false) // double-click, same tick
-  latch.reconcile() // refresh racing a dispatch must not unlock it
-  assert.equal(latch.tryAcquire(), false)
-  latch.settleDefinite()
-  assert.equal(latch.tryAcquire(), true)
-  latch.settleOutcomeUnknown()
+  const token = latch.acquire()
+  assert.ok(token)
+  assert.equal(latch.acquire(), null) // double-click, same tick
+  // Tokenless/foreign settle cannot release a live dispatch, and
+  // there is no public reconcile() to unlock it either.
+  assert.equal(latch.settleDefinite(), false)
+  assert.equal(latch.settleOutcomeUnknown({ generation: token.generation }), false)
+  assert.equal(latch.inFlight, true)
+  assert.equal(latch.acquire(), null)
+  assert.equal(latch.settleDefinite(token), true)
+  const second = latch.acquire()
+  assert.ok(second)
+  assert.equal(latch.settleOutcomeUnknown(second), true)
   assert.equal(latch.blocked, true)
-  assert.equal(latch.tryAcquire(), false) // no blind retry
-  latch.reconcile() // explicit operator reconcile after refresh
+  assert.equal(latch.acquire(), null) // no blind retry
+  // Only generation-bound refresh evidence clears the unknown hold.
+  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
   assert.equal(latch.blocked, false)
-  assert.equal(latch.tryAcquire(), true)
-  latch.settleDefinite()
+  const third = latch.acquire()
+  assert.ok(third)
+  assert.equal(latch.settleDefinite(third), true)
 })
 
 test("techie client: redirect rejected, 304/204/205 outcome unconfirmed", async () => {
@@ -1095,8 +1103,9 @@ test("techie client: redirect rejected, 304/204/205 outcome unconfirmed", async 
 
 test("latch reconcile: clears only after successful refresh, held during it", async () => {
   const latch = new MutationLatch()
-  assert.equal(latch.tryAcquire(), true)
-  latch.settleOutcomeUnknown()
+  const token = latch.acquire()
+  assert.ok(token)
+  assert.equal(latch.settleOutcomeUnknown(token), true)
   // Failed refresh keeps the latch.
   assert.equal(await reconcileAfterRefresh(latch, async () => false), false)
   assert.equal(latch.outcomeUnknown, true)
@@ -1105,21 +1114,22 @@ test("latch reconcile: clears only after successful refresh, held during it", as
   assert.equal(latch.outcomeUnknown, true)
   // Partial refresh (resolves false) keeps the latch; dispatch
   // attempted while the refresh is in flight is still refused.
-  let dispatchDuringRefresh: boolean | undefined
+  let dispatchDuringRefresh: unknown = "unset"
   assert.equal(await reconcileAfterRefresh(latch, async () => {
-    dispatchDuringRefresh = latch.tryAcquire()
+    dispatchDuringRefresh = latch.acquire()
     return false
   }), false)
-  assert.equal(dispatchDuringRefresh, false)
+  assert.equal(dispatchDuringRefresh, null)
   assert.equal(latch.outcomeUnknown, true)
   // Successful reconciliation clears it; dispatch resumes.
   assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
   assert.equal(latch.blocked, false)
-  assert.equal(latch.tryAcquire(), true)
-  // Reconcile during a dispatch is a no-op and never unlocks it.
+  const reacquired = latch.acquire()
+  assert.ok(reacquired)
+  // Reconcile during a dispatch never unlocks it.
   assert.equal(await reconcileAfterRefresh(latch, async () => true), false)
   assert.equal(latch.inFlight, true)
-  latch.settleDefinite()
+  assert.equal(latch.settleDefinite(reacquired), true)
 })
 
 test("latch dispatch: action runs once, outcome-unknown blocks redispatch", async () => {
