@@ -3,7 +3,33 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { resourceCopy, dashboardMetric, deriveBackendStatus } from "../lib/workbench-ui-state.ts"
 import { forgotPasswordEligible, passwordResetRejection, PASSWORD_MIN_LENGTH } from "../lib/auth-flow.ts"
-import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, MutationResolvedOutcomeUnknownError, MutationActionTimeoutError, DEFAULT_RECONCILE_TIMEOUT_MS, pendingMutationPrincipalId, dispatchBusyMutation, dispatchWithLatch, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefresh, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch } from "../lib/mutation-latch.ts"
+import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, MutationResolvedOutcomeUnknownError, MutationActionTimeoutError, DEFAULT_RECONCILE_TIMEOUT_MS, pendingMutationPrincipalId, dispatchBusyMutation as dispatchBusyMutationRaw, dispatchWithLatch as dispatchWithLatchRaw, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefresh as reconcileAfterRefreshRaw, reconcileAfterRefreshDetailed as reconcileAfterRefreshDetailedRaw, reconcileWithEvidenceDetailed as reconcileWithEvidenceDetailedRaw, sharedMutationLatch, subscribeMutationLatch } from "../lib/mutation-latch.ts"
+// F1: principalId is required at dispatch; existing cases run as one
+// test principal unless they specify another. Raw seams used below
+// for the absent-principal rejection cases.
+const TEST_PRINCIPAL = "USR-test-principal"
+const dispatchBusyMutation = (options: any) =>
+  dispatchBusyMutationRaw({ principalId: TEST_PRINCIPAL, ...options,
+    ...(options?.principalId === undefined ? { principalId: TEST_PRINCIPAL } : {}) })
+const dispatchWithLatch = (latch: any, action: any, classifier: any, options?: any) =>
+  dispatchWithLatchRaw(latch, action, classifier,
+    { principalId: TEST_PRINCIPAL, ...options,
+      ...(options?.principalId === undefined ? { principalId: TEST_PRINCIPAL } : {}) })
+const withPrincipal = (options?: any) => {
+  if (!options) return { principalId: TEST_PRINCIPAL }
+  // Proxy, not spread: option getters must run inside the seam.
+  return new Proxy(options, {
+    get: (target, prop, receiver) =>
+      prop === "principalId" && target.principalId === undefined
+        ? TEST_PRINCIPAL : Reflect.get(target, prop, receiver),
+  })
+}
+const reconcileAfterRefresh = (latch: any, refresh: any, options?: any) =>
+  reconcileAfterRefreshRaw(latch, refresh, withPrincipal(options))
+const reconcileAfterRefreshDetailed = (latch: any, refresh: any, options?: any) =>
+  reconcileAfterRefreshDetailedRaw(latch, refresh, withPrincipal(options))
+const reconcileWithEvidenceDetailed = (latch: any, intent: any, refresh: any, options?: any) =>
+  reconcileWithEvidenceDetailedRaw(latch, intent, refresh, withPrincipal(options))
 
 // Owner live test 2026-12-22: 38 tasks loaded, refresh failed, retry loaded.
 test("tasks: 38-row success -> failed refresh preserves -> retry clears stale", () => {
@@ -460,7 +486,7 @@ test("dispatch seam: tokenless settle/reconcile reentrancy cannot release or era
 test("reconcile: strict true, generation-bound, typed not-run", async () => {
   for (const evidence of ["false", 1, new Boolean(false), "true", {}]) {
     const latch = new MutationLatch()
-    const token = latch.acquire(); assert.ok(token)
+    const token = latch.acquire(TEST_PRINCIPAL); assert.ok(token)
     latch.settleOutcomeUnknown(token)
     assert.equal(
       await reconcileAfterRefresh(latch, async () => evidence as boolean),
@@ -479,7 +505,7 @@ test("reconcile: strict true, generation-bound, typed not-run", async () => {
   // settle a newer unknown underneath it. The gated refresh then
   // reconciles its own epoch; no stale vouch is possible.
   const latch = new MutationLatch()
-  const first = latch.acquire(); assert.ok(first)
+  const first = latch.acquire(TEST_PRINCIPAL); assert.ok(first)
   latch.settleOutcomeUnknown(first)
   let releaseStale!: (value: boolean) => void
   const staleGate = new Promise<boolean>((resolve) => { releaseStale = resolve })
@@ -521,7 +547,7 @@ test("reconcile: strict true, generation-bound, typed not-run", async () => {
 
   // In-flight: typed not-run, operator refresh never invoked.
   const latch3 = new MutationLatch()
-  const held = latch3.acquire(); assert.ok(held)
+  const held = latch3.acquire(TEST_PRINCIPAL); assert.ok(held)
   let refreshCalls = 0
   assert.deepEqual(await reconcileAfterRefreshDetailed(latch3, async () => {
     refreshCalls += 1
@@ -534,7 +560,7 @@ test("reconcile: strict true, generation-bound, typed not-run", async () => {
   // Hung reconcile refresh with a deadline: typed timeout, latch
   // held, late true clears nothing.
   const latch4 = new MutationLatch()
-  const token4 = latch4.acquire(); assert.ok(token4)
+  const token4 = latch4.acquire(TEST_PRINCIPAL); assert.ok(token4)
   latch4.settleOutcomeUnknown(token4)
   let releaseHung!: (value: boolean) => void
   const hungGate = new Promise<boolean>((resolve) => { releaseHung = resolve })
@@ -860,7 +886,7 @@ test("latch subscription: sync transitions, unsubscribe, throwing listener, reen
       action: async () => { innerCalls += 1; return "inner" },
       isOutcomeUnknown: () => true,
     }).then((r) => { if (!r.dispatched) refusals.push(r.reason) })
-    assert.equal(latch2.acquire(), null)
+    assert.equal(latch2.acquire(TEST_PRINCIPAL), null)
   })
   assert.deepEqual(await dispatchBusyMutation({
     latch: latch2, id: "outer", ui: fakeDashboardUi(),
@@ -1107,7 +1133,7 @@ test("reconcile evidence bypasses: generic/evidence paths enforce pending intent
   // (b) Evidence reconcile on an unknown with NO pending intent:
   // arbitrary intent/evidence refused, fetch not run.
   const noPending = new MutationLatch()
-  const token = noPending.acquire(); assert.ok(token)
+  const token = noPending.acquire(TEST_PRINCIPAL); assert.ok(token)
   noPending.settleOutcomeUnknown(token)
   let fetches = 0
   assert.deepEqual(await reconcileWithEvidenceDetailed(noPending, intent, async () => {
@@ -1163,7 +1189,7 @@ test("reconcile evidence bypasses: generic/evidence paths enforce pending intent
 // only for its own epoch.
 test("reconcile N1: refresh callback nested reconcile/dispatch refused", async () => {
   const latch = new MutationLatch()
-  const token = latch.acquire(); assert.ok(token)
+  const token = latch.acquire(TEST_PRINCIPAL); assert.ok(token)
   latch.settleOutcomeUnknown(token)
   let nestedReconcile: unknown = null
   let nestedDispatch: unknown = null
@@ -1287,13 +1313,13 @@ test("latch P3: duplicate listener, intent getter, hostile thenable", async () =
   const unsubFirst = subscribeMutationLatch(latch, listener)
   const unsubSecond = subscribeMutationLatch(latch, listener)
   assert.equal(deliveries, 2)
-  const token = latch.acquire(); assert.ok(token)
+  const token = latch.acquire(TEST_PRINCIPAL); assert.ok(token)
   assert.equal(deliveries, 4)
   unsubFirst()
   latch.settleDefinite(token)
   assert.equal(deliveries, 5)
   unsubSecond()
-  const token2 = latch.acquire(); assert.ok(token2)
+  const token2 = latch.acquire(TEST_PRINCIPAL); assert.ok(token2)
   assert.equal(deliveries, 5)
   latch.settleDefinite(token2)
 
@@ -1451,7 +1477,7 @@ test("#60 carry: reconcile options getter cannot create/clear an epoch", async (
     get timeoutMs() {
       // On #60 this ran before seam protection: acquire + settle
       // unknown, then the generic refresh cleared that epoch.
-      getterToken = latch.acquire()
+      getterToken = latch.acquire(TEST_PRINCIPAL)
       if (getterToken) latch.settleOutcomeUnknown(getterToken as never)
       return 1_000
     },
@@ -1494,7 +1520,7 @@ test("#60 carry: reconcile options getter cannot create/clear an epoch", async (
 test("#60 carry: hung reconcile refresh bounded by default deadline", async () => {
   assert.equal(DEFAULT_RECONCILE_TIMEOUT_MS, 30_000)
   const latch = new MutationLatch()
-  const token = latch.acquire(); assert.ok(token)
+  const token = latch.acquire(TEST_PRINCIPAL); assert.ok(token)
   latch.settleOutcomeUnknown(token)
   mock.timers.enable({ apis: ["setTimeout"] })
   try {
@@ -1729,4 +1755,18 @@ test("#62 zombie: late callbacks cannot settle/dispatch over a newer epoch", asy
   }
   assert.equal(latch.blocked, false)
   unsubscribe()
+})
+
+test("F1: dispatch without principalId is definite not-sent on both seams", async () => {
+  let calls = 0
+  const latch = new MutationLatch()
+  await assert.rejects(
+    dispatchWithLatchRaw(latch, async () => { calls += 1 }, () => true, {} as any),
+    MutationDispatchSetupError)
+  await assert.rejects(
+    dispatchBusyMutationRaw({ latch, id: "x", action: async () => { calls += 1 },
+      isOutcomeUnknown: () => true } as any),
+    MutationDispatchSetupError)
+  assert.equal(calls, 0)
+  assert.equal(mutationLatchSnapshot(latch).blocked, false)
 })
