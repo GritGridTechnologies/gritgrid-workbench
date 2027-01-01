@@ -1149,8 +1149,8 @@ test("P3 proxy: pre-try throws (equal tokens, invalid Headers) unlink caller + c
     const signal = controller.signal
     const add = signal.addEventListener.bind(signal)
     const remove = signal.removeEventListener.bind(signal)
-    signal.addEventListener = ((...args: never[]) => { added += 1; return add(...args) }) as typeof signal.addEventListener
-    signal.removeEventListener = ((...args: never[]) => { removed += 1; return remove(...args) }) as typeof signal.removeEventListener
+    signal.addEventListener = ((...args: Parameters<typeof signal.addEventListener>) => { added += 1; return add(...args) }) as typeof signal.addEventListener
+    signal.removeEventListener = ((...args: Parameters<typeof signal.removeEventListener>) => { removed += 1; return remove(...args) }) as typeof signal.removeEventListener
     return { signal, counts: () => ({ added, removed }) }
   }
   try {
