@@ -13,8 +13,8 @@ import {
   isSafeProxySegment,
   mutationContentTypeAllowed,
   mutationOriginAllowed,
-  PROXY_BODY_MAX_BYTES,
   proxyContentLengthTooLarge,
+  readBoundedProxyBody,
   proxyAuthRoles,
   proxyUpstreamTimeoutMs,
   selectBackendTokenKind,
@@ -91,7 +91,7 @@ async function handle(
       }
       return NextResponse.json(
         { detail: "Authentication service is unavailable" },
-        { status: 503, headers: noStore },
+        { status: 503, headers: { ...noStore, "X-Workbench-Pre-Forward": "auth-unavailable" } },
       )
     }
   }
@@ -108,36 +108,29 @@ async function handle(
     }
     let body: string | undefined
     if (request.method !== "GET") {
-      if (request.body) {
-        const reader = request.body.getReader()
-        const chunks: Uint8Array[] = []
-        let total = 0
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          total += value.byteLength
-          if (total > PROXY_BODY_MAX_BYTES) {
-            await reader.cancel().catch(() => undefined)
-            return NextResponse.json(
-              { detail: "Request body is too large" },
-              { status: 413, headers: noStore },
-            )
-          }
-          chunks.push(value)
-        }
-        const merged = new Uint8Array(total)
-        let offset = 0
-        for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
-        body = new TextDecoder().decode(merged)
-      } else {
-        body = await request.text()
-        if (new TextEncoder().encode(body).byteLength > PROXY_BODY_MAX_BYTES) {
+      // Byte cap + overall deadline + bounded cancel, pre-forward
+      // (Astra 8275897925): a slow-drip body cannot hold the handler,
+      // and a null body is empty — no unbounded text fallback.
+      const read = await readBoundedProxyBody(request.body)
+      if (!read.ok) {
+        if (read.reason === "timeout") {
           return NextResponse.json(
-            { detail: "Request body is too large" },
-            { status: 413, headers: noStore },
+            { detail: "Request body timed out before forwarding" },
+            { status: 408, headers: { ...noStore, "X-Workbench-Pre-Forward": "body-timeout" } },
           )
         }
+        if (read.reason === "too-large") {
+          return NextResponse.json(
+            { detail: "Request body is too large" },
+            { status: 413, headers: { ...noStore, "X-Workbench-Pre-Forward": "body-too-large" } },
+          )
+        }
+        return NextResponse.json(
+          { detail: "Request body could not be read" },
+          { status: 400, headers: { ...noStore, "X-Workbench-Pre-Forward": "body-unreadable" } },
+        )
       }
+      body = read.body || undefined
     }
     const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`
     const response = await proxyAiRequest(
@@ -153,6 +146,25 @@ async function handle(
       status: response.status, ms: Date.now() - startedAt,
     }))
     const payload = await response.text()
+    if (response.status === 204 || response.status === 205) {
+      // Definitive no-content: a body (even "") with 204/205 throws in
+      // the Response constructor; preserve the status with null body.
+      return new NextResponse(null, {
+        status: response.status,
+        headers: { ...noStore, "X-Request-Id": requestId },
+      })
+    }
+    if (isMutationMethod(request.method) && response.status >= 500) {
+      // Any post-forward mutation 5xx is outcome-unknown regardless of
+      // upstream detail (Astra 8275897925 P1): the backend may have
+      // persisted before failing, so its detail must never invite a
+      // duplicate retry. Pre-forward config failures never reach here
+      // (BackendConfigError below, explicitly marked pre-forward).
+      return NextResponse.json(
+        { detail: "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly" },
+        { status: 504, headers: noStore },
+      )
+    }
     if (response.status >= 300 && response.status < 400) {
       // Redirects are never followed or copied (no Location/Set-Cookie);
       // a redirected mutation is an unknown outcome.
@@ -177,6 +189,24 @@ async function handle(
             { detail: "AI Workforce backend is unavailable" },
             { status: 502, headers: noStore },
           )
+    }
+    if (response.status >= 200 && response.status < 300) {
+      // Invalid/empty/null JSON on a 2xx is not a typed success
+      // (204/205 handled above): mutation -> outcome-unknown (may be
+      // persisted), read -> unavailable.
+      let parsed: unknown
+      try { parsed = JSON.parse(payload) } catch { parsed = null }
+      if (parsed === null) {
+        return isMutationMethod(request.method)
+          ? NextResponse.json(
+              { detail: "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly" },
+              { status: 504, headers: noStore },
+            )
+          : NextResponse.json(
+              { detail: "AI Workforce backend is unavailable" },
+              { status: 502, headers: noStore },
+            )
+      }
     }
     if (response.status === 401) {
       return NextResponse.json(
@@ -217,7 +247,12 @@ async function handle(
     // Fail closed with a precise, value-free diagnostic. In particular a
     // missing approver token never forwards and never falls back.
     if (error instanceof BackendConfigError) {
-      return NextResponse.json({ detail: error.message }, { status: 503, headers: noStore })
+      // Pre-forward: never sent upstream, so the browser must keep this
+      // config diagnostic instead of synthesising outcome-unknown.
+      return NextResponse.json(
+        { detail: error.message },
+        { status: 503, headers: { ...noStore, "X-Workbench-Pre-Forward": "backend-config" } },
+      )
     }
     if (error instanceof BackendOutcomeUnknownError) {
       return NextResponse.json({ detail: error.message }, { status: 504, headers: noStore })

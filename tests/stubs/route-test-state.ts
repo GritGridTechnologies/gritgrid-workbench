@@ -5,6 +5,7 @@ export interface RouteTestState {
   sessionRole: WorkbenchRole | null
   upstreamCalls: Array<{ path: string; method: string; tokenKind: string; timeoutMs?: number }>
   upstreamInits: Array<{ keys: string[]; headers: unknown }>
+  upstreamBodies: Array<string | undefined>
   upstreamStatus: number
   upstreamBody?: string
   upstreamHeaders?: Record<string, string>
@@ -15,6 +16,6 @@ const KEY = "__aiProxyRouteTestState"
 
 export function routeTestState(): RouteTestState {
   const holder = globalThis as unknown as Record<string, RouteTestState | undefined>
-  holder[KEY] ??= { sessionRole: null, upstreamCalls: [], upstreamInits: [], upstreamStatus: 200 }
+  holder[KEY] ??= { sessionRole: null, upstreamCalls: [], upstreamInits: [], upstreamBodies: [], upstreamStatus: 200 }
   return holder[KEY]
 }

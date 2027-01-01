@@ -27,6 +27,17 @@ the contract:
   Tokenless local development is allowed. Public `GET /health` is exempt
   and carries no credential; a health body reporting `status: degraded`
   or `database: not_configured` is shown as degraded, not healthy.
+- Any post-forward mutation 5xx (whatever its detail), ambiguous
+  timeout/network failure, or invalid/empty/null JSON 2xx is reported as
+  outcome-unknown — check persisted state, do not resubmit blindly.
+  Definitive 204/205 no-content responses succeed without a body.
+  Pre-forward configuration failures (missing/equal tokens, invalid or
+  non-HTTPS-public `GRITGRID_AI_API_URL` in production) stay named 503
+  config diagnostics and are never forwarded. The production URL guard
+  is a literal-host check (single-label/reserved/private/embedded-IP
+  hosts rejected); it cannot detect a public DNS name that resolves or
+  rebinds to a private address — the configured origin remains
+  operator-controlled.
 - An upstream 403 on an approval decision returns a 502 backend-auth
   diagnostic naming `GRITGRID_AI_APPROVER_TOKEN` / `API_PRINCIPAL_TOKENS`;
   a backend 503 principal/auth configuration error is reported as a

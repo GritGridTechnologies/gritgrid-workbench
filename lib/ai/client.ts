@@ -21,6 +21,7 @@ import type {
 
 import {
   backendBaseUrlAllowedForEnv,
+  cancelBounded,
   normalizeBackendBaseUrl,
   PROXY_MUTATION_RESPONSE_MAX_BYTES,
   PROXY_READ_RESPONSE_MAX_BYTES,
@@ -97,16 +98,40 @@ async function request<T>(
       redirect: "error",
       signal: controller.signal,
     })
+    const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
+    if (response.status === 204 || response.status === 205) {
+      // Definitive no-content success: never parse a body, never throw,
+      // and never hand callers a typed null. Callers refresh state.
+      return {} as T
+    }
     const payload = await response.json().catch(() => null)
     if (!response.ok) {
-      const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
+      // Any post-forward mutation 5xx is outcome-unknown regardless of
+      // an upstream detail (incl. empty detail): the backend may have
+      // persisted before failing (Astra 8275897925 P1). The one
+      // exception is an explicitly pre-forward proxy failure (config
+      // 503 etc.), which was never forwarded and keeps its diagnostic.
+      const preForward = response.headers.get("X-Workbench-Pre-Forward") !== null
       const detail =
-        payload && typeof payload === "object" && "detail" in payload
-          ? String(payload.detail)
-          : mutation && response.status >= 500
-            ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
-            : `AI backend returned ${response.status}`
+        mutation && response.status >= 500 && !preForward
+          ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+          : payload && typeof payload === "object" && "detail" in payload && String(payload.detail).trim() !== ""
+            ? String(payload.detail)
+            : mutation && response.status >= 500
+              ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+              : `AI backend returned ${response.status}`
       throw new AiApiError(detail, response.status)
+    }
+    if (payload === null) {
+      // Invalid/empty/null JSON on a 2xx is not a typed success: a
+      // mutation may already be persisted, so it is outcome-unknown;
+      // a read is simply unavailable. (204/205 handled above.)
+      throw new AiApiError(
+        mutation
+          ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+          : "AI Workforce backend is unavailable",
+        mutation ? 504 : 502,
+      )
     }
     return payload as T
   } catch (error) {
@@ -292,6 +317,7 @@ export async function proxyAiRequest(
       : PROXY_READ_RESPONSE_MAX_BYTES
     const declared = Number(response.headers.get("content-length") ?? "")
     if (Number.isFinite(declared) && declared > limit) {
+      if (response.body) await cancelBounded(() => response.body!.cancel())
       throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
     }
     const chunks: Uint8Array[] = []
@@ -303,11 +329,22 @@ export async function proxyAiRequest(
         if (done) break
         total += value.byteLength
         if (total > limit) {
-          await reader.cancel().catch(() => undefined)
+          await cancelBounded(() => reader.cancel())
           throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
         }
         chunks.push(value)
       }
+    }
+    if (response.status === 204 || response.status === 205 || response.status === 304) {
+      // Null-body statuses: constructing a Response with any body
+      // (even empty) throws, which used to turn a definitive 204/205
+      // into a mutation outcome-unknown. Preserve status, drop body.
+      return new Response(null, {
+        status: response.status,
+        headers: {
+          "Content-Type": response.headers.get("Content-Type") ?? "application/json",
+        },
+      })
     }
     const merged = new Uint8Array(total)
     let offset = 0

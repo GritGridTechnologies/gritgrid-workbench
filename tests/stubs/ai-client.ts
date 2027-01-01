@@ -31,7 +31,12 @@ export async function proxyAiRequest(
   const state = routeTestState()
   state.upstreamCalls.push({ path, method: init.method ?? "GET", tokenKind, timeoutMs })
   state.upstreamInits.push({ keys: Object.keys(init).sort(), headers: init.headers })
+  state.upstreamBodies.push(typeof init.body === "string" ? init.body : undefined)
   if (state.upstreamError === "outcome-unknown") throw new BackendOutcomeUnknownError()
+  if (state.upstreamError === "config") throw new BackendConfigError("GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable")
+  if (state.upstreamStatus === 204 || state.upstreamStatus === 205) {
+    return new Response(null, { status: state.upstreamStatus, headers: state.upstreamHeaders ?? {} })
+  }
   return new Response(state.upstreamBody ?? JSON.stringify({ ok: state.upstreamStatus < 400 }), {
     status: state.upstreamStatus,
     headers: state.upstreamHeaders ?? { "Content-Type": "application/json" },
