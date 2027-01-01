@@ -390,13 +390,33 @@ WHERE u.id = $2 AND u.role = $5 AND u.status = 'Active'
 FOR SHARE OF u
 RETURNING id`
 
-/** Params: passwordHash,userId,mustChangePassword,role. */
+/** Params: passwordHash,userId,mustChangePassword,role.
+ *  Q1f: session/OTP/reset cleanup is folded into this statement and
+ *  gated on the guarded update, so a stale completion (promotion
+ *  first) deletes no fresh OWNER artefacts. */
 export const PASSWORD_RESET_COMPLETION_SQL = `
-UPDATE workbench_users
-SET password_hash = $1, must_change_password = FALSE, updated_at = NOW()
-WHERE id = $2 AND status = 'Active'
-  AND must_change_password = $3 AND role = $4
-RETURNING id`
+WITH updated AS (
+  UPDATE workbench_users
+  SET password_hash = $1, must_change_password = FALSE, updated_at = NOW()
+  WHERE id = $2 AND status = 'Active'
+    AND must_change_password = $3 AND role = $4
+  RETURNING id
+),
+deleted_sessions AS (
+  DELETE FROM workbench_sessions
+  WHERE user_id IN (SELECT id FROM updated) RETURNING id
+),
+consumed_otps AS (
+  UPDATE workbench_login_otps SET consumed_at = NOW()
+  WHERE user_id IN (SELECT id FROM updated) AND consumed_at IS NULL
+  RETURNING id
+),
+invalidated_resets AS (
+  UPDATE workbench_password_resets SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM updated) AND used_at IS NULL
+  RETURNING id
+)
+SELECT id FROM updated`
 
 export type OwnerPromotionRow = {
   actor_is_owner: boolean
@@ -434,3 +454,121 @@ export function ownerPromotionOutcome(
       : null,
   )
 }
+
+/**
+ * Q1c-Q1f promotion-race residuals: artefact minting, stale
+ * invalidation and reset cleanup are single guarded statements, not
+ * read-then-write sequences. Each mint re-checks the snapshot
+ * role/status/must-change under FOR SHARE (conflicting with
+ * promotion's FOR UPDATE) and folds prior-artefact invalidation into
+ * the same statement gated on that guard, so:
+ * - Q1c: beginLogin / requestPasswordReset / forced-reset / signup
+ *   minting after a promotion commits matches no guard row, mints
+ *   nothing and invalidates nothing (promotion-first aborts);
+ *   mint-first artefacts are revoked by the promotion statement.
+ * - Q1d: approval tokens mint only while the account is still
+ *   Pending; a Pending -> OWNER promotion first means no 7-day
+ *   approval token is created for an already-decided account.
+ * - Q1e: a stale flow cannot clobber fresh post-promotion artefacts,
+ *   because its invalidation is gated on the same stale snapshot.
+ * - Q1f: password-reset completion cleanup (sessions/OTPs/resets)
+ *   runs inside the guarded completion statement gated on the
+ *   updated row, so a stale completion deletes nothing; there is no
+ *   unconditional by-user_id cleanup after the guarded UPDATE.
+ * Q2 is NOT changed here: full-OWNER equality, chain minting,
+ * log-only audit and no demotion/step-up remain disposition-only,
+ * pending GPT/owner ratification. No migration.
+ */
+
+/** Params: id,userId,challengeHash,codeHash,expiresAt,snapshotRole. */
+export const LOGIN_OTP_MINT_SQL = `
+WITH guard AS (
+  SELECT id FROM workbench_users
+  WHERE id = $2 AND role = $6 AND status = 'Active'
+  FOR SHARE
+),
+invalidated AS (
+  UPDATE workbench_login_otps SET consumed_at = NOW()
+  WHERE user_id IN (SELECT id FROM guard)
+    AND purpose = 'LOGIN' AND consumed_at IS NULL
+  RETURNING id
+)
+INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at)
+SELECT $1, guard.id, $3, $4, 'LOGIN', $5 FROM guard
+RETURNING id`
+
+/** Params: id,userId,challengeHash,codeHash,expiresAt. */
+export const SIGNUP_OTP_MINT_SQL = `
+WITH guard AS (
+  SELECT id FROM workbench_users
+  WHERE id = $2 AND status = 'Unverified'
+  FOR SHARE
+),
+invalidated AS (
+  UPDATE workbench_login_otps SET consumed_at = NOW()
+  WHERE user_id IN (SELECT id FROM guard)
+    AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL
+  RETURNING id
+)
+INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at)
+SELECT $1, guard.id, $3, $4, 'SIGNUP_VERIFY', $5 FROM guard
+RETURNING id`
+
+/** Params: id,userId,tokenHash,expiresAt,snapshotRole. */
+export const FORGOT_RESET_MINT_SQL = `
+WITH guard AS (
+  SELECT id FROM workbench_users
+  WHERE id = $2 AND role = $5 AND status = 'Active'
+    AND must_change_password = FALSE
+  FOR SHARE
+),
+invalidated AS (
+  UPDATE workbench_password_resets SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM guard)
+    AND purpose = 'FORGOT_PASSWORD' AND used_at IS NULL
+  RETURNING id
+)
+INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at)
+SELECT $1, guard.id, $3, 'FORGOT_PASSWORD', $4 FROM guard
+RETURNING id`
+
+/** Params: id,userId,tokenHash,expiresAt,snapshotRole. */
+export const FORCED_RESET_MINT_SQL = `
+WITH guard AS (
+  SELECT id FROM workbench_users
+  WHERE id = $2 AND role = $5 AND status = 'Active'
+    AND must_change_password = TRUE
+  FOR SHARE
+),
+invalidated AS (
+  UPDATE workbench_password_resets SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM guard)
+    AND purpose = 'FORCED_FIRST_LOGIN' AND used_at IS NULL
+  RETURNING id
+)
+INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at)
+SELECT $1, guard.id, $3, 'FORCED_FIRST_LOGIN', $4 FROM guard
+RETURNING id`
+
+/** Params: nonce,userId,action,expiresAt. Pending-only (Q1d). */
+export const APPROVAL_TOKEN_MINT_SQL = `
+INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at)
+SELECT $1, u.id, $3, $4 FROM workbench_users u
+WHERE u.id = $2 AND u.status = 'Pending'
+FOR SHARE OF u
+RETURNING nonce`
+
+/** Params: userId,newStatus. Decision + approval-token invalidation
+ *  in one statement gated on the Pending transition (Q1e). */
+export const DECISION_APPLY_SQL = `
+WITH decided AS (
+  UPDATE workbench_users SET status = $2, updated_at = NOW()
+  WHERE id = $1 AND status = 'Pending'
+  RETURNING id, email, name
+),
+invalidated AS (
+  UPDATE workbench_approval_tokens SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM decided) AND used_at IS NULL
+  RETURNING nonce
+)
+SELECT email, name FROM decided`

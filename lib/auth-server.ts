@@ -13,6 +13,8 @@ import {
   validateNewPassword, forgotPasswordEligible, type AccountStatus,
   type PasswordResetPurpose, OWNER_PROMOTION_SQL, ownerPromotionOutcome,
   type OwnerPromotionRow, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
+  LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
+  FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_MINT_SQL, DECISION_APPLY_SQL,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 import {
@@ -180,13 +182,16 @@ export async function beginLogin(email: string, password: string) {
     throw new Error("Invalid email or password")
   }
   const sql = database()
-  // A fresh login invalidates every earlier outstanding challenge (M1).
-  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.id} AND purpose = 'LOGIN' AND consumed_at IS NULL`
   const challengeId = randomUUID()
   const challenge = randomBytes(32).toString("base64url")
   const code = generateOtp()
   const expiresAt = new Date(Date.now() + OTP_TTL_MS)
-  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES (${challengeId}, ${row.id}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, 'LOGIN', ${expiresAt})`
+  // Q1c/Q1e: mint + invalidate-earlier-challenges (M1) as one guarded
+  // statement keyed on the snapshot role. If a promotion committed
+  // after the password check, this mints and invalidates nothing.
+  const minted = (await sql.query(LOGIN_OTP_MINT_SQL,
+    [challengeId, row.id, hashToken(challenge), hashOtp(challengeId, code, secret), expiresAt, row.role])) as unknown[]
+  if (minted.length === 0) throw new Error("Invalid email or password")
   const msg = emailMessages.otp(code)
   const result = await sendEmail("otp", row.email, msg.subject, msg.text)
   if (!result.sent) {
@@ -255,9 +260,13 @@ export async function verifyOtpAndLogin(challenge: string, code: string) {
     // FORGOT_PASSWORD token is a different purpose (and cannot be
     // consumed while must_change_password is set — see
     // passwordResetRejection).
-    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND purpose = 'FORCED_FIRST_LOGIN' AND used_at IS NULL`
     const resetToken = randomBytes(32).toString("base64url")
-    await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${randomUUID()}, ${row.user_id}, ${hashToken(resetToken)}, 'FORCED_FIRST_LOGIN', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+    // Q1c/Q1e: guarded mint (snapshot role + must-change) folding in
+    // prior FORCED_FIRST_LOGIN invalidation; stale snapshot mints and
+    // invalidates nothing.
+    const minted = (await sql.query(FORCED_RESET_MINT_SQL,
+      [randomUUID(), row.user_id, hashToken(resetToken), new Date(Date.now() + PASSWORD_RESET_TTL_MS), row.role])) as unknown[]
+    if (minted.length === 0) throw new Error("Invalid or expired code. Sign in again.")
     return { passwordChangeRequired: true as const, resetChallenge: resetToken }
   }
   const session = await issueSession({ id: row.user_id, name: row.name, email: row.email, role: row.role, status: row.status })
@@ -305,12 +314,15 @@ async function issueSignupOtp(userId: string, email: string): Promise<string> {
     return randomBytes(32).toString("base64url") // fail closed, generic upstream
   }
   const sql = database()
-  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${userId} AND purpose = 'SIGNUP_VERIFY' AND consumed_at IS NULL`
   const challengeId = randomUUID()
   const challenge = randomBytes(32).toString("base64url")
   const code = generateOtp()
-  await sql`INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at)
-    VALUES (${challengeId}, ${userId}, ${hashToken(challenge)}, ${hashOtp(challengeId, code, secret)}, 'SIGNUP_VERIFY', ${new Date(Date.now() + OTP_TTL_MS)})`
+  // Q1c/Q1e: guarded mint (still Unverified) folding in prior
+  // SIGNUP_VERIFY invalidation; a state flip first mints/invalidates
+  // nothing and the caller gets a dummy challenge (generic upstream).
+  const minted = (await sql.query(SIGNUP_OTP_MINT_SQL,
+    [challengeId, userId, hashToken(challenge), hashOtp(challengeId, code, secret), new Date(Date.now() + OTP_TTL_MS)])) as unknown[]
+  if (minted.length === 0) return randomBytes(32).toString("base64url")
   const msg = emailMessages.signupOtp(code)
   const result = await sendEmail("signup-otp", email, msg.subject, msg.text)
   if (!result.sent) {
@@ -392,13 +404,26 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
     const sql = database()
     const exp = Date.now() + 7 * 24 * 60 * 60 * 1000
     const urls: string[] = []
+    const mintedNonces: string[] = []
     for (const action of ["approve", "reject"] as const) {
       const nonce = randomUUID()
-      await sql`INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES (${nonce}, ${user.id}, ${action}, ${new Date(exp)})`
+      // Q1d: mint only while still Pending. If a promotion/decision
+      // committed first, no approval token is created; fall back to
+      // the queue link text and burn any nonce minted in this loop.
+      const minted = (await sql.query(APPROVAL_TOKEN_MINT_SQL,
+        [nonce, user.id, action, new Date(exp)])) as unknown[]
+      if (minted.length === 0) break
+      mintedNonces.push(nonce)
       const token = signApprovalToken({ userId: user.id, action, nonce, exp }, secret)
       urls.push(`${action === "approve" ? "Approve" : "Reject"}: ${origin}/approve?token=${encodeURIComponent(token)}`)
     }
-    links = urls.join("\n") + "\nLinks expire in 7 days and work once."
+    if (urls.length === 2) {
+      links = urls.join("\n") + "\nLinks expire in 7 days and work once."
+    } else {
+      for (const nonce of mintedNonces) {
+        await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE nonce = ${nonce} AND used_at IS NULL`
+      }
+    }
   } else {
     console.error(JSON.stringify({ event: "workbench-auth-config", reason: "auth-secret-missing-or-weak" }))
   }
@@ -425,10 +450,11 @@ export async function decideByToken(token: string) {
 async function applyDecision(userId: string, action: "approve" | "reject") {
   const sql = database()
   const status = action === "approve" ? "Active" : "Rejected"
-  const rows = (await sql`UPDATE workbench_users SET status = ${status}, updated_at = NOW() WHERE id = ${userId} AND status = 'Pending' RETURNING email, name`) as Array<{ email: string; name: string }>
+  // Q1e: decision + approval-token invalidation in one statement
+  // gated on the Pending transition; a stale decision (promotion
+  // first) invalidates no fresh artefacts.
+  const rows = (await sql.query(DECISION_APPLY_SQL, [userId, status])) as Array<{ email: string; name: string }>
   if (rows.length === 0) throw new Error("This request was already decided.")
-  // Invalidate any other outstanding approval links for this user.
-  await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE user_id = ${userId} AND used_at IS NULL`
   const user = rows[0]
   const msg = action === "approve"
     ? emailMessages.acceptance(sanitizeDisplayName(user.name))
@@ -644,11 +670,11 @@ export async function changePasswordWithResetToken(
   // Atomic account-state re-check: if the state flipped after the
   // read above (forced flag set/cleared, account disabled), this
   // update matches nothing and the reset fails closed.
+  // Q1f: cleanup of sessions/OTPs/resets is inside
+  // PASSWORD_RESET_COMPLETION_SQL, gated on this guarded update; no
+  // unconditional by-user_id cleanup runs afterwards.
   const updated = (await sql.query(PASSWORD_RESET_COMPLETION_SQL, [passwordHash, row.user_id, row.must_change_password, row.role])) as unknown[]
   if (updated.length === 0) throw new Error("Password change is not available for this account. Sign in again.")
-  await sql`DELETE FROM workbench_sessions WHERE user_id = ${row.user_id}`
-  await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.user_id} AND consumed_at IS NULL`
-  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.user_id} AND used_at IS NULL`
   return { passwordChanged: true as const }
 }
 
@@ -675,13 +701,14 @@ export async function requestPasswordReset(email: string) {
     return
   }
   const sql = database()
-  // Invalidate only prior FORGOT_PASSWORD tokens; issuance eligibility
-  // (Active, not must-change) was checked above and is re-checked at
-  // consumption.
-  await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND purpose = 'FORGOT_PASSWORD' AND used_at IS NULL`
   const resetToken = randomBytes(32).toString("base64url")
   const resetId = randomUUID()
-  await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${resetId}, ${row.id}, ${hashToken(resetToken)}, 'FORGOT_PASSWORD', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
+  // Q1c/Q1e: guarded mint (snapshot role, Active, not must-change)
+  // folding in prior FORGOT_PASSWORD invalidation. A promotion after
+  // the eligibility read mints/invalidates nothing; generic return.
+  const minted = (await sql.query(FORGOT_RESET_MINT_SQL,
+    [resetId, row.id, hashToken(resetToken), new Date(Date.now() + PASSWORD_RESET_TTL_MS), row.role])) as unknown[]
+  if (minted.length === 0) return
   const msg = emailMessages.passwordReset(`${origin}/reset-password#token=${resetToken}`)
   const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)
   if (!result.sent) {
