@@ -3,6 +3,7 @@ import { register } from "node:module"
 import test from "node:test"
 import { validateProxyQuery } from "../lib/ceo-centre.ts"
 import { aiClient, AiApiError } from "../lib/ai/client.ts"
+import { classifyBackendFailure } from "../lib/workbench-helpers.ts"
 import type { WorkbenchRole } from "../lib/workbench-helpers.ts"
 import { routeTestState } from "./stubs/route-test-state.ts"
 
@@ -354,7 +355,8 @@ test("route: persisted-then-500-with-detail mutation -> 504 outcome-unknown, det
     assert.equal(response.status, 504, JSON.stringify(upstreamBody))
     assert.match((await response.json() as { detail: string }).detail, /outcome is unknown/)
   }
-  // Read 5xx still passes through for config/server classification.
+  // Exact-match canonical backend-config 503 detail survives read-5xx
+  // canonicalisation (sole field) for config classification.
   const read = await call("GET", "tasks", "EMPLOYEE", 503, {
     upstreamBody: JSON.stringify({ detail: "API principal token configuration is invalid" }),
   })
@@ -820,4 +822,84 @@ test("client classifier: outcomeUnknown distinguishes ambiguous mutation from de
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test("route: read 5xx keeps status, body canonicalised never echoed", async () => {
+  const marker = "upstream-secret-echo-marker"
+  const cases: Array<[number, string]> = [
+    [500, "AI backend encountered an internal error"],
+    [502, "AI backend gateway error"],
+    [503, "AI backend is unavailable"],
+    [504, "AI backend gateway timed out"],
+    [507, "AI backend returned 507"],
+  ]
+  for (const [status, detail] of cases) {
+    const { response } = await call("GET", "tasks", "EMPLOYEE", status, {
+      upstreamBody: JSON.stringify({ detail: marker, extra: marker }),
+    })
+    assert.equal(response.status, status, String(status))
+    assert.deepEqual(await response.json(), { detail }, String(status))
+    assert.equal(response.headers.get("x-workbench-pre-forward"), null, String(status))
+  }
+  // Scalar / invalid / empty / nested-detail JSON read-5xx bodies are
+  // replaced the same way, status preserved.
+  for (const upstreamBody of [JSON.stringify(marker), "not json{", "", JSON.stringify({ detail: { nested: marker } })]) {
+    const { response } = await call("GET", "tasks", "EMPLOYEE", 500, { upstreamBody })
+    assert.equal(response.status, 500, upstreamBody)
+    const text = await response.text()
+    assert.doesNotMatch(text, new RegExp(marker))
+    assert.deepEqual(JSON.parse(text), { detail: "AI backend encountered an internal error" })
+  }
+  // Public unauthenticated health 5xx is canonicalised too.
+  const health = await call("GET", "health", null, 503, {
+    upstreamBody: JSON.stringify({ detail: marker }),
+  })
+  assert.equal(health.response.status, 503)
+  assert.deepEqual(await health.response.json(), { detail: "AI backend is unavailable" })
+  // Exact-match two canonical backend-config 503 details only: sole
+  // field preserved, extra fields dropped; near-miss/case variants
+  // and the same detail at another status are canonicalised.
+  for (const detail of ["API principal token configuration is invalid", "API authentication is not configured"]) {
+    const { response } = await call("GET", "tasks", "EMPLOYEE", 503, {
+      upstreamBody: JSON.stringify({ detail, extra: marker }),
+    })
+    assert.equal(response.status, 503, detail)
+    assert.deepEqual(await response.json(), { detail }, detail)
+  }
+  for (const [status, detail] of [
+    [503, "api principal token configuration is invalid"],
+    [503, "API principal token configuration is invalid "],
+    [500, "API principal token configuration is invalid"],
+  ] as const) {
+    const { response } = await call("GET", "tasks", "EMPLOYEE", status, {
+      upstreamBody: JSON.stringify({ detail }),
+    })
+    assert.equal(response.status, status, detail)
+    const body = await response.json() as { detail: string }
+    assert.notEqual(body.detail, detail)
+  }
+})
+
+test("classifier: outcomeUnknown flag is authoritative for consumers", () => {
+  // Ambiguous mutation: flag true wins over any status/detail, copy
+  // is check-before-retry, never a blind-retry invite.
+  for (const status of [504, 0, 503, 429]) {
+    const failure = classifyBackendFailure(status, "safe to retry, try again shortly", true)
+    assert.equal(failure.kind, "outcome-unknown", String(status))
+    assert.match(failure.message, /do not resubmit blindly/)
+    assert.doesNotMatch(failure.message, /try again shortly/)
+  }
+  // Definite/read: flag false cannot be spoofed into outcome-unknown
+  // by a canonical-prefix detail.
+  const spoof = "AI Workforce backend outcome is unknown — check the persisted state"
+  assert.equal(classifyBackendFailure(409, spoof, false).kind, "unknown")
+  assert.equal(classifyBackendFailure(504, spoof, false).kind, "timeout")
+  assert.equal(classifyBackendFailure(429, spoof, false).kind, "rate-limited")
+  // Legacy callers without the flag keep the detail-prefix path.
+  assert.equal(classifyBackendFailure(504, spoof).kind, "outcome-unknown")
+  // Exact canonical backend-config 503 still classifies as config.
+  assert.equal(
+    classifyBackendFailure(503, "API principal token configuration is invalid", false).kind,
+    "backend-config",
+  )
 })

@@ -88,7 +88,7 @@ export class AiApiError extends Error {
    * with ambiguous mutations) carry false.
    */
   readonly outcomeUnknown: boolean
-  constructor(message: string, status: number, outcomeUnknown = false) {
+  constructor(message: string, status: number, outcomeUnknown: boolean) {
     super(message)
     this.name = "AiApiError"
     this.status = status
@@ -282,6 +282,7 @@ async function request<T>(
         ? "Request was aborted before sending"
         : "Request was not sent: invalid timeout budget",
       408,
+      false,
     )
   }
   const controller = new AbortController()
@@ -357,8 +358,9 @@ async function request<T>(
       // diagnostic at its original status instead.
       const detail = outcomeUnknown
         ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
-        : payload && typeof payload === "object" && "detail" in payload && String(payload.detail).trim() !== ""
-          ? String(payload.detail)
+        : payload && typeof payload === "object" && "detail" in payload
+            && typeof payload.detail === "string" && payload.detail.trim() !== ""
+          ? payload.detail
           : `AI backend returned ${response.status}`
       // Synthesised outcome-unknown carries 504, never the upstream
       // 429/408: a status-only classifier must not re-read it as a
