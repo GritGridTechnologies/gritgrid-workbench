@@ -158,10 +158,10 @@ test("P2-3 step-up password bound: >72 bytes refused, multibyte counted in bytes
   assert.equal(stepUpPasswordAcceptable(123456789012), false)
   const server = read("lib/auth-server.ts")
   // Per-actor (not IP-only) attempt bound + failure log + context.
-  assert.match(server, /stepup:\$\{actor\.id\}/)
+  assert.match(server, /stepup:\$\{actorId\}/)
   assert.match(server, /dbRateLimitRelease/, "successes release their reservation")
   assert.match(server, /STEP_UP_AUDIT_SQL/, "failures are durably audited")
-  assert.match(server, /stepUpPasswordAcceptable/)
+  assert.match(read("lib/auth-flow.ts"), /stepUpPasswordAcceptable\(stepUpPassword\)/, "flow refuses >72 bytes before reserve")
   assert.match(server, /workbench-stepup-failed/)
 })
 
