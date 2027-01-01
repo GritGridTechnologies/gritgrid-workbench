@@ -535,7 +535,7 @@ promoted AS (
   UPDATE workbench_users u
   SET role = 'OWNER', status = 'Active', updated_at = NOW()
   FROM target t, actor a, req
-  WHERE u.id = t.id AND t.id <> a.id
+  WHERE u.id = t.id AND t.id <> a.id AND t.from_status = 'Active'
     AND t.must_change_password = FALSE AND t.from_status = 'Active'
     AND t.from_role IN ('MANAGER', 'EMPLOYEE')
     AND (SELECT COUNT(*) FROM workbench_users
@@ -699,16 +699,34 @@ WHERE u.id = $2 AND u.role = $5 AND u.status = 'Active'
 FOR SHARE OF u
 RETURNING id`
 
-/** Params: passwordHash,userId,mustChangePassword,role.
- *  Q1f: session/OTP/reset cleanup is folded into this statement and
- *  gated on the guarded update, so a stale completion (promotion
- *  first) deletes no fresh OWNER artefacts. */
+/** Params: passwordHash,userId,mustChangePassword,role,resetId,purpose.
+ *  Q1f: token claim, guarded password update and session/OTP/reset
+ *  cleanup are ONE statement. The guard row is locked FOR UPDATE
+ *  (conflicting with promotion), the claim is gated on that guard,
+ *  and the update is gated on the claim, so a stale completion
+ *  (promotion/state flip first), a wrong-purpose token or a replay
+ *  consumes nothing and deletes no fresh artefacts; there is no
+ *  separate claim statement that could burn the token before a
+ *  failing completion. */
 export const PASSWORD_RESET_COMPLETION_SQL = `
-WITH updated AS (
-  UPDATE workbench_users
-  SET password_hash = $1, must_change_password = FALSE, updated_at = NOW()
+WITH guard AS (
+  SELECT id FROM workbench_users
   WHERE id = $2 AND status = 'Active'
     AND must_change_password = $3 AND role = $4
+  FOR UPDATE
+),
+claimed AS (
+  UPDATE workbench_password_resets SET used_at = NOW()
+  WHERE id = $5 AND purpose = $6 AND used_at IS NULL
+    AND expires_at > NOW()
+    AND user_id IN (SELECT id FROM guard)
+  RETURNING id
+),
+updated AS (
+  UPDATE workbench_users
+  SET password_hash = $1, must_change_password = FALSE, updated_at = NOW()
+  WHERE id IN (SELECT id FROM guard)
+    AND EXISTS (SELECT 1 FROM claimed)
   RETURNING id
 ),
 deleted_sessions AS (
@@ -777,15 +795,17 @@ export function ownerPromotionOutcome(
  *   minting after a promotion commits matches no guard row, mints
  *   nothing and invalidates nothing (promotion-first aborts);
  *   mint-first artefacts are revoked by the promotion statement.
- * - Q1d: approval tokens mint only while the account is still
- *   Pending; a Pending -> OWNER promotion first means no 7-day
- *   approval token is created for an already-decided account.
+ * - Q1d: the approve/reject approval-token pair mints in one
+ *   statement only while the account is still Pending, both rows or
+ *   neither; a Pending -> OWNER promotion first means no 7-day
+ *   approval token is created for an already-decided account, and a
+ *   partial pair can never be left live by a mid-loop failure.
  * - Q1e: a stale flow cannot clobber fresh post-promotion artefacts,
  *   because its invalidation is gated on the same stale snapshot.
- * - Q1f: password-reset completion cleanup (sessions/OTPs/resets)
- *   runs inside the guarded completion statement gated on the
- *   updated row, so a stale completion deletes nothing; there is no
- *   unconditional by-user_id cleanup after the guarded UPDATE.
+ * - Q1f: password-reset token claim, guarded completion and
+ *   cleanup (sessions/OTPs/resets) are one statement, so a stale
+ *   completion deletes nothing and consumes no token; there is no
+ *   separate claim and no unconditional by-user_id cleanup.
  * Q2 Option C (equal owners) is implemented by the governance
  * statements above; GPT ratification G-Q2-1..9 still owed.
  */
@@ -860,20 +880,30 @@ INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires
 SELECT $1, guard.id, $3, 'FORCED_FIRST_LOGIN', $4 FROM guard
 RETURNING id`
 
-/** Params: nonce,userId,action,expiresAt. Pending-only (Q1d). */
-export const APPROVAL_TOKEN_MINT_SQL = `
+/** Params: approveNonce,rejectNonce,userId,expiresAt. Q1d: the
+ *  approve/reject pair mints in ONE statement, Pending-only under
+ *  FOR SHARE, both rows or neither (distinct nonces required), so
+ *  no partial pair can survive a failure between two mints. */
+export const APPROVAL_TOKEN_PAIR_MINT_SQL = `
 INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at)
-SELECT $1, u.id, $3, $4 FROM workbench_users u
-WHERE u.id = $2 AND u.status = 'Pending'
+SELECT v.nonce, u.id, v.action, $4
+FROM workbench_users u
+CROSS JOIN (VALUES ($1::text, 'approve'), ($2::text, 'reject'))
+  AS v(nonce, action)
+WHERE u.id = $3 AND u.status = 'Pending' AND $1 <> $2
 FOR SHARE OF u
-RETURNING nonce`
+RETURNING nonce, action`
 
 /** Params: userId,newStatus. Decision + approval-token invalidation
- *  in one statement gated on the Pending transition (Q1e). */
+ *  in one statement gated on the Pending transition (Q1e). A Pending
+ *  OWNER row can be rejected but never approved into an Active
+ *  owner here: owner activation is governance/bootstrap only, so
+ *  the queue cannot bypass cap-2, cooling-off or countersign. */
 export const DECISION_APPLY_SQL = `
 WITH decided AS (
   UPDATE workbench_users SET status = $2, updated_at = NOW()
   WHERE id = $1 AND status = 'Pending'
+    AND (role <> 'OWNER' OR $2 <> 'Active')
   RETURNING id, email, name
 ),
 invalidated AS (

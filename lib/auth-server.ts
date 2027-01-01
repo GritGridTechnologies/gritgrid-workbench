@@ -18,7 +18,7 @@ import {
   type OwnerChangeInitiateRow,
   type OwnerPromotionRow, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
-  FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_MINT_SQL, DECISION_APPLY_SQL,
+  FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_PAIR_MINT_SQL, DECISION_APPLY_SQL,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 import {
@@ -407,26 +407,21 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
   if (secret && origin) {
     const sql = database()
     const exp = Date.now() + 7 * 24 * 60 * 60 * 1000
-    const urls: string[] = []
-    const mintedNonces: string[] = []
-    for (const action of ["approve", "reject"] as const) {
-      const nonce = randomUUID()
-      // Q1d: mint only while still Pending. If a promotion/decision
-      // committed first, no approval token is created; fall back to
-      // the queue link text and burn any nonce minted in this loop.
-      const minted = (await sql.query(APPROVAL_TOKEN_MINT_SQL,
-        [nonce, user.id, action, new Date(exp)])) as unknown[]
-      if (minted.length === 0) break
-      mintedNonces.push(nonce)
-      const token = signApprovalToken({ userId: user.id, action, nonce, exp }, secret)
-      urls.push(`${action === "approve" ? "Approve" : "Reject"}: ${origin}/approve?token=${encodeURIComponent(token)}`)
-    }
-    if (urls.length === 2) {
-      links = urls.join("\n") + "\nLinks expire in 7 days and work once."
-    } else {
-      for (const nonce of mintedNonces) {
-        await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE nonce = ${nonce} AND used_at IS NULL`
-      }
+    // Q1d: approve/reject pair mints in one statement, both rows or
+    // neither; no partial pair and no best-effort burn loop. If the
+    // account was decided/promoted first, fall back to queue text.
+    const approveNonce = randomUUID()
+    const rejectNonce = randomUUID()
+    const minted = (await sql.query(APPROVAL_TOKEN_PAIR_MINT_SQL,
+      [approveNonce, rejectNonce, user.id, new Date(exp)])) as unknown[]
+    if (minted.length === 2) {
+      const approve = signApprovalToken(
+        { userId: user.id, action: "approve", nonce: approveNonce, exp }, secret)
+      const reject = signApprovalToken(
+        { userId: user.id, action: "reject", nonce: rejectNonce, exp }, secret)
+      links = `Approve: ${origin}/approve?token=${approve}\n` +
+        `Reject: ${origin}/approve?token=${reject}\n` +
+        "Links expire in 7 days and work once."
     }
   } else {
     console.error(JSON.stringify({ event: "workbench-auth-config", reason: "auth-secret-missing-or-weak" }))
@@ -808,17 +803,15 @@ export async function changePasswordWithResetToken(
   if (rejection) throw new Error(rejection)
   if (await bcrypt.compare(newPassword, row.password_hash))
     throw new Error("Choose a password different from your current password.")
-  const claimed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${row.id} AND purpose = ${expectedPurpose} AND used_at IS NULL AND expires_at > NOW() RETURNING id`) as unknown[]
-  if (claimed.length === 0) throw new Error("This password-change step was already used. Sign in again.")
   const passwordHash = await hashPassword(newPassword)
-  // Atomic account-state re-check: if the state flipped after the
-  // read above (forced flag set/cleared, account disabled), this
-  // update matches nothing and the reset fails closed.
-  // Q1f: cleanup of sessions/OTPs/resets is inside
-  // PASSWORD_RESET_COMPLETION_SQL, gated on this guarded update; no
-  // unconditional by-user_id cleanup runs afterwards.
-  const updated = (await sql.query(PASSWORD_RESET_COMPLETION_SQL, [passwordHash, row.user_id, row.must_change_password, row.role])) as unknown[]
-  if (updated.length === 0) throw new Error("Password change is not available for this account. Sign in again.")
+  // Q1f: claim + atomic account-state re-check + cleanup are the
+  // single PASSWORD_RESET_COMPLETION_SQL statement. If the state
+  // flipped after the read above, the token was already used, or
+  // the purpose mismatches, it matches nothing, consumes nothing
+  // and the reset fails closed with one generic message.
+  const updated = (await sql.query(PASSWORD_RESET_COMPLETION_SQL,
+    [passwordHash, row.user_id, row.must_change_password, row.role, row.id, expectedPurpose])) as unknown[]
+  if (updated.length === 0) throw new Error("This password-change step was already used or is no longer available. Sign in again.")
   return { passwordChanged: true as const }
 }
 
@@ -861,11 +854,3 @@ export async function requestPasswordReset(email: string) {
   }
 }
 
-export async function createOwner(name: string, email: string, password: string) {
-  await verifyAuthSchema()
-  const sql = database()
-  const passwordHash = await hashPassword(password)
-  const id = `USR-${randomUUID()}`
-  await sql`INSERT INTO workbench_users (id, name, email, password_hash, role) VALUES (${id}, ${name.trim()}, ${email.trim().toLowerCase()}, ${passwordHash}, 'OWNER')`
-  return id
-}
