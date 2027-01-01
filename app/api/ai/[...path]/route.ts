@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server"
 import {
+  BackendAbortedBeforeForwardError,
   BackendConfigError,
   BackendOutcomeUnknownError,
   BackendTimeoutError,
@@ -97,6 +98,14 @@ async function handle(
   }
 
   try {
+    if (request.signal?.aborted) {
+      // Client already gone before forwarding (R89): never read/forward
+      // a mutation nobody is waiting for; pre-forward, not outcome-unknown.
+      return NextResponse.json(
+        { detail: "Request was aborted before forwarding" },
+        { status: 408, headers: { ...noStore, "X-Workbench-Pre-Forward": "aborted-before-forward" } },
+      )
+    }
     // Bound before buffering: Content-Length precheck, then streaming
     // cap so an oversized/lying-length body is rejected while reading,
     // never fully buffered first.
@@ -138,7 +147,10 @@ async function handle(
     const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`
     const response = await proxyAiRequest(
       `${upstreamPath}${request.nextUrl.search}`,
-      { method: request.method, body: body || undefined },
+      // Forward the client-disconnect signal so a gone browser cancels
+      // the upstream wait instead of running to the full timeout (R89).
+      // Only method/body/signal cross: no caller headers ever do.
+      { method: request.method, body: body || undefined, signal: request.signal },
       selectBackendTokenKind(request.method, path),
       proxyUpstreamTimeoutMs(request.method, path),
     )
@@ -281,6 +293,13 @@ async function handle(
   } catch (error) {
     // Fail closed with a precise, value-free diagnostic. In particular a
     // missing approver token never forwards and never falls back.
+    if (error instanceof BackendAbortedBeforeForwardError) {
+      // Aborted/expired before forwarding: definitively not persisted.
+      return NextResponse.json(
+        { detail: error.message },
+        { status: 408, headers: { ...noStore, "X-Workbench-Pre-Forward": "aborted-before-forward" } },
+      )
+    }
     if (error instanceof BackendConfigError) {
       // Pre-forward: never sent upstream, so the browser must keep this
       // config diagnostic instead of synthesising outcome-unknown.

@@ -22,21 +22,29 @@ import type {
 import {
   backendBaseUrlAllowedForEnv,
   cancelBounded,
+  MUTATION_UPSTREAM_TIMEOUT_MS,
   normalizeBackendBaseUrl,
   PROXY_MUTATION_RESPONSE_MAX_BYTES,
   PROXY_READ_RESPONSE_MAX_BYTES,
+  PROXY_REQUEST_BODY_TIMEOUT_MS,
+  READ_UPSTREAM_TIMEOUT_MS,
   type BackendTokenKind,
 } from "../workbench-helpers.ts"
 
+export { MUTATION_UPSTREAM_TIMEOUT_MS }
+
 // The browser talks only to the same-origin proxy; its timeout must exceed
-// the proxy's upstream timeout so the proxy diagnostic is not lost.
-const REQUEST_TIMEOUT_MS = 35_000
-const UPSTREAM_TIMEOUT_MS = 25_000
-// CEO plan/execute can legitimately run longer than a read; a 12s
-// upstream abort left the UI "Submitting goal" then failed a request
-// the backend may still have persisted (duplicate on retry).
-const MUTATION_REQUEST_TIMEOUT_MS = 75_000
-export const MUTATION_UPSTREAM_TIMEOUT_MS = 60_000
+// the proxy's upstream timeout so the proxy diagnostic is not lost. Budgets
+// are derived from the shared upstream/body constants (Astra R89) so the
+// slack can never silently shrink to zero or negative by editing one side:
+// read 35s = 25s upstream + 10s; mutation 75s = 10s pre-forward body +
+// 60s upstream + 5s. CEO plan/execute can legitimately run longer than a
+// read; a 12s upstream abort left the UI "Submitting goal" then failed a
+// request the backend may still have persisted (duplicate on retry).
+export const REQUEST_TIMEOUT_MS = READ_UPSTREAM_TIMEOUT_MS + 10_000
+const UPSTREAM_TIMEOUT_MS = READ_UPSTREAM_TIMEOUT_MS
+export const MUTATION_REQUEST_TIMEOUT_MS =
+  PROXY_REQUEST_BODY_TIMEOUT_MS + MUTATION_UPSTREAM_TIMEOUT_MS + 5_000
 
 export class BackendConfigError extends Error {
   constructor(message: string) { super(message); this.name = "BackendConfigError" }
@@ -55,6 +63,18 @@ export class BackendOutcomeUnknownError extends Error {
   }
 }
 
+/**
+ * The caller's signal was already aborted (or the timeout budget was
+ * invalid/expired) before anything was forwarded upstream: definitively
+ * not persisted, so this is pre-forward — never outcome-unknown (R89).
+ */
+export class BackendAbortedBeforeForwardError extends Error {
+  constructor(message = "Request was aborted before forwarding") {
+    super(message)
+    this.name = "BackendAbortedBeforeForwardError"
+  }
+}
+
 export class AiApiError extends Error {
   readonly status: number
   constructor(message: string, status: number) {
@@ -68,6 +88,49 @@ export class AiApiError extends Error {
 export function clampedRetryAfterSeconds(value: string | null): number | null {
   if (value === null || !/^\d{1,6}$/.test(value.trim())) return null
   return Math.min(300, Math.max(1, Number(value.trim())))
+}
+
+/**
+ * Link a caller signal into our deadline controller. A caller signal in
+ * `init` must never be silently dropped by overwriting `signal:` (R89):
+ * an already-aborted caller aborts the controller immediately, and a
+ * later caller abort (e.g. browser disconnect via the route's
+ * request.signal) cancels the upstream wait instead of running to the
+ * full timeout. Returns the unlink cleanup.
+ */
+function linkCallerSignal(
+  controller: AbortController,
+  caller: AbortSignal | null | undefined,
+): () => void {
+  if (!caller) return () => undefined
+  if (caller.aborted) {
+    controller.abort()
+    return () => undefined
+  }
+  const onAbort = () => controller.abort()
+  caller.addEventListener("abort", onAbort, { once: true })
+  return () => caller.removeEventListener("abort", onAbort)
+}
+
+/**
+ * Hard deadline race (R89): aborting the controller is not by itself a
+ * bound if a fetch/body implementation ignores the signal — a stalled
+ * reader.read()/response.json() would hang past the timeout forever.
+ * Racing the abort event makes the deadline hard; the losing promise
+ * keeps its race handlers, so a later rejection is never unhandled.
+ */
+async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: (() => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new DOMException("aborted", "AbortError"))
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, aborted])
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort)
+  }
 }
 
 function apiUrl() {
@@ -89,6 +152,7 @@ async function request<T>(
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController()
+  const unlinkCaller = linkCallerSignal(controller, init.signal)
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
@@ -96,14 +160,19 @@ async function request<T>(
   // No credentials in browser code: the server-side proxy attaches the
   // backend token. (A non-NEXT_PUBLIC_ env var is never exposed here.)
   try {
-    const response = await fetch(`/api/ai${path}`, {
+    if (init.signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      // Never sent: definitively not persisted, so 408 pre-send — not
+      // outcome-unknown and not a safe-retry invitation either (R89).
+      throw new AiApiError("Request was aborted before sending", 408)
+    }
+    const response = await raceAbort(fetch(`/api/ai${path}`, {
       ...init,
       headers,
       cache: "no-store",
       // Never replay a mutation body to a redirect target.
       redirect: "error",
       signal: controller.signal,
-    })
+    }), controller.signal)
     const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
     if (response.status === 304) {
       // 304 pinned (GPT 8276803082): this client never sends
@@ -122,7 +191,15 @@ async function request<T>(
       // and never hand callers a typed null. Callers refresh state.
       return {} as T
     }
-    const payload = await response.json().catch(() => null)
+    // Hard body deadline (R89): a stalled body that ignores the abort
+    // signal must not hang past the timeout; cancel is bounded too.
+    let payload: unknown
+    try {
+      payload = await raceAbort(response.json().catch(() => null), controller.signal)
+    } catch (error) {
+      if (response.body) await cancelBounded(() => response.body!.cancel())
+      throw error
+    }
     if (!response.ok) {
       // Any post-forward mutation 5xx or upstream 408/429 (which may
       // follow persistence; Astra 8276089174, 429 review 6582266082 —
@@ -190,6 +267,7 @@ async function request<T>(
     )
   } finally {
     clearTimeout(timeout)
+    unlinkCaller()
   }
 }
 
@@ -293,7 +371,20 @@ export async function proxyAiRequest(
   timeoutMs: number = UPSTREAM_TIMEOUT_MS,
 ): Promise<Response> {
   const controller = new AbortController()
+  const unlinkCaller = linkCallerSignal(controller, init.signal)
   const timeout = setTimeout(() => controller.abort(), timeoutMs)
+  if (init.signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    // Already-aborted caller / expired-or-invalid budget (R89): never
+    // forward, and never report outcome-unknown for a request that
+    // definitively never reached the backend.
+    clearTimeout(timeout)
+    unlinkCaller()
+    throw new BackendAbortedBeforeForwardError(
+      init.signal?.aborted
+        ? "Request was aborted before forwarding"
+        : "Request timed out before forwarding",
+    )
+  }
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
@@ -305,6 +396,7 @@ export async function proxyAiRequest(
         : process.env.GRITGRID_AI_API_TOKEN?.trim()
   if (tokenKind === "approver" && !token) {
     clearTimeout(timeout)
+    unlinkCaller()
     throw new BackendConfigError(
       "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
     )
@@ -316,6 +408,7 @@ export async function proxyAiRequest(
     // auth failure). Tokenless local development stays allowed, and
     // public GET health uses tokenKind "none", so it is exempt.
     clearTimeout(timeout)
+    unlinkCaller()
     throw new BackendConfigError(
       "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable",
     )
@@ -336,7 +429,7 @@ export async function proxyAiRequest(
 
   const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
   try {
-    const response = await fetch(`${apiUrl()}${path}`, {
+    const response = await raceAbort(fetch(`${apiUrl()}${path}`, {
       ...init,
       headers,
       cache: "no-store",
@@ -344,7 +437,7 @@ export async function proxyAiRequest(
       // body to a redirect target.
       redirect: "error",
       signal: controller.signal,
-    })
+    }), controller.signal)
     // Response-body reading stays inside the abort/deadline window and
     // is size-bounded; only status + content-type survive (never
     // upstream Set-Cookie/Location or other headers).
@@ -361,7 +454,17 @@ export async function proxyAiRequest(
     if (response.body) {
       const reader = response.body.getReader()
       for (;;) {
-        const { done, value } = await reader.read()
+        // Hard body deadline (R89): race the abort event so a stalled
+        // body that ignores the signal cannot hang past timeoutMs, and
+        // actually call cancel (bounded) instead of abandoning it.
+        let chunk: ReadableStreamReadResult<Uint8Array>
+        try {
+          chunk = await raceAbort(reader.read(), controller.signal)
+        } catch (error) {
+          await cancelBounded(() => reader.cancel())
+          throw error
+        }
+        const { done, value } = chunk
         if (done) break
         total += value.byteLength
         if (total > limit) {
@@ -400,6 +503,7 @@ export async function proxyAiRequest(
     })
   } catch (error) {
     if (error instanceof BackendConfigError) throw error
+    if (error instanceof BackendAbortedBeforeForwardError) throw error
     if (error instanceof BackendOutcomeUnknownError) throw error
     if (error instanceof BackendUnreachableError) throw error
     if (error instanceof Error && error.name === "AbortError") {
@@ -409,5 +513,6 @@ export async function proxyAiRequest(
     throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
   } finally {
     clearTimeout(timeout)
+    unlinkCaller()
   }
 }
