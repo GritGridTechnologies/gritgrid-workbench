@@ -21,8 +21,10 @@ import {
   FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
-  stepUpPasswordAcceptable, stepUpAttemptDisposition, STEP_UP_WINDOW_SECONDS,
-  STEP_UP_AUDIT_SQL, validId, sanitizeAuditDetail, dedupeRecipients,
+  STEP_UP_WINDOW_SECONDS,
+  STEP_UP_AUDIT_SQL, RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL,
+  STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow,
+  validId, dedupeRecipients,
   isNotificationOutboxKind,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
@@ -132,15 +134,8 @@ export async function dbRateLimited(key: string, limit: number, windowSeconds: n
 async function dbRateLimitCount(key: string, windowSeconds: number): Promise<number> {
   await verifyAuthSchema()
   const sql = database()
-  const keyHash = hashToken(`ratelimit:${key}`)
-  const rows = (await sql`INSERT INTO workbench_rate_limits (key_hash, window_start, count)
-    VALUES (${keyHash}, NOW(), 1)
-    ON CONFLICT (key_hash) DO UPDATE SET
-      count = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
-                   THEN 1 ELSE workbench_rate_limits.count + 1 END,
-      window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
-                   THEN NOW() ELSE workbench_rate_limits.window_start END
-    RETURNING count`) as Array<{ count: number }>
+  const rows = (await sql.query(RATE_LIMIT_RESERVE_SQL,
+    [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number }>
   return rows[0]?.count ?? 0
 }
 
@@ -152,24 +147,15 @@ async function dbRateLimitCount(key: string, windowSeconds: number): Promise<num
 async function dbRateLimitReserve(key: string, windowSeconds: number) {
   await verifyAuthSchema()
   const sql = database()
-  const keyHash = hashToken(`ratelimit:${key}`)
-  const rows = (await sql`INSERT INTO workbench_rate_limits (key_hash, window_start, count)
-    VALUES (${keyHash}, NOW(), 1)
-    ON CONFLICT (key_hash) DO UPDATE SET
-      count = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
-                   THEN 1 ELSE workbench_rate_limits.count + 1 END,
-      window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
-                   THEN NOW() ELSE workbench_rate_limits.window_start END
-    RETURNING count, window_start`) as Array<{ count: number; window_start: string }>
+  const rows = (await sql.query(RATE_LIMIT_RESERVE_SQL,
+    [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number; window_start: string }>
   return { count: rows[0]?.count ?? 0, windowStart: rows[0]?.window_start ?? null }
 }
 
 async function dbRateLimitRelease(key: string, windowStart: string | null) {
   if (!windowStart) return
   const sql = database()
-  const keyHash = hashToken(`ratelimit:${key}`)
-  await sql`UPDATE workbench_rate_limits SET count = count - 1
-    WHERE key_hash = ${keyHash} AND window_start = ${windowStart} AND count > 0`
+  await sql.query(RATE_LIMIT_RELEASE_SQL, [hashToken(`ratelimit:${key}`), windowStart])
 }
 
 function cookieOptions() {
@@ -589,67 +575,36 @@ export async function listOwners() {
  * the durable outbox. >72-byte input is refused (bcrypt truncation).
  */
 async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext: string) {
-  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
-    throw new AuthError("You are not authorized for this action", 403)
-  if (!stepUpPasswordAcceptable(stepUpPassword))
-    throw new AuthError("Step-up authentication required", 403)
-  const context = sanitizeAuditDetail(rawContext)
-  // Failure-only cap: reserve a slot atomically (parallel guesses
-  // cannot exceed the cap), release it on success so legitimate
-  // step-ups never lock the owner out. The fixed window is never
-  // extended by failures, and blocked attempts release their
-  // reservation instead of inflating the count.
-  const reservation = await dbRateLimitReserve(
-    `stepup:${actor.id}`, STEP_UP_WINDOW_SECONDS)
-  const disposition = stepUpAttemptDisposition(reservation.count)
   const sql = database()
-  if (disposition.blocked) {
-    await dbRateLimitRelease(`stepup:${actor.id}`, reservation.windowStart)
-      .catch(() => undefined)
-    console.error(JSON.stringify({
-      event: "workbench-stepup-failed", actorId: actor.id, context, reason: "rate-limited",
-    }))
-    // Blocked attempts are durably audited too (#83 P2), not
-    // console-only; no repeat threshold notification per window.
-    await sql.query(STEP_UP_AUDIT_SQL,
-      [randomUUID(), actor.id, disposition.auditAction, context])
-      .catch(() => console.error(JSON.stringify({
-        event: "workbench-stepup-audit-failed", actorId: actor.id })))
-    throw new AuthError("Step-up authentication required", 403)
-  }
-  const rows = (await sql`SELECT password_hash FROM workbench_users WHERE id = ${actor.id} AND role = 'OWNER' AND status = 'Active' AND must_change_password = FALSE LIMIT 1`) as Array<{ password_hash: string }>
-  let ok = false
-  try {
-    ok = await bcrypt.compare(stepUpPassword, rows[0]?.password_hash ?? DUMMY_PASSWORD_HASH)
-  } catch {
-    await dbRateLimitRelease(`stepup:${actor.id}`, reservation.windowStart)
-      .catch(() => undefined)
-    throw new AuthError("Step-up authentication required", 403)
-  }
-  if (rows[0] && ok) {
-    await dbRateLimitRelease(`stepup:${actor.id}`, reservation.windowStart)
-      .catch(() => console.error(JSON.stringify({
-        event: "workbench-stepup-release-failed", actorId: actor.id })))
-    return
-  }
-  // Durable append-only audit of the failure (not console-only),
-  // identical for both owners; audit failure is logged and the
-  // step-up still fails closed.
-  console.error(JSON.stringify({
-    event: "workbench-stepup-failed", actorId: actor.id, context, reason: "mismatch",
-  }))
-  await sql.query(STEP_UP_AUDIT_SQL,
-    [randomUUID(), actor.id, disposition.auditAction, context])
-    .catch(() => console.error(JSON.stringify({
-      event: "workbench-stepup-audit-failed", actorId: actor.id })))
-  if (disposition.notifyThreshold) {
-    // Cap reached: alert every owner once (outbox-backed, non-secret).
-    await notifyOwnersAndTarget(actor, null,
-      "Workbench step-up attempts blocked",
-      `Step-up authentication for an owner account was blocked after repeated failed attempts (${context}). ` +
-      "If this was not you, sign in and review owner governance immediately.").catch(() => undefined)
-  }
-  throw new AuthError("Step-up authentication required", 403)
+  const result = await verifyStepUpFlow(actor, stepUpPassword, rawContext, {
+    reserve: (actorId) => dbRateLimitReserve(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS),
+    release: (actorId, windowStart) => dbRateLimitRelease(`stepup:${actorId}`, windowStart),
+    passwordHash: async (actorId) => {
+      const rows = (await sql.query(STEP_UP_PASSWORD_HASH_SQL, [actorId])) as Array<{ password_hash: string }>
+      return rows[0]?.password_hash ?? null
+    },
+    comparePassword: (password, hash) => bcrypt.compare(password, hash),
+    audit: async (actorId, action, context) => {
+      await sql.query(STEP_UP_AUDIT_SQL, [randomUUID(), actorId, action, context])
+        .catch(() => console.error(JSON.stringify({
+          event: "workbench-stepup-audit-failed", actorId })))
+    },
+    notifyThreshold: async (_actorId, context) => {
+      // Cap reached: alert every owner once (outbox-backed, non-secret).
+      await notifyOwnersAndTarget(actor, null,
+        "Workbench step-up attempts blocked",
+        `Step-up authentication for an owner account was blocked after repeated failed attempts (${context}). ` +
+        "If this was not you, sign in and review owner governance immediately.")
+    },
+    dummyHash: DUMMY_PASSWORD_HASH,
+    logFailure: (actorId, context, reason) => console.error(JSON.stringify({
+      event: "workbench-stepup-failed", actorId, context, reason })),
+  })
+  if (!result.ok)
+    throw new AuthError(
+      result.reason === "unauthorized"
+        ? "You are not authorized for this action"
+        : "Step-up authentication required", 403)
 }
 
 /**
