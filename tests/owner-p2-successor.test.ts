@@ -22,7 +22,7 @@ async function govDb() {
   const db = new PGlite()
   for (const m of ["0001_auth_schema", "0002_password_reset_purpose",
     "0003_signup_email_verification", "0004_owner_promotion_audit",
-    "0005_decision_audit_outbox"])
+    "0005_decision_audit_outbox", "0006_outbox_stepup_audit"])
     await db.exec(read(`db/migrations/${m}.sql`))
   const seed = async (uid: string, role: string) => db.query(
     "INSERT INTO workbench_users (id,name,email,password_hash,role,status,must_change_password) VALUES ($1,$2,$3,'x',$4,'Active',FALSE)",
@@ -159,6 +159,8 @@ test("P2-3 step-up password bound: >72 bytes refused, multibyte counted in bytes
   const server = read("lib/auth-server.ts")
   // Per-actor (not IP-only) attempt bound + failure log + context.
   assert.match(server, /stepup:\$\{actor\.id\}/)
+  assert.match(server, /dbRateLimitRelease/, "successes release their reservation")
+  assert.match(server, /STEP_UP_AUDIT_SQL/, "failures are durably audited")
   assert.match(server, /stepUpPasswordAcceptable/)
   assert.match(server, /workbench-stepup-failed/)
 })
@@ -184,21 +186,22 @@ test("P2-5 outbox claim: only stale pending/failed under attempt cap, leased onc
     const seedRow = (rid: string, status: string, attempts: number, ageMin: number) =>
       db.query(
         `INSERT INTO workbench_notification_outbox
-         (id,kind,recipient,subject,body,status,attempts,created_at,updated_at)
+         (id,kind,recipient,subject,body,status,attempts,created_at,updated_at,next_attempt_at)
          VALUES ($1,'owner-change','o@example.test','s','b',$2,$3,
-                 NOW()-make_interval(mins=>$4),NOW()-make_interval(mins=>$4))`,
+                 NOW()-make_interval(mins=>$4),NOW()-make_interval(mins=>$4),
+                 NOW()-make_interval(mins=>$4) + interval '5 minutes')`,
         [rid, status, attempts, ageMin])
     await seedRow("OB-stale-failed", "failed", 1, 30)
     await seedRow("OB-stale-pending", "pending", 0, 30)
     await seedRow("OB-fresh", "failed", 1, 0)
     await seedRow("OB-sent", "sent", 1, 30)
     await seedRow("OB-capped", "failed", 5, 30)
-    const claimed = await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10])
+    const claimed = await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-p2"])
     assert.deepEqual(claimed.rows.map((r: any) => r.id).sort(),
       ["OB-stale-failed", "OB-stale-pending"])
-    assert.ok(claimed.rows.every((r: any) => r.attempts >= 1))
-    // Lease: an immediate second claim gets nothing (updated_at fresh).
-    assert.equal((await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10])).rows.length, 0)
+    assert.deepEqual(claimed.rows.map((r: any) => r.attempts).sort(), [0, 1], "claim does not burn attempts")
+    // Lease: an immediate second claim gets nothing (claim fenced).
+    assert.equal((await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-p2-b"])).rows.length, 0)
     const server = read("lib/auth-server.ts")
     assert.match(server, /export async function retryNotificationOutbox/)
     // Post-commit notify failure must not throw/misreport: the
