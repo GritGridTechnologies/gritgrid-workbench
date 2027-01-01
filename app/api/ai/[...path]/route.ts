@@ -20,7 +20,12 @@ import {
   proxyUpstreamTimeoutMs,
   selectBackendTokenKind,
 } from "@/lib/workbench-helpers"
-import { isAllowedAiMethodPath, isAllowedAiPath, isBackendAbsentAiPath } from "@/lib/ceo-centre"
+import {
+  isAllowedAiMethodPath,
+  isAllowedAiPath,
+  isBackendAbsentAiPath,
+  validateProxyQuery,
+} from "@/lib/ceo-centre"
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0", "X-Content-Type-Options": "nosniff" }
 
@@ -77,6 +82,18 @@ async function handle(
     // Exact decision routes only: a query string variant is rejected
     // before auth/upstream so it can never select the approver token.
     return NextResponse.json({ detail: "Approval decision route does not accept a query string" }, { status: 400, headers: noStore })
+  }
+  const query = validateProxyQuery(request.method, path, request.nextUrl.search)
+  if (!query.ok) {
+    // Bounded query allowlist (P2-1): unknown/duplicate/oversized/
+    // malformed parameters fail closed pre-upstream, after the
+    // backend-absent/allowlist/method/CSRF checks and before auth,
+    // token selection or upstream. The diagnostic never echoes the
+    // rejected query. Only the canonically rebuilt search crosses.
+    return NextResponse.json(
+      { detail: "Query parameters are not accepted for this AI endpoint" },
+      { status: 400, headers: { ...noStore, "X-Workbench-Pre-Forward": "query-not-allowed" } },
+    )
   }
   const authRoles = proxyAuthRoles(request.method, path)
   if (authRoles) {
@@ -146,7 +163,7 @@ async function handle(
     }
     const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`
     const response = await proxyAiRequest(
-      `${upstreamPath}${request.nextUrl.search}`,
+      `${upstreamPath}${query.search}`,
       // Forward the client-disconnect signal so a gone browser cancels
       // the upstream wait instead of running to the full timeout (R89).
       // Only method/body/signal cross: no caller headers ever do.

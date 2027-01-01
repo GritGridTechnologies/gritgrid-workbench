@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { register } from "node:module"
 import test from "node:test"
+import { validateProxyQuery } from "../lib/ceo-centre.ts"
 import type { WorkbenchRole } from "../lib/workbench-helpers.ts"
 import { routeTestState } from "./stubs/route-test-state.ts"
 
@@ -530,4 +531,158 @@ test("route R89: proxy aborted-before-forward -> 408 marked pre-forward, never o
   const body = await response.json() as { detail: string }
   assert.match(body.detail, /aborted before forwarding/)
   assert.doesNotMatch(body.detail, /outcome is unknown|do not resubmit/)
+})
+
+
+/**
+ * P2-1 bounded query allowlist (Astra R159/R165): the raw query string
+ * must never be forwarded verbatim. Only client-sent parameters cross
+ * (tasks.status, memory.query, approvals.status, events/runs.limit),
+ * canonically rebuilt; everything else fails closed pre-upstream.
+ */
+test("route query: allowlisted parameters pass through canonically rebuilt", async () => {
+  const cases: Array<[string, string[], string]> = [
+    ["tasks?status=running", ["tasks"], "/tasks?status=running"],
+    ["tasks?status=waiting_for_approval", ["tasks"], "/tasks?status=waiting_for_approval"],
+    ["approvals?status=pending", ["approvals"], "/approvals?status=pending"],
+    ["events?limit=100", ["events"], "/events?limit=100"],
+    ["runs?limit=1", ["runs"], "/runs?limit=1"],
+    ["runs?limit=1000", ["runs"], "/runs?limit=1000"],
+    ["memory?query=hello%20world", ["memory"], "/memory?query=hello%20world"],
+    // Encoded separators stay inside the value and are re-encoded.
+    ["memory?query=a%26b%3Dc", ["memory"], "/memory?query=a%26b%3Dc"],
+    ["tasks", ["tasks"], "/tasks"],
+  ]
+  for (const [path, segments, upstreamPath] of cases) {
+    const { response, upstream } = await call("GET", path, "EMPLOYEE", 200, { segments })
+    assert.equal(response.status, 200, path)
+    assert.equal(upstream.length, 1, path)
+    assert.equal(upstream[0].path, upstreamPath, path)
+  }
+})
+
+test("route query: unknown/speculative/duplicate/oversized params fail closed pre-upstream", async () => {
+  const bad: Array<[string, string[]]> = [
+    ["tasks?foo=1", ["tasks"]],
+    ["tasks?limit=10", ["tasks"]], // right param, wrong route
+    ["artifacts?status=ready", ["artifacts"]], // speculative, no call site
+    ["artifacts?limit=10", ["artifacts"]],
+    ["memory?memory_type=note", ["memory"]], // speculative, no call site
+    ["approvals?status=consumed", ["approvals"]], // backend-only status excluded
+    ["approvals?status=Pending", ["approvals"]],
+    ["tasks?status=running&status=failed", ["tasks"]], // duplicate
+    ["tasks?%73tatus=running", ["tasks"]], // encoded key never aliases
+    ["tasks?status", ["tasks"]], // no =
+    ["tasks?status=", ["tasks"]], // empty value
+    ["tasks?status=running&", ["tasks"]], // empty segment
+    ["tasks?status=a=b", ["tasks"]], // raw second =
+    ["events?limit=0", ["events"]],
+    ["events?limit=1001", ["events"]],
+    ["events?limit=01", ["events"]],
+    ["events?limit=-1", ["events"]],
+    ["events?limit=1.5", ["events"]],
+    ["events?limit=abc", ["events"]],
+    ["tasks?status=" + "a".repeat(33), ["tasks"]], // oversized value
+    ["memory?query=" + "a".repeat(257), ["memory"]], // oversized value
+    ["memory?query=" + "a".repeat(2000), ["memory"]], // oversized raw search
+    ["health?x=1", ["health"]], // public route still rejects query
+    ["agents?status=running", ["agents"]],
+    ["workforce/status?limit=1", ["workforce", "status"]],
+  ]
+  for (const [path, segments] of bad) {
+    const { response, upstream } = await call("GET", path, "OWNER", 200, { segments })
+    assert.equal(response.status, 400, path)
+    assert.equal(response.headers.get("x-workbench-pre-forward"), "query-not-allowed", path)
+    assert.equal(upstream.length, 0, path)
+    const body = (await response.json()) as { detail: string }
+    assert.equal(body.detail, "Query parameters are not accepted for this AI endpoint", path)
+  }
+})
+
+test("route query: precedence backend-absent/unknown/method/CSRF before query-400, query before auth", async () => {
+  // Backend-absent + bad query -> 404 backend-absent, not 400.
+  const absent = await call("POST", "orchestrator/techie/run?x=1", "OWNER", 200, {
+    segments: ["orchestrator", "techie", "run"],
+  })
+  assert.equal(absent.response.status, 404)
+  assert.equal(absent.response.headers.get("x-workbench-pre-forward"), "backend-absent-route")
+  assert.equal(absent.upstream.length, 0)
+  // Unknown path + query -> 404 route-not-allowed.
+  const unknown = await call("GET", "nope?x=1", "OWNER", 200, { segments: ["nope"] })
+  assert.equal(unknown.response.status, 404)
+  assert.equal(unknown.response.headers.get("x-workbench-pre-forward"), "route-not-allowed")
+  // Wrong method + query -> 405.
+  const method = await call("DELETE", "tasks?status=running", "OWNER", 200, { segments: ["tasks"] })
+  assert.equal(method.response.status, 405)
+  assert.equal(method.response.headers.get("x-workbench-pre-forward"), "method-not-allowed")
+  // Cross-site mutation + query -> CSRF 403 first.
+  const csrf = await call("POST", "tasks?status=running", "OWNER", 200, {
+    segments: ["tasks"],
+    headers: { origin: "https://evil.example" },
+  })
+  assert.equal(csrf.response.status, 403)
+  assert.equal(csrf.response.headers.get("x-workbench-pre-forward"), "csrf-rejected")
+  assert.equal(csrf.upstream.length, 0)
+  // Query validation precedes auth: logged-out bad query -> 400,
+  // logged-out valid query -> 401 login-first, neither reaches upstream.
+  const anonBad = await call("GET", "tasks?foo=1", null, 200, { segments: ["tasks"] })
+  assert.equal(anonBad.response.status, 400)
+  assert.equal(anonBad.upstream.length, 0)
+  const anonGood = await call("GET", "tasks?status=running", null, 200, { segments: ["tasks"] })
+  assert.equal(anonGood.response.status, 401)
+  assert.equal(anonGood.upstream.length, 0)
+})
+
+test("route query: mutation+query is definitive pre-forward 400, outcome rules unchanged", async () => {
+  // No mutation shape accepts query parameters; rejection is marked
+  // pre-forward (never outcome-unknown, never approver token).
+  const mut = await call("POST", "tasks?status=running", "MANAGER", 200, { segments: ["tasks"] })
+  assert.equal(mut.response.status, 400)
+  assert.equal(mut.response.headers.get("x-workbench-pre-forward"), "query-not-allowed")
+  assert.equal(mut.upstream.length, 0)
+  // Approval decision keeps its exact no-query 400 before auth/role.
+  const decision = await call("POST", "approvals/1/approve?x=1", "MANAGER", 200, {
+    segments: ["approvals", "1", "approve"],
+  })
+  assert.equal(decision.response.status, 400)
+  assert.deepEqual(await decision.response.json(), {
+    detail: "Approval decision route does not accept a query string",
+  })
+  assert.equal(decision.upstream.length, 0)
+  // Mutation without query still forwards and 5xx stays outcome-unknown.
+  const forwarded = await call("POST", "tasks", "MANAGER", 500, { segments: ["tasks"] })
+  assert.equal(forwarded.response.status, 504)
+  assert.equal(forwarded.upstream.length, 1)
+})
+
+test("validateProxyQuery unit: malformed encodings, control/bidi, raw non-ASCII rejected", () => {
+  const bad: Array<[string, string, string]> = [
+    ["GET", "memory", "?query=a%00b"], // NUL
+    ["GET", "memory", "?query=a%1fb"], // C0 control
+    ["GET", "memory", "?query=a%c2%85b"], // C1 control U+0085
+    ["GET", "memory", "?query=a%e2%80%aeb"], // bidi override U+202E
+    ["GET", "memory", "?query=a%e2%81%a6b"], // bidi isolate U+2066
+    ["GET", "memory", "?query=%20%20"], // whitespace-only
+    ["GET", "memory", "?query=a+b"], // raw plus ambiguous
+    ["GET", "memory", "?query=a%zz"], // malformed escape
+    ["GET", "memory", "?query=a%"], // truncated escape
+    ["GET", "memory", "?query=%ff%fe"], // invalid UTF-8
+    ["GET", "memory", "?query=caf\u00e9"], // raw non-ASCII
+    ["GET", "memory", "?query=a b"], // raw space
+    ["GET", "memory", "?query=a#b"], // fragment marker
+    ["GET", "tasks", "?"], // empty query
+    ["GET", "tasks", "status=running"], // missing ?
+    ["POST", "tasks", "?status=running"], // mutation shape, no query
+    ["GET", "tasks/1", "?status=running"], // detail shape, no query
+    ["GET", "approvals/1/approve", "?x=1"],
+  ]
+  for (const [method, path, search] of bad) {
+    assert.deepEqual(validateProxyQuery(method, path, search), { ok: false }, search)
+  }
+  // Percent-encoded non-ASCII search text is legitimate and rebuilds.
+  assert.deepEqual(validateProxyQuery("GET", "memory", "?query=caf%C3%A9"), {
+    ok: true,
+    search: "?query=caf%C3%A9",
+  })
+  assert.deepEqual(validateProxyQuery("GET", "health", ""), { ok: true, search: "" })
 })

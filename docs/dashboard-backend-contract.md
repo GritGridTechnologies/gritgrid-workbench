@@ -1,7 +1,7 @@
 # Dashboard ↔ backend contract (Workbench → Render)
 
 Status: contract of record for the draft Workbench stack (stacked
-successor on gritgrid-workbench #48). This document describes what the Workbench
+successor on gritgrid-workbench #49). This document describes what the Workbench
 proxy will forward today; it is not proof of live authenticated
 integration. Authenticated/backend-linked E2E remains NOT VERIFIED
 until an owner-controlled session completes the smoke checklist at
@@ -20,6 +20,18 @@ authorised by this document.
   (`isAllowedAiMethodPath` in `lib/ceo-centre.ts`). Any other path is
   a pre-forward 404 and any other verb on a known path is a
   pre-forward 405; no backend credential is attached to either.
+- Query strings are allowlisted per route and never forwarded
+  verbatim (`validateProxyQuery` in `lib/ceo-centre.ts`): only
+  `GET tasks?status`, `GET memory?query`, `GET approvals?status`
+  (pending/approved/rejected only) and `GET events|runs?limit`
+  (1-1000) may carry a parameter, each value-validated and the
+  forwarded search canonically rebuilt. Every other shape accepts
+  no query parameters. Unknown, duplicate, malformed, encoded-key,
+  oversized (raw search over 1024 chars) or control/bidi-bearing
+  input is a pre-forward 400 (`query-not-allowed`) with no echo of
+  the rejected query, checked after backend-absent/allowlist/
+  method/CSRF and before auth or upstream. Approval-decision
+  routes keep their exact no-query rule.
 - Mutations additionally require same-origin (Origin/Sec-Fetch-Site)
   and a JSON content type, a bounded body, and a Workbench session
   with the role in the table (`proxyAuthRoles`).

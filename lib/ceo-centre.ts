@@ -94,6 +94,150 @@ export function isAllowedAiMethodPath(method: string, path: string): boolean {
   )
 }
 
+/**
+ * Bounded per-route query-parameter allowlist for the /api/ai proxy
+ * (P2-1, Astra R159/R165). The raw query string is never forwarded
+ * verbatim: only the parameters the dashboard client actually sends
+ * (lib/ai/client.ts audit at the #49 head: tasks.status, memory.query,
+ * approvals.status, events/runs.limit) may cross, each value-validated,
+ * and the forwarded search is canonically rebuilt from the validated
+ * pairs. Every other method+path shape accepts no query parameters at
+ * all — including speculative artifacts status/limit and
+ * memory_type, which no call site sends. Unknown, duplicate,
+ * malformed, encoded-key, oversized or control/bidi-bearing input
+ * fails closed pre-upstream; nothing is stripped or truncated, since
+ * silently widening a result set is worse than a visible 400.
+ * Approvals status excludes the backend "consumed" value: the client
+ * contract is pending/approved/rejected only. Limit ceiling 1000
+ * (R159) vs 100 (R162) and the status vocabularies remain GPT
+ * dispositions owed; the bounds here are the conservative build-core
+ * choice and must be revisited if GPT rules otherwise.
+ */
+export type ProxyQueryResult = { ok: true; search: string } | { ok: false }
+
+const MAX_RAW_SEARCH_LENGTH = 1024
+const MAX_MEMORY_QUERY_LENGTH = 256
+const MAX_LIMIT = 1000
+// C0/C1 controls, DEL, bidi overrides/isolates and directional marks
+// must never ride a forwarded query value into upstream logs.
+const FORBIDDEN_QUERY_CHARS =
+  /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/
+
+interface ProxyQueryParamPolicy {
+  name: string
+  validate: (value: string) => boolean
+}
+
+const QUERY_POLICIES: ReadonlyArray<{
+  method: string
+  pattern: RegExp
+  params: readonly ProxyQueryParamPolicy[]
+}> = [
+  {
+    method: "GET",
+    pattern: /^tasks$/,
+    params: [
+      { name: "status", validate: (v) => /^[a-z][a-z0-9_-]{0,31}$/.test(v) },
+    ],
+  },
+  {
+    method: "GET",
+    pattern: /^memory$/,
+    params: [
+      {
+        name: "query",
+        validate: (v) =>
+          [...v].length <= MAX_MEMORY_QUERY_LENGTH &&
+          v.trim().length > 0 &&
+          !FORBIDDEN_QUERY_CHARS.test(v),
+      },
+    ],
+  },
+  {
+    method: "GET",
+    pattern: /^approvals$/,
+    params: [
+      {
+        name: "status",
+        validate: (v) => v === "pending" || v === "approved" || v === "rejected",
+      },
+    ],
+  },
+  {
+    method: "GET",
+    pattern: /^events$/,
+    params: [{ name: "limit", validate: isBoundedLimit }],
+  },
+  {
+    method: "GET",
+    pattern: /^runs$/,
+    params: [{ name: "limit", validate: isBoundedLimit }],
+  },
+]
+
+function isBoundedLimit(value: string): boolean {
+  // Canonical decimal only: no sign, spaces, leading zeros or fractions.
+  if (!/^[1-9][0-9]{0,3}$/.test(value)) return false
+  return Number(value) <= MAX_LIMIT
+}
+
+function strictDecodeQueryValue(raw: string): string | null {
+  // Raw "+" is form-encoding for space; the dashboard client always
+  // percent-encodes, so a raw plus is ambiguous hand-crafted input.
+  if (raw.includes("+")) return null
+  // Every % must be a well-formed escape before decoding.
+  if (/%(?![0-9A-Fa-f]{2})/.test(raw)) return null
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    return null // invalid UTF-8 sequence
+  }
+}
+
+export function validateProxyQuery(
+  method: string,
+  path: string,
+  rawSearch: string,
+): ProxyQueryResult {
+  if (rawSearch === "") return { ok: true, search: "" }
+  if (!rawSearch.startsWith("?") || rawSearch.length > MAX_RAW_SEARCH_LENGTH) {
+    return { ok: false }
+  }
+  // Raw search must be plain ASCII with no spaces, controls or
+  // fragment marker; non-ASCII values arrive percent-encoded from the
+  // client and are judged after strict decoding, never raw.
+  if (/[^\x21-\x7e]/.test(rawSearch) || rawSearch.includes("#")) {
+    return { ok: false }
+  }
+  const policy = QUERY_POLICIES.find(
+    (entry) => entry.method === method.toUpperCase() && entry.pattern.test(path),
+  )
+  if (!policy) return { ok: false }
+  const segments = rawSearch.slice(1).split("&")
+  if (segments.length > policy.params.length) return { ok: false }
+  const seen = new Set<string>()
+  const pairs: string[] = []
+  for (const segment of segments) {
+    const eq = segment.indexOf("=")
+    // Exactly one raw "=" per segment: encoded separators (%26/%3D)
+    // stay inside the value and are re-encoded on rebuild.
+    if (eq <= 0 || segment.indexOf("=", eq + 1) !== -1) return { ok: false }
+    const key = segment.slice(0, eq)
+    // Plain-spelling keys only: an encoded key (%73tatus) never
+    // aliases an allowlisted parameter.
+    if (!/^[a-z][a-z0-9_]{0,31}$/.test(key) || seen.has(key)) return { ok: false }
+    seen.add(key)
+    const param = policy.params.find((entry) => entry.name === key)
+    if (!param) return { ok: false }
+    const value = strictDecodeQueryValue(segment.slice(eq + 1))
+    if (value === null || value === "" || !param.validate(value)) {
+      return { ok: false }
+    }
+    pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+  }
+  return { ok: true, search: `?${pairs.join("&")}` }
+}
+
 export type AgentAvailability = "available" | "unavailable" | "unknown"
 
 export function agentAvailability(agent: AgentSummary): AgentAvailability {
