@@ -37,7 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
-import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, workforceStatusIsValid } from "@/lib/workbench-helpers"
+import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, mergeApprovalLists, workforceStatusIsValid } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
   deriveBackendStatus,
@@ -131,6 +131,10 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   // single source every view classifies via resourceState/resourceCopy;
   // failures are never reduced to a boolean (issue #8 review P1).
   const [resourceErrorStatuses, setResourceErrorStatuses] = React.useState<Record<string, number | null>>({})
+  // True when some (not all) approval lists failed: the loaded lists
+  // still render, labelled incomplete, instead of one failed history
+  // call discarding pending approvals too (GPT 8277730559 residual).
+  const [approvalsPartial, setApprovalsPartial] = React.useState(false)
   const [healthOk, setHealthOk] = React.useState<boolean | null>(null)
   const [profileOpen, setProfileOpen] = React.useState(false)
   const loadInFlight = React.useRef(false)
@@ -148,12 +152,28 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     const results = await Promise.allSettled([
       aiClient.getHealth(), aiClient.getAgents(), aiClient.getTasks(),
       // Approval history explicitly requests approved/rejected; the
-      // pending-default list alone never populates history.
-      Promise.all([
+      // pending-default list alone never populates history. Settled
+      // individually: one failed list must not discard the others
+      // (partial failure), and overlapping ids are deduped with a
+      // terminal record winning over a pending copy. Only when every
+      // list fails is approvals itself a failed resource.
+      Promise.allSettled([
         aiClient.getApprovals("pending"),
         aiClient.getApprovals("approved"),
         aiClient.getApprovals("rejected"),
-      ]).then(([pending, approved, rejected]) => [...pending, ...approved, ...rejected]),
+      ]).then((lists) => {
+        const loaded = lists.filter(
+          (list): list is PromiseFulfilledResult<ApprovalRecord[]> => list.status === "fulfilled",
+        )
+        if (loaded.length === 0) {
+          const first = lists[0]
+          throw first.status === "rejected" ? first.reason : new Error("Approvals could not be loaded")
+        }
+        return {
+          approvals: mergeApprovalLists(loaded.map((list) => list.value)),
+          partial: loaded.length < lists.length,
+        }
+      }),
       aiClient.getArtifacts(), aiClient.getProviders(), aiClient.getWorkforceStatus(), aiClient.getRuns(50), aiClient.getEvents(50),
     ])
     const [healthResult, agentsResult, tasksResult, approvalsResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
@@ -165,8 +185,11 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
     if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
     if (approvalsResult.status === "fulfilled") {
-      setAllApprovals(approvalsResult.value)
-      setApprovals(approvalsResult.value.filter((approval) => approval.status === "pending"))
+      setAllApprovals(approvalsResult.value.approvals)
+      setApprovals(approvalsResult.value.approvals.filter((approval) => approval.status === "pending"))
+      setApprovalsPartial(approvalsResult.value.partial)
+    } else {
+      setApprovalsPartial(false)
     }
     if (artifactsResult.status === "fulfilled") setArtifacts(artifactsResult.value)
     if (providersResult.status === "fulfilled") { setProviders(providersResult.value.providers); setProviderRouting(providersResult.value.routing ?? {}) }
@@ -189,9 +212,10 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
       const first = resourceResults[0]
       const guestRestricted = resourceResults.every((result) => result.status === "rejected" && result.reason instanceof AiApiError && (result.reason.status === 401 || result.reason.status === 403))
       setError(guestRestricted ? "Workforce data requires sign-in. The backend responded, but protected data is restricted to signed-in users." : first.status === "rejected" ? errorMessage(first.reason, "Backend data could not be loaded.") : "Backend data could not be loaded.")
-    } else if (resourceResults.some((result) => result.status === "rejected")) {
+    } else if (resourceResults.some((result) => result.status === "rejected")
+      || (approvalsResult.status === "fulfilled" && approvalsResult.value.partial)) {
       const failures = resourceResults.filter((result) => result.status === "rejected")
-      const guestOnly = failures.every((result) => result.status === "rejected" && result.reason instanceof AiApiError && (result.reason.status === 401 || result.reason.status === 403))
+      const guestOnly = failures.length > 0 && failures.every((result) => result.status === "rejected" && result.reason instanceof AiApiError && (result.reason.status === 401 || result.reason.status === 403))
       setError(guestOnly
         ? "Some workforce data requires sign-in; the restricted sections are marked sign-in required while the backend health check passed."
         : "Some workforce data could not be loaded; each section below shows its own status while the backend health check passed.")
@@ -307,7 +331,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
         {view === "Agents" && <Agents agents={agents} loading={loading} errorStatus={resourceErrorStatuses.agents ?? null} />}
         {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role)} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
         {view === "Workflows" && <Workflows tasks={tasks} runs={runs} events={events} loading={loading} tasksErrorStatus={resourceErrorStatuses.tasks ?? null} runsErrorStatus={resourceErrorStatuses.runs ?? null} eventsErrorStatus={resourceErrorStatuses.events ?? null} canAct={canMutate(user?.role)} busyId={busyId} onResume={(id) => void resumeWorkflow(id)} onSelectTask={openTask} />}
-        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")}  loading={loading} errorStatus={resourceErrorStatuses.approvals ?? null} canDecide={canDecideApproval(user?.role)} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true)} busyId={busyId} />}
+        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")} partial={approvalsPartial} loading={loading} errorStatus={resourceErrorStatuses.approvals ?? null} canDecide={canDecideApproval(user?.role)} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true)} busyId={busyId} />}
         {view === "Artifacts" && <Artifacts artifacts={artifacts} loading={loading} errorStatus={resourceErrorStatuses.artifacts ?? null} />}
         {view === "Providers" && <Providers providers={providers} routing={providerRouting} loading={loading} errorStatus={resourceErrorStatuses.providers ?? null} />}
         <footer className="workbenchFooter">GritGrid Technologies · AI Workforce Control Center · <span>Server-side API gateway</span></footer>
@@ -341,7 +365,7 @@ function Tasks({ tasks, loading, errorStatus, filter, setFilter, query, setQuery
 
 export function TaskDetail({ task, loading, error, onClose }: { task: TaskRecord; loading?: boolean; error?: string | null; onClose: () => void }) { const approval = task.approvals?.[0]; return <aside className="taskDetail surfacePanel"><button className="closeDetail" onClick={onClose} aria-label="Back to tasks"><X /></button><span className="workbenchEyebrow">TASK DETAIL</span><h3>{task.title}</h3><StatusBadge value={task.status || "unknown"} /><dl className="detailList"><div><dt>Task ID</dt><dd>{task.task_id}</dd></div><div><dt>Agent</dt><dd>{labelize(task.assigned_agent)}</dd></div><div><dt>Priority</dt><dd>{labelize(task.priority)}</dd></div><div><dt>Created</dt><dd>{formatDate(task.created_at)}</dd></div><div><dt>Updated</dt><dd>{formatDate(task.completed_at ?? task.started_at ?? task.created_at)}</dd></div><div><dt>Approval</dt><dd>{approval ? labelize(approval.status) : "Not required"}</dd></div><div><dt>Dependencies</dt><dd>{task.depends_on?.length ? task.depends_on.join(" → ") : "None reported"}</dd></div><div><dt>Artifacts</dt><dd>{task.artifacts?.length ?? 0}</dd></div></dl><section className="detailSection"><h4>Description</h4><p>{task.description || "No description provided."}</p></section><section className="detailSection"><h4>Input</h4>{Object.keys(task.input_data ?? {}).length ? <pre className="jsonBlock">{JSON.stringify(task.input_data, null, 2)}</pre> : <p>No input data provided.</p>}</section>{loading && <div className="loadingBox">Loading full task details...</div>}{error && <div className="detailError">{error}</div>}{task.error && <div className="detailError">{task.error}</div>}{task.artifacts?.length ? <div className="detailArtifacts">{task.artifacts.map((artifact) => <span key={artifact.artifact_id}>{artifact.artifact_type}</span>)}</div> : <section className="detailSection"><h4>Artifacts</h4><p>No artifacts reported.</p></section>}{task.output_data ? <section className="detailSection"><h4>Output</h4><pre className="jsonBlock">{JSON.stringify(task.output_data, null, 2)}</pre></section> : <section className="detailSection"><h4>Output</h4><p>No output reported.</p></section>}</aside> }
 
-function Approvals({ approvals, history, loading, errorStatus, canDecide, signedIn, onDecision, busyId }: { approvals: ApprovalRecord[]; history: ApprovalRecord[]; loading: boolean; errorStatus: number | null; canDecide: boolean; signedIn: boolean; onDecision: (approval: ApprovalRecord, decision: "approve" | "reject") => void; busyId: string | number | null }) { const copy = resourceCopy({ loading, errorStatus, count: approvals.length, noun: "approvals", emptyTitle: "No approvals require your attention.", emptyDetail: "The backend has no pending approval decisions.", readyBadge: `${approvals.length} pending` }); return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">HUMAN GATE</span><h3>Approval center</h3></div><StatusBadge value={copy.badge} /></div>{!canDecide && <p>{signedIn ? "Approval decisions are restricted to the owner." : "Sign in as the owner to decide approvals."}</p>}{copy.state === "loading" ? <div className="loadingBox">Loading approvals...</div> : copy.state !== "ready" ? <Empty title={copy.title} detail={copy.detail} /> : approvals.length ? <div className="approvalList">{approvals.map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalIcon"><ShieldCheck className="size-5" /></div><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Task {approval.task_id ?? "not reported"} · Requested by {approval.requested_by || "not reported"} · {formatDate(approval.created_at)}</small></div><div className="approvalActions"><button className="approveButton" disabled={busyId === approval.id || !canDecide} onClick={() => onDecision(approval, "approve")}><Check className="size-4" />Approve</button><button className="rejectButton" disabled={busyId === approval.id || !canDecide} onClick={() => onDecision(approval, "reject")}><X className="size-4" />Reject</button></div></article>)}</div> : <Empty title={copy.title} detail={copy.detail} />}{history.length > 0 && <><div className="panelHeader"><div><span className="workbenchEyebrow">DECISION HISTORY</span><h3>Recent decisions</h3></div></div><div className="approvalList">{history.slice(0, 20).map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Requested by {approval.requested_by || "not reported"}{approval.approved_by ? ` · Decided by ${approval.approved_by}` : ""} · {formatDate(approval.resolved_at ?? approval.created_at)}</small></div><StatusBadge value={approval.status} /></article>)}</div></>}</section> }
+function Approvals({ approvals, history, partial, loading, errorStatus, canDecide, signedIn, onDecision, busyId }: { approvals: ApprovalRecord[]; history: ApprovalRecord[]; partial: boolean; loading: boolean; errorStatus: number | null; canDecide: boolean; signedIn: boolean; onDecision: (approval: ApprovalRecord, decision: "approve" | "reject") => void; busyId: string | number | null }) { const copy = resourceCopy({ loading, errorStatus, count: approvals.length, noun: "approvals", emptyTitle: "No approvals require your attention.", emptyDetail: "The backend has no pending approval decisions.", readyBadge: `${approvals.length} pending` }); return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">HUMAN GATE</span><h3>Approval center</h3></div><StatusBadge value={copy.badge} /></div>{!canDecide && <p>{signedIn ? "Approval decisions are restricted to the owner." : "Sign in as the owner to decide approvals."}</p>}{partial && <p role="alert">Some approval lists could not be loaded, so this view may be incomplete. Showing the lists that loaded; retry shortly.</p>}{copy.state === "loading" ? <div className="loadingBox">Loading approvals...</div> : copy.state !== "ready" ? <Empty title={copy.title} detail={copy.detail} /> : approvals.length ? <div className="approvalList">{approvals.map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalIcon"><ShieldCheck className="size-5" /></div><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Task {approval.task_id ?? "not reported"} · Requested by {approval.requested_by || "not reported"} · {formatDate(approval.created_at)}</small></div><div className="approvalActions"><button className="approveButton" disabled={busyId === approval.id || !canDecide} onClick={() => onDecision(approval, "approve")}><Check className="size-4" />Approve</button><button className="rejectButton" disabled={busyId === approval.id || !canDecide} onClick={() => onDecision(approval, "reject")}><X className="size-4" />Reject</button></div></article>)}</div> : <Empty title={copy.title} detail={copy.detail} />}{history.length > 0 && <><div className="panelHeader"><div><span className="workbenchEyebrow">DECISION HISTORY</span><h3>Recent decisions</h3></div></div><div className="approvalList">{history.slice(0, 20).map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Requested by {approval.requested_by || "not reported"}{approval.approved_by ? ` · Decided by ${approval.approved_by}` : ""} · {formatDate(approval.resolved_at ?? approval.created_at)}</small></div><StatusBadge value={approval.status} /></article>)}</div></>}</section> }
 
 function Artifacts({ artifacts, loading, errorStatus }: { artifacts: ArtifactRecord[]; loading: boolean; errorStatus: number | null }) {
   const copy = resourceCopy({ loading, errorStatus, count: artifacts.length, noun: "artifacts", emptyTitle: "No artifacts have been created yet.", emptyDetail: "Artifacts will appear when backend tasks produce them." })
