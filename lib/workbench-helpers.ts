@@ -226,8 +226,26 @@ const CANONICAL_CONFIG_DETAILS: ReadonlyMap<string, BackendFailure> = new Map([
  * contract problems are never misreported as backend downtime.
  * `status` is the HTTP status seen by the browser (0 = network/timeout).
  */
-export function classifyBackendFailure(status: number, detail?: string): BackendFailure {
+export function classifyBackendFailure(
+  status: number,
+  detail?: string,
+  outcomeUnknown?: boolean,
+): BackendFailure {
   const text = (detail ?? "").trim().toLowerCase()
+  // Authoritative method-aware signal (AiApiError.outcomeUnknown):
+  // when the caller supplies it, it decides — a true flag is
+  // outcome-unknown whatever status/detail accompany it, and a
+  // false flag (definite 4xx, marked pre-forward, any read) must
+  // not be reclassified by a spoofed outcome-unknown detail prefix.
+  // The detail-prefix path below remains only for legacy callers
+  // that cannot supply the flag.
+  if (outcomeUnknown === true) {
+    return {
+      kind: "outcome-unknown",
+      message:
+        "The outcome is unknown — the backend may already have applied this change. Check the persisted state before retrying; do not resubmit blindly.",
+    }
+  }
   // Anti-spoof (GPT 8276803082): only our canonical outcome-unknown
   // detail prefixes classify as outcome-unknown. An upstream/user
   // detail merely containing the phrase (e.g. a 401 note) must not
@@ -236,8 +254,9 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
   // make the UI more cautious (check-before-retry), never invite a
   // duplicate retry.
   if (
-    text.startsWith("ai workforce backend outcome is unknown")
-    || text.startsWith("ai workforce backend timed out; the outcome is unknown")
+    outcomeUnknown === undefined
+    && (text.startsWith("ai workforce backend outcome is unknown")
+      || text.startsWith("ai workforce backend timed out; the outcome is unknown"))
   ) {
     // Outcome-unknown wins first (Astra 8275897925): a post-forward
     // ambiguous mutation failure must never be reclassified as session,

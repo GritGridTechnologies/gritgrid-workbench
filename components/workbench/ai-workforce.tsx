@@ -26,7 +26,8 @@ import {
 } from "lucide-react"
 import { useAuth } from "@/lib/auth"
 import { cn } from "@/lib/utils"
-import { canDecideApproval } from "@/lib/workbench-helpers"
+import { AiApiError } from "@/lib/ai/client"
+import { canDecideApproval, classifyBackendFailure } from "@/lib/workbench-helpers"
 import type {
   AgentSummary,
   ApprovalRecord,
@@ -102,17 +103,45 @@ const sectionMeta: Record<Section, { eyebrow: string; title: string; description
 }
 
 async function requestAi<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/ai/${path}`, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
-    cache: "no-store",
-  })
+  // Method-aware like lib/ai/client request(): an ambiguous mutation
+  // failure (post-forward 5xx/408/429 unmarked, network failure) is
+  // outcome-unknown and must never surface as a blind-retry invite;
+  // definite/pre-forward/read failures are not. Upstream detail text
+  // is carried only for exact-match classifier diagnostics and is
+  // never echoed to the UI by friendlyError below.
+  const mutation = (init?.method ?? "GET").toUpperCase() !== "GET"
+  let response: Response
+  try {
+    response = await fetch(`/api/ai/${path}`, {
+      ...init,
+      headers: { "Content-Type": "application/json", ...init?.headers },
+      cache: "no-store",
+    })
+  } catch {
+    throw new AiApiError(
+      mutation
+        ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+        : "AI Workforce backend is unavailable",
+      0,
+      mutation,
+    )
+  }
   const payload = await response.json().catch(() => null)
   if (!response.ok) {
-    const detail = payload && typeof payload === "object" && "detail" in payload ? payload.detail : null
-    const error = new Error(typeof detail === "string" ? detail : `Request failed with ${response.status}`)
-    error.name = `HTTP_${response.status}`
-    throw error
+    const preForward = response.headers.get("X-Workbench-Pre-Forward") !== null
+    const outcomeUnknown =
+      mutation && (response.status >= 500 || response.status === 408 || response.status === 429) && !preForward
+    const detail = payload && typeof payload === "object" && "detail" in payload
+      && typeof payload.detail === "string" && payload.detail.trim() !== ""
+      ? payload.detail
+      : `AI backend returned ${response.status}`
+    throw new AiApiError(
+      outcomeUnknown
+        ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+        : detail,
+      outcomeUnknown ? 504 : response.status,
+      outcomeUnknown,
+    )
   }
   return payload as T
 }
@@ -127,13 +156,12 @@ function labelize(value: string) {
 }
 
 function friendlyError(error: unknown) {
-  if (!(error instanceof Error)) return "The request could not be completed."
-  if (error.name === "HTTP_401") return "Your session has expired. Sign in again to continue."
-  if (error.name === "HTTP_403") return "Your account is not authorized for this action."
-  if (error.name === "HTTP_404") return "This backend operation is not available."
-  if (error.name === "HTTP_502" || error.name === "HTTP_503") return "The AI Workforce backend is unavailable. Try again shortly."
-  if (error.message.includes("timed out")) return "The AI Workforce backend timed out. Try again shortly."
-  return error.message
+  // Classifier copy only, driven by the authoritative outcomeUnknown
+  // flag: raw upstream/proxy detail is never echoed, and an ambiguous
+  // mutation (incl. mutation timeout 504) is check-before-retry,
+  // never "try again shortly".
+  if (!(error instanceof AiApiError)) return "The request could not be completed."
+  return classifyBackendFailure(error.status, error.message, error.outcomeUnknown).message
 }
 
 function StatusBadge({ value }: { value: string }) {
@@ -220,7 +248,7 @@ export function AiWorkforce() {
     if (approvalsResult.status === "fulfilled") setApprovals(approvalsResult.value)
     if (memoryResult.status === "fulfilled") setMemory(memoryResult.value)
     const rejected = results.find((result): result is PromiseRejectedResult => result.status === "rejected")
-    if (rejected) setError(rejected.reason instanceof Error ? rejected.reason.message : "AI Workforce backend is unavailable")
+    if (rejected) setError(friendlyError(rejected.reason))
     setLoading(false)
     setRefreshing(false)
   }, [])
