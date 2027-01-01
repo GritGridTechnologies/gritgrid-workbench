@@ -378,6 +378,26 @@ SELECT
   (SELECT COUNT(*)::int FROM invalidated_resets) AS invalidated_resets
 FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
 
+/** Q1 guarded completions: snapshot role must still match at
+ * completion, under FOR SHARE conflicting with promotion FOR UPDATE.
+ * Promotion-first => no row (abort); completion-first => promotion
+ * then revokes the artefact. Params: sessionId,userId,tokenHash,expiresAt,role. */
+export const SESSION_ISSUE_SQL = `
+INSERT INTO workbench_sessions (id, user_id, token_hash, expires_at)
+SELECT $1, u.id, $3, $4 FROM workbench_users u
+WHERE u.id = $2 AND u.role = $5 AND u.status = 'Active'
+  AND u.must_change_password = FALSE
+FOR SHARE OF u
+RETURNING id`
+
+/** Params: passwordHash,userId,mustChangePassword,role. */
+export const PASSWORD_RESET_COMPLETION_SQL = `
+UPDATE workbench_users
+SET password_hash = $1, must_change_password = FALSE, updated_at = NOW()
+WHERE id = $2 AND status = 'Active'
+  AND must_change_password = $3 AND role = $4
+RETURNING id`
+
 export type OwnerPromotionRow = {
   actor_is_owner: boolean
   target_id: string | null
