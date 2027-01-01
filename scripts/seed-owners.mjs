@@ -1,7 +1,7 @@
 import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
-import { generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./owner-provisioning.mjs"
+import { BOOTSTRAP_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./owner-provisioning.mjs"
 import { requireMigratedSchema } from "./migration-lib.mjs"
 
 /**
@@ -65,13 +65,17 @@ for (let i = 0; i < plan.length; i++) {
   const temporaryPassword = generateTemporaryPassword()
   const passwordHash = await bcrypt.hash(temporaryPassword, 12)
   const id = `USR-${randomUUID()}`
-  // Insert-only: ON CONFLICT DO NOTHING means a concurrent/existing row
-  // is never overwritten even if the pre-check raced.
-  const inserted = await sql`INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
-    VALUES (${id}, ${names[i] || "Owner"}, ${email}, ${passwordHash}, 'OWNER', 'Active', TRUE)
-    ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`
+  // Insert-only under the governance lock with cap-2: a
+  // concurrent/existing row is never overwritten even if the
+  // pre-check raced, and bootstrap cannot mint a third Active
+  // OWNER (the temporary password is then discarded, never printed).
+  const [, inserted] = await sql.transaction([
+    sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+    sql.query(BOOTSTRAP_OWNER_INSERT_SQL,
+      [id, names[i] || "Owner", email, passwordHash, true]),
+  ])
   if (inserted.length === 0) {
-    console.log(`Account #${i + 1}: already exists — skipped, untouched.`)
+    console.log(`Account #${i + 1}: not created — already exists (skipped, untouched) or the cap of 2 Active OWNERs is reached.`)
     continue
   }
   created += 1

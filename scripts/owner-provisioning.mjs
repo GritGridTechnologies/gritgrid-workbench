@@ -46,3 +46,26 @@ export function generateTemporaryPassword(bytes = randomBytes(24)) {
     throw new Error("Temporary password requires at least 24 random bytes.")
   return bytes.toString("base64url")
 }
+
+/**
+ * Cap-2 as a system invariant, bootstrap included (#77): operator
+ * provisioning inserts an Active OWNER only while fewer than
+ * OWNER_CAP Active OWNERs exist, under the same governance advisory
+ * lock as lib/auth-flow.ts (separate first transaction statement,
+ * insert second, so the count snapshot is taken after the lock
+ * wait). Insert-only: an existing email is a safe skip, never an
+ * overwrite/promotion. Params: id,name,email,passwordHash,
+ * mustChangePassword.
+ */
+export const OWNER_CAP = 2
+export const OWNER_GOVERNANCE_LOCK_SQL =
+  "SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))"
+export const BOOTSTRAP_OWNER_INSERT_SQL = `
+INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
+SELECT $1, $2, $3, $4, 'OWNER', 'Active', $5
+WHERE (SELECT COUNT(*) FROM workbench_users
+        WHERE role = 'OWNER' AND status = 'Active') < ${OWNER_CAP}
+  AND NOT EXISTS (SELECT 1 FROM workbench_users
+                   WHERE LOWER(email) = LOWER($3))
+ON CONFLICT (LOWER(email)) DO NOTHING
+RETURNING id`
