@@ -758,3 +758,24 @@ test("browser client: scalar JSON 2xx and 304 are never typed success", () => {
   assert.match(client, /typeof payload !== "object"/)
   assert.match(client, /response\.status === 304/)
 })
+
+test("classify: exact canonical diagnostics only, gritgrid_ai_ prefix spoof rejected", () => {
+  // GPT 8277023149: arbitrary gritgrid_ai_ detail embedding a known
+  // env name must not enter config classification.
+  for (const spoof of [
+    "gritgrid_ai_evil GRITGRID_AI_API_TOKEN",
+    "gritgrid_ai_api_token is not configured",
+    "gritgrid_ai_api_url is not configured; also GRITGRID_AI_APPROVER_TOKEN",
+    "api principal token configuration is invalid GRITGRID_AI_API_TOKEN",
+  ]) assert.equal(classifyBackendFailure(503, spoof).kind, "unreachable", spoof)
+  assert.equal(
+    classifyBackendFailure(502, "AI backend authentication failed; check GRITGRID_AI_APPROVER_TOKEN extra").kind,
+    "unreachable",
+  )
+  // Exact canonical diagnostics still classify.
+  assert.equal(classifyBackendFailure(503, "GRITGRID_AI_API_URL is not configured").kind, "config")
+  assert.equal(
+    classifyBackendFailure(502, "AI backend authentication failed; check GRITGRID_AI_APPROVER_TOKEN").kind,
+    "backend-auth",
+  )
+})

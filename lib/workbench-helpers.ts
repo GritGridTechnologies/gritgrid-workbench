@@ -156,6 +156,41 @@ export interface BackendFailure {
   message: string
 }
 
+const CANONICAL_CONFIG_DETAILS: Record<string, BackendFailure> = {
+  "gritgrid_ai_api_token and gritgrid_ai_approver_token must be distinct; protected backend requests are unavailable": {
+    kind: "config",
+    message: "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct on the Workbench server; protected backend requests fail closed before forwarding (names only; never share values).",
+  },
+  "gritgrid_ai_api_url is not configured": {
+    kind: "config",
+    message: "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
+  },
+  "gritgrid_ai_api_url is not configured or is invalid": {
+    kind: "config",
+    message: "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
+  },
+  "gritgrid_ai_api_url must be an https public backend origin in production": {
+    kind: "config",
+    message: "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
+  },
+  "gritgrid_ai_approver_token is not configured; approval decisions are unavailable": {
+    kind: "config",
+    message: "Approval decisions are unavailable: GRITGRID_AI_APPROVER_TOKEN is not configured on the Workbench server. Other backend data is unaffected.",
+  },
+  "gritgrid_ai_api_token is not configured; protected backend requests are unavailable": {
+    kind: "config",
+    message: "The Workbench server is missing GRITGRID_AI_API_TOKEN, so protected backend requests fail closed before forwarding. Set it on the Workbench server to match the backend API_AUTH_TOKEN (names only; never share values). Public health is unaffected.",
+  },
+  "api principal token configuration is invalid": {
+    kind: "backend-config",
+    message: "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN). Workbench environment variables cannot fix this; check the backend service configuration (names only; never share values).",
+  },
+  "api authentication is not configured": {
+    kind: "backend-config",
+    message: "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN). Workbench environment variables cannot fix this; check the backend service configuration (names only; never share values).",
+  },
+}
+
 /**
  * Classify a failed dashboard/proxy request so auth, configuration and
  * contract problems are never misreported as backend downtime.
@@ -190,8 +225,15 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
   if (status === 403) {
     return { kind: "forbidden", message: "You are not authorized for this action." }
   }
-  if (status === 502 && text.startsWith("ai backend authentication failed")) {
-    if (text.includes("gritgrid_ai_approver_token") || text.includes("api_principal_tokens")) {
+  // Exact canonical diagnostics only (GPT 8277023149): no prefix or
+  // substring search, so an arbitrary detail cannot steer classification
+  // by embedding a known env name.
+  const approverAuth =
+    text === "ai backend authentication failed; check gritgrid_ai_approver_token"
+    || text === "ai backend authentication failed for approval decision (upstream 403); check gritgrid_ai_approver_token matches the workbench-approver principal in backend api_principal_tokens"
+  if (status === 502 && (approverAuth
+    || text === "ai backend authentication failed; check gritgrid_ai_api_token")) {
+    if (approverAuth) {
       return {
         kind: "backend-auth",
         message:
@@ -204,66 +246,14 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
         "The backend rejected the Workbench service credential. This is a configuration problem, not downtime — check GRITGRID_AI_API_TOKEN on the Workbench server against the backend API_AUTH_TOKEN (names only; never share values).",
     }
   }
-  if (status === 503 && (
-    // Canonical config-detail prefixes only (anti-spoof): a detail
-    // merely mentioning an env name mid-sentence does not classify
-    // as configuration.
-    text.startsWith("gritgrid_ai_")
-    || text.startsWith("api principal token configuration")
-    || text.startsWith("api authentication is not configured")
-  )) {
+  const configKind = status === 503 ? CANONICAL_CONFIG_DETAILS[text] : undefined
+  if (configKind) {
     // Ported from PR #11: a 503 "configuration" detail can come from two
     // different servers and must not be conflated (2026-12-22 production
-    // incident: every Workbench env name was present, yet the UI blamed
-    // the Workbench server while the backend rejected its own
-    // principal-token configuration). The proxy passes upstream 503
-    // payloads through unchanged, so the detail identifies the side.
+    // incident). Exact-match map only (GPT 8277023149): a detail merely
+    // starting gritgrid_ai_ or embedding an env name is not config.
     // Env var NAMES only — values are never echoed.
-    if (text.includes("gritgrid_ai_api_token") && text.includes("gritgrid_ai_approver_token")) {
-      // Equal-token fail-closed diagnostic names both variables; it is a
-      // Workbench configuration problem, never unreachable/downtime.
-      return {
-        kind: "config",
-        message:
-          "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct on the Workbench server; protected backend requests fail closed before forwarding (names only; never share values).",
-      }
-    }
-    if (text.includes("gritgrid_ai_api_url")) {
-      return {
-        kind: "config",
-        message:
-          "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
-      }
-    }
-    if (text.includes("gritgrid_ai_approver_token")) {
-      return {
-        kind: "config",
-        message:
-          "Approval decisions are unavailable: GRITGRID_AI_APPROVER_TOKEN is not configured on the Workbench server. Other backend data is unaffected.",
-      }
-    }
-    if (text.includes("gritgrid_ai_api_token")) {
-      return {
-        kind: "config",
-        message:
-          "The Workbench server is missing GRITGRID_AI_API_TOKEN, so protected backend requests fail closed before forwarding. Set it on the Workbench server to match the backend API_AUTH_TOKEN (names only; never share values). Public health is unaffected.",
-      }
-    }
-    if (
-      text.startsWith("api principal token configuration") ||
-      text.startsWith("api authentication is not configured")
-    ) {
-      return {
-        kind: "backend-config",
-        message:
-          "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN: malformed JSON, a token shared between principals, the approver token equal to the shared token, surrounding whitespace, or a reserved principal name). Workbench environment variables cannot fix this; the backend service configuration must be corrected and redeployed. Health checks can still pass while protected data fails closed.",
-      }
-    }
-    return {
-      kind: "config",
-      message:
-        "A server configuration problem is blocking the backend connection. Check the Workbench GRITGRID_AI_API_URL/token settings and the backend authentication configuration.",
-    }
+    return { kind: configKind.kind, message: configKind.message }
   }
   if (status === 504) { // status only: a "timed out" substring must not spoof timeout
     return { kind: "timeout", message: "The backend did not respond in time. It may be starting up or overloaded." }
