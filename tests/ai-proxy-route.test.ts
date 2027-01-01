@@ -2,7 +2,9 @@ import assert from "node:assert/strict"
 import { register } from "node:module"
 import test from "node:test"
 import { validateProxyQuery } from "../lib/ceo-centre.ts"
-import { aiClient, AiApiError } from "../lib/ai/client.ts"
+import { aiClient, AiApiError, requestAiJson } from "../lib/ai/client.ts"
+import { MutationLatch } from "../lib/mutation-latch.ts"
+import { submitTechieObjective, TechieSubmitError } from "../lib/techie-client.ts"
 import { classifyBackendFailure } from "../lib/workbench-helpers.ts"
 import type { WorkbenchRole } from "../lib/workbench-helpers.ts"
 import { routeTestState } from "./stubs/route-test-state.ts"
@@ -902,4 +904,188 @@ test("classifier: outcomeUnknown flag is authoritative for consumers", () => {
     classifyBackendFailure(503, "API principal token configuration is invalid", false).kind,
     "backend-config",
   )
+})
+
+test("client false-success: scalar/null/invalid/wrong-shape 2xx never success (R225)", async () => {
+  const originalFetch = globalThis.fetch
+  const seenInits: Array<Record<string, unknown>> = []
+  const stub = (status: number, body: string | null) => {
+    globalThis.fetch = (async (_url: unknown, init: Record<string, unknown>) => {
+      seenInits.push(init)
+      return new Response(body, { status, headers: { "Content-Type": "application/json" } })
+    }) as never
+  }
+  const capture = async (run: () => Promise<unknown>): Promise<AiApiError> => {
+    try { await run() } catch (error) {
+      assert.ok(error instanceof AiApiError, String(error))
+      return error
+    }
+    throw new Error("expected AiApiError")
+  }
+  try {
+    // Every non-object 2xx body on a mutation is outcome-unknown,
+    // never a success notice: null, scalars, invalid JSON, empty,
+    // and an array where a record was expected.
+    for (const body of ["null", "\"ok\"", "42", "true", "not json{", "", "[]"]) {
+      stub(201, body)
+      const error = await capture(() => aiClient.createTask({ title: "t" } as never))
+      assert.equal(error.status, 504, body)
+      assert.equal(error.outcomeUnknown, true, body)
+    }
+    // Same bodies on a read are a plain error, not outcome-unknown;
+    // an object where a list was expected is likewise rejected.
+    for (const body of ["null", "\"ok\"", "42", "true", "not json{", "", "{}"]) {
+      stub(200, body)
+      const error = await capture(() => aiClient.getTasks())
+      assert.equal(error.status, 502, body)
+      assert.equal(error.outcomeUnknown, false, body)
+    }
+    // Positive controls: well-shaped bodies still succeed, and every
+    // request rejects redirects instead of following an auth bounce.
+    stub(201, JSON.stringify({ task_id: "t1" }))
+    assert.deepEqual(await aiClient.createTask({ title: "t" } as never), { task_id: "t1" })
+    stub(200, JSON.stringify([{ task_id: "t1" }]))
+    assert.deepEqual(await aiClient.getTasks(), [{ task_id: "t1" }])
+    assert.ok(seenInits.length > 0)
+    for (const init of seenInits) assert.equal(init.redirect, "error")
+    // 304 is a contract violation (no conditional headers are sent):
+    // mutation outcome-unknown, read unavailable, never success.
+    stub(304, null)
+    const mutation304 = await capture(() => aiClient.createTask({ title: "t" } as never))
+    assert.equal(mutation304.status, 504); assert.equal(mutation304.outcomeUnknown, true)
+    stub(304, null)
+    const read304 = await capture(() => aiClient.getTasks())
+    assert.equal(read304.status, 502); assert.equal(read304.outcomeUnknown, false)
+    // 204/205 definitive no-content: empty object for a record
+    // endpoint, empty list for a list endpoint, never typed null.
+    for (const status of [204, 205]) {
+      stub(status, null)
+      assert.deepEqual(await aiClient.createTask({ title: "t" } as never), {})
+      stub(status, null)
+      assert.deepEqual(await aiClient.getTasks(), [])
+    }
+    // Oversize body (>1MiB mutation cap) is not a success either.
+    stub(201, JSON.stringify({ pad: "x".repeat(1024 * 1024) }))
+    const oversize = await capture(() => aiClient.createTask({ title: "t" } as never))
+    assert.equal(oversize.status, 504); assert.equal(oversize.outcomeUnknown, true)
+    // Agents list shape is validated positively.
+    stub(200, JSON.stringify({ agents: "nope" }))
+    const agentsBad = await capture(() => aiClient.getAgents())
+    assert.equal(agentsBad.status, 502); assert.equal(agentsBad.outcomeUnknown, false)
+    stub(200, JSON.stringify({ agents: [{ name: 7 }] }))
+    const agentsBadName = await capture(() => aiClient.getAgents())
+    assert.equal(agentsBadName.status, 502)
+    // Query limit ceiling: no caller can emit limit > 100.
+    const urls: string[] = []
+    globalThis.fetch = (async (url: string) => {
+      urls.push(url)
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } })
+    }) as never
+    await aiClient.getRuns(10_000)
+    await aiClient.getEvents(0)
+    assert.deepEqual(urls, ["/api/ai/runs?limit=100", "/api/ai/events?limit=100"])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("client abort pin: pre-send definite, post-send mutation outcome-unknown", async () => {
+  const originalFetch = globalThis.fetch
+  const capture = async (run: () => Promise<unknown>): Promise<AiApiError> => {
+    try { await run() } catch (error) {
+      assert.ok(error instanceof AiApiError, String(error))
+      return error
+    }
+    throw new Error("expected AiApiError")
+  }
+  try {
+    // Pre-send: caller signal already aborted -> fetch is never
+    // invoked, 408, outcomeUnknown false for mutation and read alike
+    // (definitively not persisted; also not a safe-retry invite).
+    let fetchCalls = 0
+    globalThis.fetch = (async () => { fetchCalls += 1; throw new Error("must not be called") }) as never
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const preMutation = await capture(() =>
+      requestAiJson("/tasks", { method: "POST", body: "{}", signal: preAborted.signal }, 5_000))
+    assert.equal(preMutation.status, 408); assert.equal(preMutation.outcomeUnknown, false)
+    const preRead = await capture(() =>
+      requestAiJson("/tasks", { signal: preAborted.signal }, 5_000, "array"))
+    assert.equal(preRead.status, 408); assert.equal(preRead.outcomeUnknown, false)
+    assert.equal(fetchCalls, 0)
+    // Post-send caller abort: fetch was dispatched and then aborted,
+    // so a mutation may already be persisted (504 outcome-unknown)
+    // while a read is a plain timeout.
+    const hangUntilAbort = (_url: unknown, init: { signal: AbortSignal }) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () =>
+          reject(new DOMException("aborted", "AbortError")), { once: true })
+      })
+    globalThis.fetch = hangUntilAbort as never
+    const postMutationController = new AbortController()
+    const postMutationPromise = capture(() =>
+      requestAiJson("/tasks", { method: "POST", body: "{}", signal: postMutationController.signal }, 60_000))
+    postMutationController.abort()
+    const postMutation = await postMutationPromise
+    assert.equal(postMutation.status, 504); assert.equal(postMutation.outcomeUnknown, true)
+    const postReadController = new AbortController()
+    const postReadPromise = capture(() =>
+      requestAiJson("/tasks", { signal: postReadController.signal }, 60_000, "array"))
+    postReadController.abort()
+    const postRead = await postReadPromise
+    assert.equal(postRead.status, 504); assert.equal(postRead.outcomeUnknown, false)
+    // Post-send deadline timeout (no caller signal): same split.
+    const timeoutMutation = await capture(() =>
+      requestAiJson("/tasks", { method: "POST", body: "{}" }, 20))
+    assert.equal(timeoutMutation.status, 504); assert.equal(timeoutMutation.outcomeUnknown, true)
+    const timeoutRead = await capture(() => requestAiJson("/tasks", {}, 20, "array"))
+    assert.equal(timeoutRead.status, 504); assert.equal(timeoutRead.outcomeUnknown, false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("mutation latch: double dispatch blocked, outcome-unknown held until reconcile", () => {
+  const latch = new MutationLatch()
+  assert.equal(latch.tryAcquire(), true)
+  assert.equal(latch.tryAcquire(), false) // double-click, same tick
+  latch.reconcile() // refresh racing a dispatch must not unlock it
+  assert.equal(latch.tryAcquire(), false)
+  latch.settleDefinite()
+  assert.equal(latch.tryAcquire(), true)
+  latch.settleOutcomeUnknown()
+  assert.equal(latch.blocked, true)
+  assert.equal(latch.tryAcquire(), false) // no blind retry
+  latch.reconcile() // explicit operator reconcile after refresh
+  assert.equal(latch.blocked, false)
+  assert.equal(latch.tryAcquire(), true)
+  latch.settleDefinite()
+})
+
+test("techie client: redirect rejected, 304/204/205 outcome unconfirmed", async () => {
+  const seenInits: Array<Record<string, unknown>> = []
+  for (const status of [304, 204, 205]) {
+    await assert.rejects(
+      submitTechieObjective("objective", {
+        fetchImpl: (async (_url: string, init: Record<string, unknown>) => {
+          seenInits.push(init)
+          return { ok: status < 300, status, headers: { get: () => null }, json: async () => null }
+        }) as never,
+      }),
+      (error: unknown) =>
+        error instanceof TechieSubmitError && error.kind === "outcome_unconfirmed"
+        && error.status === status,
+      String(status),
+    )
+  }
+  assert.equal(seenInits.length, 3)
+  for (const init of seenInits) assert.equal(init.redirect, "error")
+  // Scalar 2xx stays fail-closed (unknown, never success).
+  const scalar = await submitTechieObjective("objective", {
+    fetchImpl: (async () => ({
+      ok: true, status: 200, headers: { get: () => null }, json: async () => "ok",
+    })) as never,
+  })
+  assert.equal(scalar.status, "unknown")
+  assert.equal(scalar.actionPerformed, false)
 })

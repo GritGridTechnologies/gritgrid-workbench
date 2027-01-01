@@ -266,10 +266,30 @@ function apiUrl() {
   return value
 }
 
-async function request<T>(
+/** Positive 2xx shape every endpoint must return (Astra R225 P2). */
+export type AiResponseShape = "object" | "array"
+
+/**
+ * The single browser JSON path to the same-origin proxy. Every
+ * consumer must go through this (via `aiClient` wrappers) — no
+ * ad-hoc `fetch("/api/ai/...")` in components: the deleted
+ * ai-workforce `requestAi` returned null/scalar payloads on any
+ * `response.ok` with no redirect rejection, timeout or body bound,
+ * so an auth redirect to a 200 page or a truncated body read as a
+ * successful mutation. Here a 2xx is success only when the body is
+ * bounded, parses, and positively matches the expected shape
+ * (non-null plain object, or array for list endpoints); scalar /
+ * null / invalid / wrong-shape 2xx is outcome-unknown for a
+ * mutation and unavailable for a read, never a typed success.
+ * Redirects are rejected (`redirect: "error"`), 304 is a contract
+ * violation, and 204/205 are definitive no-content successes that
+ * hand back an empty object/array, never a typed null.
+ */
+export async function requestAiJson<T>(
   path: string,
   init: RequestInit = {},
   timeoutMs: number = REQUEST_TIMEOUT_MS,
+  expect: AiResponseShape = "object",
 ): Promise<T> {
   if (init.signal?.aborted || !timeoutBudgetValid(timeoutMs)) {
     // Never sent: definitively not persisted, so 408 pre-send — not
@@ -328,8 +348,9 @@ async function request<T>(
     }
     if (response.status === 204 || response.status === 205) {
       // Definitive no-content success: never parse a body, never throw,
-      // and never hand callers a typed null. Callers refresh state.
-      return {} as T
+      // and never hand callers a typed null (or an object where a list
+      // was expected). Callers refresh state.
+      return (expect === "array" ? [] : {}) as T
     }
     // Hard body deadline (R89): a stalled body that ignores the abort
     // signal must not hang past the timeout; the reader we own is
@@ -374,12 +395,18 @@ async function request<T>(
         outcomeUnknown,
       )
     }
-    if (payload === null || typeof payload !== "object") {
-      // Invalid/empty/null/scalar JSON on a 2xx is not a typed
-      // success (every endpoint returns an object or array; a bare
-      // string/number/boolean must never be cast to T): a
-      // mutation may already be persisted, so it is outcome-unknown;
-      // a read is simply unavailable. (204/205 handled above.)
+    const shapeOk = expect === "array"
+      ? Array.isArray(payload)
+      : payload !== null && typeof payload === "object" && !Array.isArray(payload)
+    if (!shapeOk) {
+      // Invalid/empty/null/scalar JSON on a 2xx — or the wrong
+      // container (array where an object record was expected, object
+      // where a list was expected) — is not a typed success: a bare
+      // string/number/boolean must never be cast to T, and a list
+      // consumer must never receive a record it will crash on (or
+      // vice versa). A mutation may already be persisted, so it is
+      // outcome-unknown; a read is simply unavailable.
+      // (204/205 handled above.)
       throw new AiApiError(
         mutation
           ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
@@ -422,10 +449,28 @@ async function request<T>(
 const AGENT_DETAIL_TTL_MS = 5 * 60_000
 const agentDetailCache = new Map<string, { at: number; detail: Omit<AgentSummary, "available"> }>()
 
+/**
+ * Query-limit ceiling (proxy allowlist rejects limit > 100): clamp
+ * client-side too so no caller can emit an out-of-contract query.
+ * Non-finite/non-positive input falls back to the ceiling default.
+ */
+function clampedQueryLimit(limit: number): number {
+  if (!Number.isFinite(limit) || limit <= 0) return 100
+  return Math.min(100, Math.max(1, Math.floor(limit)))
+}
+
 export const aiClient = {
-  getHealth: () => request<AiHealth>("/health"),
+  getHealth: () => requestAiJson<AiHealth>("/health"),
   getAgents: async () => {
-    const { agents } = await request<{ agents: AgentSummary[] }>("/agents")
+    const payload = await requestAiJson<{ agents: AgentSummary[] }>("/agents")
+    if (!Array.isArray(payload.agents)
+      || payload.agents.some((agent) => agent === null || typeof agent !== "object"
+        || Array.isArray(agent) || typeof agent.name !== "string")) {
+      // Positive shape: a 200 object without a well-formed agents
+      // list is a contract violation, not an empty registry.
+      throw new AiApiError("AI Workforce backend is unavailable", 502, false)
+    }
+    const { agents } = payload
     return Promise.all(
       agents.map(async (agent) => {
         try {
@@ -433,7 +478,7 @@ export const aiClient = {
           const detail =
             cached && Date.now() - cached.at < AGENT_DETAIL_TTL_MS
               ? cached.detail
-              : await request<Omit<AgentSummary, "available">>(
+              : await requestAiJson<Omit<AgentSummary, "available">>(
                   `/agents/${encodeURIComponent(agent.name)}`,
                 ).then((fresh) => {
                   agentDetailCache.set(agent.name, { at: Date.now(), detail: fresh })
@@ -450,54 +495,54 @@ export const aiClient = {
       }),
     )
   },
-  getWorkforceStatus: () => request<WorkforceStatus>("/workforce/status"),
+  getWorkforceStatus: () => requestAiJson<WorkforceStatus>("/workforce/status"),
   // B4: canonical contract is GET /workforce/status; there is no
   // /workforce/metrics backend route. Its payload carries the dashboard
   // metrics (pending_approvals, artifact_count, task counts).
-  getArtifacts: () => request<ArtifactRecord[]>("/artifacts"),
+  getArtifacts: () => requestAiJson<ArtifactRecord[]>("/artifacts", {}, REQUEST_TIMEOUT_MS, "array"),
   getArtifact: (artifactId: string) =>
-    request<ArtifactRecord>(`/artifacts/${encodeURIComponent(artifactId)}`),
-  getProviders: () => request<ProviderCatalog>("/providers"),
+    requestAiJson<ArtifactRecord>(`/artifacts/${encodeURIComponent(artifactId)}`),
+  getProviders: () => requestAiJson<ProviderCatalog>("/providers"),
   createTask: (input: TaskCreateInput) =>
-    request<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiJson<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
   getTasks: (status?: string) =>
-    request<TaskRecord[]>(status ? `/tasks?status=${encodeURIComponent(status)}` : "/tasks"),
-  getTask: (taskId: string | number) => request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}`),
+    requestAiJson<TaskRecord[]>(status ? `/tasks?status=${encodeURIComponent(status)}` : "/tasks", {}, REQUEST_TIMEOUT_MS, "array"),
+  getTask: (taskId: string | number) => requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}`),
   executeTask: (taskId: string | number) =>
-    request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
   cancelTask: (taskId: string | number) =>
-    request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
-  getRuns: (limit = 100) => request<RunRecord[]>(`/runs?limit=${limit}`),
-  getEvents: (limit = 100) => request<EventRecord[]>(`/events?limit=${limit}`),
+    requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+  getRuns: (limit = 100) => requestAiJson<RunRecord[]>(`/runs?limit=${clampedQueryLimit(limit)}`, {}, REQUEST_TIMEOUT_MS, "array"),
+  getEvents: (limit = 100) => requestAiJson<EventRecord[]>(`/events?limit=${clampedQueryLimit(limit)}`, {}, REQUEST_TIMEOUT_MS, "array"),
   getMemory: (query?: string) =>
-    request<MemoryRecord[]>(query ? `/memory?query=${encodeURIComponent(query)}` : "/memory"),
+    requestAiJson<MemoryRecord[]>(query ? `/memory?query=${encodeURIComponent(query)}` : "/memory", {}, REQUEST_TIMEOUT_MS, "array"),
   createMemory: (input: MemoryCreateInput) =>
-    request<MemoryRecord>("/memory", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiJson<MemoryRecord>("/memory", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
   updateMemory: (memoryId: number, input: MemoryUpdateInput) =>
-    request<MemoryRecord>(`/memory/${memoryId}`, { method: "PUT", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiJson<MemoryRecord>(`/memory/${memoryId}`, { method: "PUT", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
   deleteMemory: (memoryId: number) =>
-    request<{ deleted: boolean; id: number }>(`/memory/${memoryId}`, { method: "DELETE" }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiJson<{ deleted: boolean; id: number }>(`/memory/${memoryId}`, { method: "DELETE" }, MUTATION_REQUEST_TIMEOUT_MS),
   getApprovals: (status?: "pending" | "approved" | "rejected") =>
-    request<ApprovalRecord[]>(status ? `/approvals?status=${status}` : "/approvals"),
+    requestAiJson<ApprovalRecord[]>(status ? `/approvals?status=${status}` : "/approvals", {}, REQUEST_TIMEOUT_MS, "array"),
   decideApproval: (approvalId: number, decision: "approve" | "reject") =>
-    request<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiJson<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
   // Plan + execute: POST /orchestrator/run {objective}.
   runObjective: (objective: string) =>
-    request<ObjectiveResult>(
+    requestAiJson<ObjectiveResult>(
       "/orchestrator/run",
       { method: "POST", body: JSON.stringify({ objective }) },
       MUTATION_REQUEST_TIMEOUT_MS,
     ),
   // Resume a persisted workflow: POST /orchestrator/workflows/{id}/resume.
   resumeWorkflow: (workflowId: string) =>
-    request<CEOTaskResponse>(
+    requestAiJson<CEOTaskResponse>(
       `/orchestrator/workflows/${encodeURIComponent(workflowId)}/resume`,
       { method: "POST" },
       MUTATION_REQUEST_TIMEOUT_MS,
     ),
   // Plan only: POST /api/agents/ceo/tasks {goal} (proxied as agents/ceo/tasks).
   createCeoTask: (input: CEOTaskRequest) =>
-    request<CEOTaskResponse>(
+    requestAiJson<CEOTaskResponse>(
       "/agents/ceo/tasks",
       { method: "POST", body: JSON.stringify(input) },
       MUTATION_REQUEST_TIMEOUT_MS,

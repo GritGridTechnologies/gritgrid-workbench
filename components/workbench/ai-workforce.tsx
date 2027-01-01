@@ -26,7 +26,8 @@ import {
 } from "lucide-react"
 import { useAuth } from "@/lib/auth"
 import { cn } from "@/lib/utils"
-import { AiApiError } from "@/lib/ai/client"
+import { AiApiError, aiClient } from "@/lib/ai/client"
+import { MutationLatch } from "@/lib/mutation-latch"
 import { canDecideApproval, classifyBackendFailure } from "@/lib/workbench-helpers"
 import type {
   AgentSummary,
@@ -100,50 +101,6 @@ const sectionMeta: Record<Section, { eyebrow: string; title: string; description
     title: "Analytics",
     description: "Operational counts derived from the data returned by the AI backend.",
   },
-}
-
-async function requestAi<T>(path: string, init?: RequestInit): Promise<T> {
-  // Method-aware like lib/ai/client request(): an ambiguous mutation
-  // failure (post-forward 5xx/408/429 unmarked, network failure) is
-  // outcome-unknown and must never surface as a blind-retry invite;
-  // definite/pre-forward/read failures are not. Upstream detail text
-  // is carried only for exact-match classifier diagnostics and is
-  // never echoed to the UI by friendlyError below.
-  const mutation = (init?.method ?? "GET").toUpperCase() !== "GET"
-  let response: Response
-  try {
-    response = await fetch(`/api/ai/${path}`, {
-      ...init,
-      headers: { "Content-Type": "application/json", ...init?.headers },
-      cache: "no-store",
-    })
-  } catch {
-    throw new AiApiError(
-      mutation
-        ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
-        : "AI Workforce backend is unavailable",
-      0,
-      mutation,
-    )
-  }
-  const payload = await response.json().catch(() => null)
-  if (!response.ok) {
-    const preForward = response.headers.get("X-Workbench-Pre-Forward") !== null
-    const outcomeUnknown =
-      mutation && (response.status >= 500 || response.status === 408 || response.status === 429) && !preForward
-    const detail = payload && typeof payload === "object" && "detail" in payload
-      && typeof payload.detail === "string" && payload.detail.trim() !== ""
-      ? payload.detail
-      : `AI backend returned ${response.status}`
-    throw new AiApiError(
-      outcomeUnknown
-        ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
-        : detail,
-      outcomeUnknown ? 504 : response.status,
-      outcomeUnknown,
-    )
-  }
-  return payload as T
 }
 
 function formatDate(value?: string | null) {
@@ -225,23 +182,32 @@ export function AiWorkforce() {
   const [memoryFormOpen, setMemoryFormOpen] = React.useState(false)
   const [memoryDraft, setMemoryDraft] = React.useState({ memory_key: "", content: "", memory_type: "company" })
   const [profileOpen, setProfileOpen] = React.useState(false)
+  // Dispatch latch (Astra R225 P2): synchronous ref so a double-click
+  // in the same tick cannot dispatch twice; outcome-unknown holds the
+  // latch (controls disabled via mutationBlocked) until the operator
+  // explicitly refreshes/reconciles. Background refresh never clears it.
+  const mutationLatchRef = React.useRef(new MutationLatch())
+  const [mutationBlocked, setMutationBlocked] = React.useState(false)
+  const syncMutationBlocked = React.useCallback(() => {
+    setMutationBlocked(mutationLatchRef.current.blocked)
+  }, [])
 
   const loadData = React.useCallback(async (quiet = false) => {
     if (quiet) setRefreshing(true)
     else setLoading(true)
     setError(null)
     const results = await Promise.allSettled([
-      requestAi<WorkforceStatus>("workforce/status"),
-      requestAi<{ agents: AgentSummary[] }>("agents"),
-      requestAi<TaskRecord[]>("tasks"),
-      requestAi<RunRecord[]>("runs?limit=100"),
-      requestAi<EventRecord[]>("events?limit=100"),
-      requestAi<ApprovalRecord[]>("approvals"),
-      requestAi<MemoryRecord[]>("memory"),
+      aiClient.getWorkforceStatus(),
+      aiClient.getAgents(),
+      aiClient.getTasks(),
+      aiClient.getRuns(100),
+      aiClient.getEvents(100),
+      aiClient.getApprovals(),
+      aiClient.getMemory(),
     ])
     const [statusResult, agentsResult, tasksResult, runsResult, eventsResult, approvalsResult, memoryResult] = results
     if (statusResult.status === "fulfilled") setStatus(statusResult.value)
-    if (agentsResult.status === "fulfilled") setAgents(agentsResult.value.agents)
+    if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
     if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
     if (runsResult.status === "fulfilled") setRuns(runsResult.value)
     if (eventsResult.status === "fulfilled") setEvents(eventsResult.value)
@@ -264,14 +230,30 @@ export function AiWorkforce() {
       setNotice("Sign in to the Workbench before changing workforce data.")
       return
     }
+    const latch = mutationLatchRef.current
+    if (!latch.tryAcquire()) {
+      setNotice(latch.outcomeUnknown
+        ? "A previous change may already be saved. Refresh and check the persisted state before making another change — do not resubmit blindly."
+        : "A change is already being sent. Wait for it to finish before making another.")
+      return
+    }
+    syncMutationBlocked()
     try {
       await action()
+      latch.settleDefinite()
       setNotice(success)
       await loadData(true)
     } catch (mutationError) {
+      if (mutationError instanceof AiApiError && mutationError.outcomeUnknown) {
+        latch.settleOutcomeUnknown()
+      } else {
+        latch.settleDefinite()
+      }
       setNotice(friendlyError(mutationError))
+    } finally {
+      syncMutationBlocked()
     }
-  }, [loadData, user])
+  }, [loadData, syncMutationBlocked, user])
 
   async function runObjective() {
     if (!objective.trim()) return
@@ -279,20 +261,32 @@ export function AiWorkforce() {
       setNotice("Sign in to the Workbench before sending a CEO objective.")
       return
     }
+    const latch = mutationLatchRef.current
+    if (!latch.tryAcquire()) {
+      setNotice(latch.outcomeUnknown
+        ? "A previous change may already be saved. Refresh and check the persisted state before sending another objective — do not resubmit blindly."
+        : "A change is already being sent. Wait for it to finish before sending another objective.")
+      return
+    }
+    syncMutationBlocked()
     setObjectiveBusy(true)
     setObjectiveResult(null)
     try {
-      const result = await requestAi<Record<string, unknown>>("orchestrator/run", {
-        method: "POST",
-        body: JSON.stringify({ objective: objective.trim() }),
-      })
+      const result = await aiClient.runObjective(objective.trim())
+      latch.settleDefinite()
       setObjectiveResult(result)
       setNotice("Objective submitted to the CEO orchestrator.")
       await loadData(true)
     } catch (objectiveError) {
+      if (objectiveError instanceof AiApiError && objectiveError.outcomeUnknown) {
+        latch.settleOutcomeUnknown()
+      } else {
+        latch.settleDefinite()
+      }
       setNotice(friendlyError(objectiveError))
     } finally {
       setObjectiveBusy(false)
+      syncMutationBlocked()
     }
   }
 
@@ -308,7 +302,7 @@ export function AiWorkforce() {
     event?.preventDefault()
     setMemoryBusy(true)
     try {
-      const result = await requestAi<MemoryRecord[]>(memoryQuery.trim() ? `memory?query=${encodeURIComponent(memoryQuery.trim())}` : "memory")
+      const result = await aiClient.getMemory(memoryQuery.trim() || undefined)
       setMemory(result)
       setNotice(memoryQuery.trim() ? "Memory search complete." : "Showing the latest company memory.")
     } catch (memoryError) {
@@ -362,17 +356,17 @@ export function AiWorkforce() {
         </header>
 
         <div className="workbenchPage">
-          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => void loadData(true)} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
+          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => { mutationLatchRef.current.reconcile(); syncMutationBlocked(); void loadData(true) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
           {notice && <div className="actionNotice"><Sparkles className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
           {error && <div className="errorBanner"><XCircle className="size-4" /><div><strong>AI Workforce backend is unavailable or returned an error.</strong><span>{error}</span></div></div>}
 
           {section === "Overview" && <Overview status={status} agents={agents} tasks={tasks} runs={runs} events={events} approvals={approvals} loading={loading} onNavigate={setSection} />}
           {section === "Agents" && <Agents agents={agents} loading={loading} selectedAgent={selectedAgent} onSelect={setSelectedAgent} />}
-          {section === "Command Center" && <CommandCenter objective={objective} setObjective={setObjective} busy={objectiveBusy} result={objectiveResult} onRun={() => void runObjective()} />}
-          {section === "Tasks" && <TasksView tasks={visibleTasks} allTasks={tasks} agents={agents} status={taskStatus} setStatus={(value) => { setTaskStatus(value); setTaskPage(1) }} agent={taskAgent} setAgent={(value) => { setTaskAgent(value); setTaskPage(1) }} page={taskPage} pageCount={pageCount} setPage={setTaskPage} loading={loading} open={taskFormOpen} setOpen={setTaskFormOpen} draft={taskDraft} setDraft={setTaskDraft} busy={taskBusy} setBusy={setTaskBusy} onCreate={(input) => runMutation(async () => { const created = await requestAi<TaskRecord>("tasks", { method: "POST", body: JSON.stringify(input) }); setTasks((current) => [created, ...current]) }, "Task created in the AI backend.")} />}
+          {section === "Command Center" && <CommandCenter objective={objective} setObjective={setObjective} busy={objectiveBusy || mutationBlocked} result={objectiveResult} onRun={() => void runObjective()} />}
+          {section === "Tasks" && <TasksView tasks={visibleTasks} allTasks={tasks} agents={agents} status={taskStatus} setStatus={(value) => { setTaskStatus(value); setTaskPage(1) }} agent={taskAgent} setAgent={(value) => { setTaskAgent(value); setTaskPage(1) }} page={taskPage} pageCount={pageCount} setPage={setTaskPage} loading={loading} open={taskFormOpen} setOpen={setTaskFormOpen} draft={taskDraft} setDraft={setTaskDraft} busy={taskBusy || mutationBlocked} setBusy={setTaskBusy} onCreate={(input) => runMutation(async () => { const created = await aiClient.createTask(input); setTasks((current) => [created, ...current]) }, "Task created in the AI backend.")} />}
           {section === "Runs / Activity" && <ActivityView runs={runs} events={events} loading={loading} />}
-          {section === "Approvals" && <ApprovalsView approvals={approvals} loading={loading} canDecide={canDecideApproval(user?.role)} onDecision={(id, decision) => void runMutation(() => requestAi(`approvals/${id}/${decision}`, { method: "POST" }), `Approval ${decision === "approve" ? "approved" : "rejected"}.`)} />}
-          {section === "Company Brain" && <MemoryView memory={memory} query={memoryQuery} setQuery={setMemoryQuery} busy={memoryBusy} open={memoryFormOpen} setOpen={setMemoryFormOpen} draft={memoryDraft} setDraft={setMemoryDraft} loading={loading} onSearch={searchMemory} onSave={(input) => void runMutation(async () => { const created = await requestAi<MemoryRecord>("memory", { method: "POST", body: JSON.stringify(input) }); setMemory((current) => [created, ...current]) }, "Memory saved to the Company Brain.")} onDelete={(id) => void runMutation(async () => { await requestAi(`memory/${id}`, { method: "DELETE" }); setMemory((current) => current.filter((item) => item.id !== id)) }, "Memory deleted.")} />}
+          {section === "Approvals" && <ApprovalsView approvals={approvals} loading={loading} canDecide={canDecideApproval(user?.role) && !mutationBlocked} onDecision={(id, decision) => void runMutation(() => aiClient.decideApproval(id, decision), `Approval ${decision === "approve" ? "approved" : "rejected"}.`)} />}
+          {section === "Company Brain" && <MemoryView mutationBlocked={mutationBlocked} memory={memory} query={memoryQuery} setQuery={setMemoryQuery} busy={memoryBusy} open={memoryFormOpen} setOpen={setMemoryFormOpen} draft={memoryDraft} setDraft={setMemoryDraft} loading={loading} onSearch={searchMemory} onSave={(input) => void runMutation(async () => { const created = await aiClient.createMemory(input); setMemory((current) => [created, ...current]) }, "Memory saved to the Company Brain.")} onDelete={(id) => void runMutation(async () => { await aiClient.deleteMemory(id); setMemory((current) => current.filter((item) => item.id !== id)) }, "Memory deleted.")} />}
           {section === "Analytics" && <AnalyticsView status={status} tasks={tasks} runs={runs} events={events} approvals={approvals} loading={loading} />}
           <footer className="workbenchFooter">GritGrid Technologies · AI Workforce Control Center · <span>Server-side API gateway</span></footer>
         </div>
@@ -419,8 +413,8 @@ function ApprovalsView({ approvals, loading, canDecide, onDecision }: { approval
   return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">HUMAN GATE</span><h3>Pending approvals</h3></div><StatusBadge value={`${approvals.length} pending`} /></div>{loading ? <div className="loadingBox">Loading approvals...</div> : approvals.length ? <div className="approvalList">{approvals.map((approval) => <article className="approvalItem" key={approval.id}><div className="approvalIcon"><ShieldCheck className="size-5" /></div><div className="approvalBody"><div className="approvalTop"><strong>{labelize(approval.action)}</strong><span>#{approval.id}</span></div><p>{approval.description}</p><small>Requested by {approval.requested_by} · {formatDate(approval.created_at)}{approval.task_id ? ` · Task ${approval.task_id}` : ""}</small></div><div className="approvalActions"><button className="approveButton" disabled={!canDecide} onClick={() => onDecision(approval.id, "approve")}><Check className="size-4" /> Approve</button><button className="rejectButton" disabled={!canDecide} onClick={() => onDecision(approval.id, "reject")}><X className="size-4" /> Reject</button></div></article>)}</div> : <EmptyState title="No approvals waiting" detail="The backend has no pending approval decisions." />}</section>
 }
 
-function MemoryView({ memory, query, setQuery, busy, open, setOpen, draft, setDraft, loading, onSearch, onSave, onDelete }: { memory: MemoryRecord[]; query: string; setQuery: (value: string) => void; busy: boolean; open: boolean; setOpen: (value: boolean) => void; draft: { memory_key: string; content: string; memory_type: string }; setDraft: React.Dispatch<React.SetStateAction<{ memory_key: string; content: string; memory_type: string }>>; loading: boolean; onSearch: (event?: React.FormEvent) => void; onSave: (input: typeof draft) => void; onDelete: (id: number) => void }) {
-  return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">COMPANY MEMORY</span><h3>Search the Company Brain</h3></div><button className="primaryButton compactButton" onClick={() => setOpen(!open)}><Plus className="size-4" /> Add memory</button></div><form className="searchRow" onSubmit={onSearch}><Search className="size-4" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search keys and content" /><button type="submit" disabled={busy}>{busy ? "Searching" : "Search"}</button></form>{open && <form className="memoryForm" onSubmit={(event) => { event.preventDefault(); if (!draft.memory_key || !draft.content) return; onSave(draft); setDraft({ memory_key: "", content: "", memory_type: "company" }); setOpen(false) }}><input required placeholder="Memory key" value={draft.memory_key} onChange={(event) => setDraft((current) => ({ ...current, memory_key: event.target.value }))} /><select value={draft.memory_type} onChange={(event) => setDraft((current) => ({ ...current, memory_type: event.target.value }))}><option value="company">Company</option><option value="process">Process</option><option value="agent">Agent</option></select><textarea required placeholder="Content" rows={4} value={draft.content} onChange={(event) => setDraft((current) => ({ ...current, content: event.target.value }))} /><button className="primaryButton compactButton" type="submit">Save memory</button></form>}{loading ? <div className="loadingBox">Loading memory...</div> : memory.length ? <div className="memoryList">{memory.map((item) => <article className="memoryItem" key={item.id}><div className="memoryTop"><div><strong>{item.memory_key}</strong><span>{item.memory_type}</span></div><button className="iconButton" aria-label={`Delete ${item.memory_key}`} onClick={() => onDelete(item.id)}><X className="size-4" /></button></div><p>{item.content}</p><small>{formatDate(item.created_at)}</small></article>)}</div> : <EmptyState title="No memory returned" detail="The backend returned no company memory for this view." />}</section>
+function MemoryView({ memory, query, setQuery, busy, open, setOpen, draft, setDraft, loading, onSearch, onSave, onDelete, mutationBlocked }: { mutationBlocked: boolean; memory: MemoryRecord[]; query: string; setQuery: (value: string) => void; busy: boolean; open: boolean; setOpen: (value: boolean) => void; draft: { memory_key: string; content: string; memory_type: string }; setDraft: React.Dispatch<React.SetStateAction<{ memory_key: string; content: string; memory_type: string }>>; loading: boolean; onSearch: (event?: React.FormEvent) => void; onSave: (input: typeof draft) => void; onDelete: (id: number) => void }) {
+  return <section className="surfacePanel"><div className="panelHeader"><div><span className="workbenchEyebrow">COMPANY MEMORY</span><h3>Search the Company Brain</h3></div><button className="primaryButton compactButton" onClick={() => setOpen(!open)}><Plus className="size-4" /> Add memory</button></div><form className="searchRow" onSubmit={onSearch}><Search className="size-4" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search keys and content" /><button type="submit" disabled={busy}>{busy ? "Searching" : "Search"}</button></form>{open && <form className="memoryForm" onSubmit={(event) => { event.preventDefault(); if (!draft.memory_key || !draft.content) return; onSave(draft); setDraft({ memory_key: "", content: "", memory_type: "company" }); setOpen(false) }}><input required placeholder="Memory key" value={draft.memory_key} onChange={(event) => setDraft((current) => ({ ...current, memory_key: event.target.value }))} /><select value={draft.memory_type} onChange={(event) => setDraft((current) => ({ ...current, memory_type: event.target.value }))}><option value="company">Company</option><option value="process">Process</option><option value="agent">Agent</option></select><textarea required placeholder="Content" rows={4} value={draft.content} onChange={(event) => setDraft((current) => ({ ...current, content: event.target.value }))} /><button className="primaryButton compactButton" type="submit" disabled={mutationBlocked}>Save memory</button></form>}{loading ? <div className="loadingBox">Loading memory...</div> : memory.length ? <div className="memoryList">{memory.map((item) => <article className="memoryItem" key={item.id}><div className="memoryTop"><div><strong>{item.memory_key}</strong><span>{item.memory_type}</span></div><button className="iconButton" aria-label={`Delete ${item.memory_key}`} disabled={mutationBlocked} onClick={() => onDelete(item.id)}><X className="size-4" /></button></div><p>{item.content}</p><small>{formatDate(item.created_at)}</small></article>)}</div> : <EmptyState title="No memory returned" detail="The backend returned no company memory for this view." />}</section>
 }
 
 function AnalyticsView({ status, tasks, runs, events, approvals, loading }: { status: WorkforceStatus | null; tasks: TaskRecord[]; runs: RunRecord[]; events: EventRecord[]; approvals: ApprovalRecord[]; loading: boolean }) {
