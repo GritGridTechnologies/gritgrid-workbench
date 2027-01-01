@@ -119,3 +119,64 @@ export async function dispatchWithLatch<T>(
     throw error
   }
 }
+
+/** UI state a busy mutation drives: which control is busy, and
+ * whether every mutation control is blocked. */
+export interface BusyMutationUi<Id> {
+  setBusyId: (id: Id | null) => void
+  syncMutationBlocked: (blocked: boolean) => void
+}
+
+/**
+ * Dashboard dispatch seam (gritgrid-workbench #55 GPT P2): the
+ * mutation-blocked UI state must synchronise immediately on
+ * dispatch, not only in `finally`, so cross-controls visually
+ * disable while the first request is in flight — the synchronous
+ * latch already refused a second dispatch, but the other controls
+ * still looked enabled.
+ *
+ * Order, all synchronous up to invoking `action`: acquire the
+ * latch (refused dispatch touches no busy state, so it can never
+ * clear another mutation's busy marker, and re-syncs blocked from
+ * the latch), set busy, sync blocked=true, then invoke `action`.
+ * Busy always clears in `finally`; blocked re-syncs from the
+ * latch, so a definite outcome unblocks and an outcome-unknown
+ * outcome stays blocked until `reconcileAfterRefresh` succeeds.
+ * `onSuccess` runs after a definite settle (blocked already
+ * re-synced) while busy is still set, preserving the dashboard's
+ * busy-through-refresh behaviour; its errors propagate without
+ * re-latching, since the mutation itself already succeeded.
+ */
+export async function dispatchBusyMutation<T, Id>(options: {
+  latch: MutationLatch
+  id: Id
+  ui: BusyMutationUi<Id>
+  action: () => Promise<T>
+  isOutcomeUnknown: (error: unknown) => boolean
+  onSuccess?: (value: T) => Promise<void> | void
+}): Promise<LatchDispatchResult<T>> {
+  const { latch, id, ui, action, isOutcomeUnknown, onSuccess } = options
+  if (!latch.tryAcquire()) {
+    ui.syncMutationBlocked(latch.blocked)
+    return { dispatched: false, reason: latch.outcomeUnknown ? "outcome-unknown" : "in-flight" }
+  }
+  ui.setBusyId(id)
+  ui.syncMutationBlocked(latch.blocked)
+  try {
+    let value: T
+    try {
+      value = await action()
+    } catch (error) {
+      if (isOutcomeUnknown(error)) latch.settleOutcomeUnknown()
+      else latch.settleDefinite()
+      throw error
+    }
+    latch.settleDefinite()
+    ui.syncMutationBlocked(latch.blocked)
+    if (onSuccess) await onSuccess(value)
+    return { dispatched: true, value }
+  } finally {
+    ui.setBusyId(null)
+    ui.syncMutationBlocked(latch.blocked)
+  }
+}
