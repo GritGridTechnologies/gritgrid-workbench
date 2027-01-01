@@ -5,8 +5,10 @@ import {
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
   STEP_UP_AUDIT_SQL, STEP_UP_MAX_ATTEMPTS, STEP_UP_WINDOW_SECONDS,
+  STEP_UP_FAULT_MAX_ATTEMPTS, RATE_LIMIT_STATE_SQL,
   RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL, STEP_UP_PASSWORD_HASH_SQL,
-  stepUpAttemptDisposition, verifyStepUpFlow,
+  stepUpAttemptDisposition, verifyStepUpFlow, notifyOwnersAndTargetFlow,
+  parseRateLimitReserveRow, notifyDeliveryIncomplete,
   dedupeRecipients, isNotificationOutboxKind,
   sanitizeAuditDetail, validId,
 } from "../lib/auth-flow.ts"
@@ -215,7 +217,7 @@ test("source pins: failure-only step-up, no retry on governance read, actor name
   assert.match(server, /dbRateLimitRelease/)
   assert.match(server, /STEP_UP_AUDIT_SQL/)
   assert.match(server, /Acting owner:/)
-  assert.match(server, /Promise\.all\(recipients\.map/)
+  assert.match(read("lib/auth-flow.ts"), /Promise\.all\(recipients\.map/)
   const readFn = server.slice(server.indexOf("export async function listOwnerGovernance"))
   assert.doesNotMatch(readFn.slice(0, readFn.indexOf("export async function getSession")),
     /retryNotificationOutbox/, "governance read must not await outbox retry")
@@ -267,6 +269,20 @@ async function stepUpHarness() {
     },
     notifyThreshold: async (actorId: string, context: string) => {
       notifications.push([actorId, context])
+      return { recipients: 2, sent: 2 }
+    },
+    reserveFault: async (actorId: string) => {
+      const r = await db.query(RATE_LIMIT_RESERVE_SQL,
+        [createHash("sha256").update(`ratelimit:stepup-fault:${actorId}`).digest("hex"),
+         STEP_UP_WINDOW_SECONDS])
+      const row = r.rows[0] as any
+      return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
+    },
+    reservationState: async (actorId: string) => {
+      const r = await db.query(RATE_LIMIT_STATE_SQL,
+        [keyHash(actorId), STEP_UP_WINDOW_SECONDS])
+      const row = r.rows[0] as any
+      return row ? { count: row.count, windowStart: new Date(row.window_start).toISOString() } : null
     },
     dummyHash: "dummy",
     logOperational: (event: string, actorId: string) => { operational.push([event, actorId]) },
@@ -396,7 +412,7 @@ test("step-up fault injection: reserve/hash/compare/audit/notify/log faults at c
           const ops = h.operational.filter(([, a]) => a === id).map(([e]) => e)
           if (fault === "reserve") {
             assert.equal(stored, preset, "reserve fault takes no slot")
-            assert.deepEqual(rows.map((x) => x.detail), [`${ctx} fault:reserve`])
+            assert.deepEqual(rows.map((x) => x.detail), [`${ctx} fault:reserve-ambiguous`])
             assert.equal(notified, 0); assert.ok(ops.includes("workbench-stepup-reserve-failed"))
           } else if (fault === "passwordHash" || fault === "comparePassword") {
             assert.equal(stored, preset, `${fault} fault releases reservation, cap not burned`)
@@ -451,5 +467,244 @@ test("step-up early returns reserve nothing; null hash uses dummy and fails, bot
     assert.ok(fn.indexOf("stepUpPasswordAcceptable") < fn.indexOf("database()"),
       "actor/password validated before DB construction")
     assert.match(server, /workbench-stepup-release-failed|logOperational/)
+  } finally { await h.db.close() }
+})
+
+/**
+ * R546 (#86 successor): production notification delivery counts,
+ * combined release/threshold faults, ambiguous reserve outcomes and
+ * the separate infrastructure-fault budget. Both owners, direction
+ * swapped; PGlite single-connection limitation unchanged.
+ */
+test("R546-1 notify flow: owner-query and per-recipient failures counted, both owners", async () => {
+  for (const id of ["USR-owner1", "USR-owner2"]) {
+    const other = id === "USR-owner1" ? "USR-owner2" : "USR-owner1"
+    const emails = [`${id.toLowerCase()}@example.test`, `${other.toLowerCase()}@example.test`]
+    // Owner-query failure: nothing enqueued, zero delivery.
+    let failures = 0
+    const zero = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => { throw new Error("owner query down") },
+      sendToRecipient: async () => ({ sent: true }),
+      onFailure: () => { failures += 1 },
+    }, null)
+    assert.deepEqual(zero, { recipients: 0, sent: 0 }, id)
+    assert.equal(notifyDeliveryIncomplete(zero), true)
+    assert.equal(failures, 1)
+    // Per-recipient outbox failure: other owner still sent, partial.
+    const partial = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => emails,
+      sendToRecipient: async (to) => {
+        if (to.startsWith(id.toLowerCase())) throw new Error("outbox down")
+        return { sent: true }
+      },
+      onFailure: () => { failures += 1 },
+    }, null)
+    assert.deepEqual(partial, { recipients: 2, sent: 1 }, id)
+    assert.equal(notifyDeliveryIncomplete(partial), true)
+    // Provider-reported unsent (no throw) is also partial.
+    const unsent = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => emails,
+      sendToRecipient: async (to) => ({ sent: !to.startsWith(id.toLowerCase()) }),
+    }, null)
+    assert.deepEqual(unsent, { recipients: 2, sent: 1 }, id)
+    // Full delivery is complete.
+    const full = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => emails,
+      sendToRecipient: async () => ({ sent: true }),
+    }, null)
+    assert.deepEqual(full, { recipients: 2, sent: 2 }, id)
+    assert.equal(notifyDeliveryIncomplete(full), false)
+  }
+  // Production adapter returns counts to the flow (source pin).
+  const server = read("lib/auth-server.ts")
+  assert.match(server, /return notifyOwnersAndTarget\(actor, null,/)
+  assert.match(server, /notifyOwnersAndTargetFlow\(\{/)
+})
+
+test("R546-1 step-up threshold: zero/partial delivery signals notify-failed, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      for (const delivery of [{ recipients: 0, sent: 0 }, { recipients: 2, sent: 1 }]) {
+        await h.db.query("DELETE FROM workbench_rate_limits")
+        h.operational.length = 0
+        for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+        const deps: any = { ...h.deps, notifyThreshold: async () => delivery }
+        assert.deepEqual(
+          await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-1", deps),
+          { ok: false, reason: "required" })
+        assert.equal(await h.storedCount(id), 20, "cap held despite notify failure")
+        assert.ok(h.operational.some(
+          ([e, a]) => e === "workbench-stepup-notify-failed" && a === id),
+          `${id} delivery ${JSON.stringify(delivery)} signalled, not swallowed`)
+      }
+    }
+  } finally { await h.db.close() }
+})
+
+test("R546-2 combined faults at counts 1/20/21 and success accumulation, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      // Count 1: hash fault + release failure holds 1, no notify yet.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0; h.operational.length = 0
+      let deps: any = { ...h.deps,
+        comparePassword: async () => { throw new Error("compare down") },
+        release: async () => { throw new Error("release down") } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-2-c1", deps)
+      assert.equal(await h.storedCount(id), 1, `${id} held reservation counted`)
+      assert.equal(h.notifications.length, 0, "cap not reached, no threshold notify")
+      assert.ok(h.operational.some(([e]) => e === "workbench-stepup-release-failed"))
+      assert.ok((await h.auditRows(id)).some(
+        (r) => r.detail === "ctx:r546-2-c1 fault:compare reservation-held"))
+      // Count 20: fault + release failure notifies threshold once.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0; h.operational.length = 0
+      for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-2-c20", deps)
+      assert.equal(await h.storedCount(id), 20)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} capped owner notified despite combined fault`)
+      // Count 21 blocked + release failure: inflated, audited,
+      // signalled, no repeat notify, compare never reached.
+      const comparesBefore = h.compares.get(`hash-${id}`) ?? 0
+      deps = { ...h.deps, release: async () => { throw new Error("release down") } }
+      await verifyStepUpFlow(h.actor(id), "correct-password", "ctx:r546-2-c21", deps)
+      assert.equal(await h.storedCount(id), 21, "blocked release failure inflates visibly")
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1, "no repeat notify")
+      assert.equal(h.compares.get(`hash-${id}`) ?? 0, comparesBefore, "blocked never compared")
+      assert.ok((await h.auditRows(id)).some(
+        (r) => r.action === "step-up-rate-limited" && r.detail === "ctx:r546-2-c21"))
+      // Repeated success + release failure accumulates and notifies at cap.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0
+      for (let i = 1; i <= 20; i++) {
+        assert.deepEqual(
+          await verifyStepUpFlow(h.actor(id), "correct-password", "ctx:r546-2-ok", deps),
+          { ok: true }, `${id} success ${i} still succeeds`)
+        assert.equal(await h.storedCount(id), i)
+        assert.equal(h.notifications.length, i === 20 ? 1 : 0,
+          `${id} notify only when held count reaches cap (${i})`)
+      }
+      assert.deepEqual(
+        await verifyStepUpFlow(h.actor(id), "correct-password", "ctx:r546-2-ok21", h.deps),
+        { ok: false, reason: "required" }, `${id} capped after accumulation, bounded by window`)
+    }
+  } finally { await h.db.close() }
+})
+
+test("R546-3 empty reserve row is a hard error; ambiguous reserve reconciled, both owners", async () => {
+  for (const bad of [undefined, null, {}, { count: 0, window_start: "w" },
+    { count: 1.5, window_start: "w" }, { count: 1 }, { count: "x", window_start: "w" }])
+    assert.throws(() => parseRateLimitReserveRow(bad as any), /no valid row/)
+  assert.deepEqual(parseRateLimitReserveRow({ count: 1, window_start: "w1" }),
+    { count: 1, windowStart: "w1" })
+  const server = read("lib/auth-server.ts")
+  assert.doesNotMatch(server, /rows\[0\]\?\.count \?\? 0/,
+    "production reserve/count never maps empty RETURNING to 0")
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      // Commit-then-throw at threshold: slot burned, owners notified,
+      // ambiguous audit + signals, generic failure.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0; h.operational.length = 0
+      for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0; h.operational.length = 0
+      const commitThenThrow: any = { ...h.deps, reserve: async (actorId: string) => {
+        await h.deps.reserve(actorId); throw new Error("response lost after commit")
+      } }
+      assert.deepEqual(
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-3", commitThenThrow),
+        { ok: false, reason: "required" })
+      assert.equal(await h.storedCount(id), 20, `${id} committed reservation not assumed away`)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} threshold reconciled and notified`)
+      assert.ok(h.operational.some(([e]) => e === "workbench-stepup-reserve-ambiguous"))
+      assert.ok((await h.auditRows(id)).some(
+        (r) => r.detail === "ctx:r546-3 fault:reserve-ambiguous"))
+      // Throw with no commit below threshold: no slot, no notify.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0
+      const noCommit: any = { ...h.deps,
+        reserve: async () => { throw new Error("db down") } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-3b", noCommit)
+      assert.equal(await h.storedCount(id), 0)
+      assert.equal(h.notifications.length, 0)
+      // Malformed reserve result (count 0) fails closed as ambiguous.
+      const malformed: any = { ...h.deps,
+        reserve: async () => ({ count: 0, windowStart: null }) }
+      assert.deepEqual(
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-3c", malformed),
+        { ok: false, reason: "required" })
+      assert.ok((await h.auditRows(id)).some(
+        (r) => r.detail === "ctx:r546-3c fault:reserve-ambiguous"))
+      // Reconciliation read failure is signalled, still fail-closed.
+      const reconcileDown: any = { ...noCommit,
+        reservationState: async () => { throw new Error("state down") } }
+      h.operational.length = 0
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-3d", reconcileDown)
+      assert.ok(h.operational.some(
+        ([e]) => e === "workbench-stepup-reserve-reconcile-failed"))
+    }
+  } finally { await h.db.close() }
+})
+
+test("R546-4 fault budget bounds repeated faults; throwing logOperational, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0; h.operational.length = 0
+      const faultDeps: any = { ...h.deps,
+        comparePassword: async () => { throw new Error("compare down") } }
+      // Within budget: faults release, cap not burned, no notify.
+      for (let i = 1; i <= STEP_UP_FAULT_MAX_ATTEMPTS; i++) {
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-4", faultDeps)
+        assert.equal(await h.storedCount(id), 0, `${id} fault ${i} within budget released`)
+      }
+      assert.equal(h.notifications.length, 0)
+      // Beyond budget: reservations retained, bounded by main cap,
+      // threshold notified once, then blocked without compare.
+      for (let i = 1; i <= STEP_UP_MAX_ATTEMPTS; i++) {
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-4", faultDeps)
+        assert.equal(await h.storedCount(id), i, `${id} excess fault ${i} retained`)
+      }
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} fault-driven cap notified once`)
+      assert.ok(h.operational.some(
+        ([e]) => e === "workbench-stepup-fault-budget-exhausted"))
+      assert.ok((await h.auditRows(id)).some(
+        (r) => r.detail.includes("fault-budget-exhausted reservation-held")))
+      const comparesBefore = h.compares.get(`hash-${id}`) ?? 0
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-4-blocked", h.deps)
+      assert.equal(await h.storedCount(id), STEP_UP_MAX_ATTEMPTS)
+      assert.equal(h.compares.get(`hash-${id}`) ?? 0, comparesBefore,
+        "blocked after fault budget never compared")
+      // Fault-budget counter failure: retain reservation, signal.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.operational.length = 0
+      const budgetDown: any = { ...faultDeps,
+        reserveFault: async () => { throw new Error("budget down") } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-4b", budgetDown)
+      assert.equal(await h.storedCount(id), 1, `${id} uncountable fault retained fail-closed`)
+      assert.ok(h.operational.some(([e]) => e === "workbench-stepup-fault-budget-failed"))
+      // Throwing operational logger cannot suppress audit/notify/result.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.notifications.length = 0
+      for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0
+      const throwingOps: any = { ...h.deps,
+        audit: async () => { throw new Error("audit down") },
+        logOperational: () => { throw new Error("ops logger down") } }
+      assert.deepEqual(
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-4c", throwingOps),
+        { ok: false, reason: "required" })
+      assert.equal(await h.storedCount(id), 20)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} throwing logOperational cannot suppress threshold notify`)
+    }
   } finally { await h.db.close() }
 })
