@@ -445,3 +445,50 @@ test("route: upstream 304 pinned — mutation 504 outcome-unknown, read 502, nev
   const read = await call("GET", "tasks", "EMPLOYEE", 304)
   assert.equal(read.response.status, 502)
 })
+
+test("route: persisted-then-429 mutation -> 504 outcome-unknown; read 429 + Retry-After pass through", async () => {
+  // Astra review 6582266082 / GPT 8277552335: no proven pre-side-effect
+  // contract for upstream 429, so a post-forward mutation 429 is
+  // outcome-unknown regardless of detail, mirroring 408.
+  for (const upstreamBody of [
+    JSON.stringify({ detail: "rate limited, safe to retry" }),
+    JSON.stringify({ detail: "" }),
+    "<html>too many requests</html>",
+    "",
+  ]) {
+    const { response } = await call("POST", "tasks/1/execute", "MANAGER", 429, {
+      upstreamBody,
+      upstreamHeaders: {
+        "Content-Type": upstreamBody.startsWith("<") ? "text/html" : "application/json",
+        "Retry-After": "30",
+      },
+    })
+    assert.equal(response.status, 504, JSON.stringify(upstreamBody))
+    const body = await response.json() as { detail: string }
+    assert.match(body.detail, /outcome is unknown/)
+    assert.match(body.detail, /do not resubmit/)
+    assert.doesNotMatch(body.detail, /safe to retry/)
+    assert.equal(response.headers.get("x-workbench-pre-forward"), null)
+  }
+  // Read 429 is definitive and retryable: status/detail pass through and
+  // a strictly numeric Retry-After is forwarded for wait messaging.
+  const read = await call("GET", "tasks", "EMPLOYEE", 429, {
+    upstreamBody: JSON.stringify({ detail: "slow down" }),
+    upstreamHeaders: { "Content-Type": "application/json", "Retry-After": "30" },
+  })
+  assert.equal(read.response.status, 429)
+  assert.match((await read.response.json() as { detail: string }).detail, /slow down/)
+  assert.equal(read.response.headers.get("retry-after"), "30")
+  // Non-numeric Retry-After is dropped, never copied verbatim.
+  const garbage = await call("GET", "tasks", "EMPLOYEE", 429, {
+    upstreamBody: JSON.stringify({ detail: "slow down" }),
+    upstreamHeaders: { "Content-Type": "application/json", "Retry-After": "soon; x-injected" },
+  })
+  assert.equal(garbage.response.status, 429)
+  assert.equal(garbage.response.headers.get("retry-after"), null)
+  // 425 Too Early = not processed: definitive, still passes through.
+  const early = await call("POST", "tasks", "OWNER", 425, {
+    upstreamBody: JSON.stringify({ detail: "too early" }),
+  })
+  assert.equal(early.response.status, 425)
+})
