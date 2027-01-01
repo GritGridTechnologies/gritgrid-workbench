@@ -462,7 +462,7 @@ test("stub P3: sql.query branch hardening (4th arg, sparse, extra props, element
     extra.foo = "bar"
     await assert.rejects(() => sql.query("SELECT $1", extra), /E2E harness/)
     await assert.rejects(() => sql.query("SELECT $1", [Symbol("s")]), /E2E harness/)
-    await assert.rejects(() => sql.query("SELECT $1", [10n]), /E2E harness/)
+    await assert.rejects(() => sql.query("SELECT $1", [BigInt(10)]), /E2E harness/)
     await assert.rejects(() => sql.query("SELECT $1", [new Date(NaN)]), /E2E harness/)
     await assert.rejects(() => sql.query("SELECT $1", [undefined]), /E2E harness/)
     assert.equal(calls.length, 1)
@@ -482,8 +482,10 @@ test("stub P3: tagged-template hardening (plain string, count mismatch, element 
     assert.deepEqual(calls[0], ["SELECT $1", ["a"]])
     await assert.rejects(() => sql("SELECT 1"), /E2E harness/)
     await assert.rejects(() => sql(["SELECT ", " AND ", ""], "a"), /E2E harness/)
-    await assert.rejects(() => sql`SELECT ${Symbol("s")}`, /E2E harness/)
-    await assert.rejects(() => sql`SELECT ${10n}`, /E2E harness/)
+    const symbolParam: any = Symbol("s")
+    const bigintParam: any = BigInt(10)
+    await assert.rejects(() => sql`SELECT ${symbolParam}`, /E2E harness/)
+    await assert.rejects(() => sql`SELECT ${bigintParam}`, /E2E harness/)
     await assert.rejects(() => sql`SELECT ${new Date(NaN)}`, /E2E harness/)
     assert.equal(calls.length, 1)
   } finally { delete (globalThis as any).__e2eDb }
