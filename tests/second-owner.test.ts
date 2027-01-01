@@ -155,8 +155,9 @@ test("SQL: pending denied (active-first); approved Active account becomes OWNER,
     const row = await promote(db, "USR-owner1", "USR-pending")
     assert.equal(row.promoted, true)
     assert.equal(ownerPromotionOutcome("USR-owner1", row).kind, "promote")
+    // #78 P2-2: forced credential rotation on promotion.
     assert.deepEqual(await userState(db, "USR-pending"), {
-      role: "OWNER", status: "Active", must_change_password: false,
+      role: "OWNER", status: "Active", must_change_password: true,
     })
     assert.equal(row.revoked_sessions, 1)
     assert.equal(row.invalidated_approval_tokens, 1)
@@ -167,7 +168,9 @@ test("SQL: pending denied (active-first); approved Active account becomes OWNER,
     // Two owners coexist: no constraint blocks a second OWNER row.
     const owners = await db.query("SELECT COUNT(*)::int AS n FROM workbench_users WHERE role = 'OWNER' AND status = 'Active'")
     assert.equal((owners.rows[0] as any).n, 2)
-    // Cap 2: the promoted (equal) owner cannot chain-mint a third.
+    // Cap 2: the promoted (equal) owner cannot chain-mint a third
+    // (after completing forced rotation, so cap is the refusal).
+    await db.query("UPDATE workbench_users SET must_change_password=FALSE WHERE id='USR-pending'")
     await seed("USR-third", "MANAGER", "Active")
     const bySecond = await promote(db, "USR-pending", "USR-third")
     assert.equal(bySecond.promoted, false)
@@ -348,7 +351,13 @@ test("Q1: promotion-first aborts stale-role session issue and reset completion",
     assert.equal(reset.rows.length, 0)
     const row = await db.query("SELECT password_hash FROM workbench_users WHERE id='USR-race'")
     assert.equal((row.rows[0] as any).password_hash, "x")
-    // Control: current OWNER snapshot completes both.
+    // #78 P2-2: even a current OWNER snapshot gets no session
+    // until forced rotation completes.
+    const unrotated = await db.query(SESSION_ISSUE_SQL,
+      ["S-unrotated", "USR-race", "h-u", new Date(Date.now() + 3600_000), "OWNER"])
+    assert.equal(unrotated.rows.length, 0)
+    await db.query("UPDATE workbench_users SET must_change_password=FALSE WHERE id='USR-race'")
+    // Control: current OWNER snapshot completes after rotation.
     const ok = await db.query(SESSION_ISSUE_SQL,
       ["S-ok", "USR-race", "h-ok", new Date(Date.now() + 3600_000), "OWNER"])
     assert.equal(ok.rows.length, 1)
@@ -385,6 +394,7 @@ test("Q1c/Q1e: stale forgot-reset mint after promotion mints nothing, fresh rese
   try {
     await seed("USR-b", "EMPLOYEE", "Active")
     await promote(db, "USR-owner1", "USR-b")
+    await db.query("UPDATE workbench_users SET must_change_password=FALSE WHERE id='USR-b'") // rotation done
     assert.equal((await db.query(FORGOT_RESET_MINT_SQL,
       ["R-fresh", "USR-b", "rh-f", future(), "OWNER", "x"])).rows.length, 1)
     assert.equal((await db.query(FORGOT_RESET_MINT_SQL,
@@ -467,6 +477,7 @@ test("Q1f: reset claim+completion are one statement; failed guard consumes nothi
   try {
     await seed("USR-i", "EMPLOYEE", "Active")
     await promote(db, "USR-owner1", "USR-i")
+    await db.query("UPDATE workbench_users SET must_change_password=FALSE WHERE id='USR-i'") // rotation done
     await db.query("INSERT INTO workbench_sessions (id, user_id, token_hash, expires_at) VALUES ('S-fresh', 'USR-i', 'h', NOW() + interval '1 hour')")
     await db.query("INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES ('O-fresh', 'USR-i', 'ch', 'code', 'LOGIN', NOW() + interval '10 minutes')")
     await db.query("INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-fresh', 'USR-i', 'rh', 'FORGOT_PASSWORD', NOW() + interval '15 minutes'), ('R-other', 'USR-i', 'rh2', 'FORCED_FIRST_LOGIN', NOW() + interval '15 minutes')")
