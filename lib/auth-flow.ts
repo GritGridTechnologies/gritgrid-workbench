@@ -251,9 +251,11 @@ export const FORGOT_PASSWORD_GENERIC_MESSAGE =
  *
  * Guards, symmetric for both owners:
  *   - Cap: at most OWNER_CAP (2) Active OWNERs, re-checked inside
- *     every transition statement under an advisory transaction lock
- *     that serialises owner-governance statements, so concurrent
- *     promotions cannot both pass the cap check. No onward chain
+ *     every transition statement, which MUST run as the second
+ *     statement of a transaction whose first statement is
+ *     OWNER_GOVERNANCE_LOCK_SQL (see its doc: a same-statement lock
+ *     CTE does not serialise the counts). Concurrent promotions
+ *     therefore cannot both pass the cap check. No onward chain
  *     minting past the cap.
  *   - Active-account-first: only an Active MANAGER/EMPLOYEE (not in
  *     forced password change) may be promoted. Pending accounts are
@@ -345,19 +347,44 @@ export function ownerDemotionDecision(
   return { kind: "demote" }
 }
 
-const OWNER_GOVERNANCE_LOCK = `SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))`
+/**
+ * Advisory transaction lock serialising ALL owner-governance
+ * statements (initiate / countersign / reject / execute promotion /
+ * execute demotion). Held until the transaction commits or rolls
+ * back (pg_advisory_xact_lock), so exactly one governance
+ * transaction is between lock acquisition and commit at a time.
+ *
+ * EXECUTION CONTRACT (GPT P1, PR #74): this lock MUST be executed
+ * as a SEPARATE FIRST STATEMENT of the same transaction, and the
+ * governance statement as the SECOND statement -- never folded
+ * into the governance statement as a CTE, and the governance
+ * statement must never run standalone. Under READ COMMITTED each
+ * statement takes its snapshot when it starts: with the lock as a
+ * CTE of the same statement, the owner/live-request counts are
+ * read from the snapshot taken BEFORE the lock wait, so two
+ * concurrent statements could both observe owner_count=1 (or >=2
+ * for demotion) and both pass the cap-2 / last-owner guards. As a
+ * separate first statement, the lock wait happens first; the
+ * governance statement then starts -- and snapshots -- only after
+ * the previous governance transaction has committed, so its counts
+ * include that transaction's transition. lib/auth-server.ts
+ * runOwnerGovernance() is the only production execution path.
+ */
+export const OWNER_GOVERNANCE_LOCK_SQL =
+  `SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))`
 
 /**
  * Initiate a promote/demote request. Params:
  * $1 requestId, $2 auditId, $3 actorId, $4 targetId, $5 kind.
- * One statement: lock, actor/target/cap eligibility, request insert
- * (not_before = NOW()+24h cooling-off, expires +7d) and audit insert
- * commit or fail together. Step-up re-auth is verified by the caller
- * immediately before; authority is re-verified here from the DB row.
+ * Second statement after OWNER_GOVERNANCE_LOCK_SQL in the same
+ * transaction (see its doc): actor/target/cap eligibility, request
+ * insert (not_before = NOW()+24h cooling-off, expires +7d) and
+ * audit insert commit or fail together. Step-up re-auth is
+ * verified by the caller immediately before; authority is
+ * re-verified here from the DB row.
  */
 export const OWNER_CHANGE_INITIATE_SQL = `
-WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
-actor AS (
+WITH actor AS (
   SELECT id FROM workbench_users
   WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
     AND must_change_password = FALSE
@@ -376,7 +403,7 @@ counts AS (
         AND expires_at > NOW()) AS live_promotes
 ),
 eligible AS (
-  SELECT t.id FROM target t, actor a, counts c, gov_lock
+  SELECT t.id FROM target t, actor a, counts c
   WHERE t.must_change_password = FALSE
     AND (($5 = 'promote' AND t.id <> a.id AND t.from_status = 'Active'
           AND t.from_role IN ('MANAGER', 'EMPLOYEE')
@@ -413,20 +440,21 @@ FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
 
 /**
  * Countersign a demotion. Params: $1 requestId, $2 auditId, $3 actorId.
+ * Second statement after OWNER_GOVERNANCE_LOCK_SQL in the same
+ * transaction (see its doc).
  * Only the owner who did not initiate may countersign (for
  * demote-other that is the target owner consenting; for self-demote
  * the remaining owner). Promotion requests cannot be countersigned
  * (bootstrap has no second owner; see header).
  */
 export const OWNER_CHANGE_COUNTERSIGN_SQL = `
-WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
-actor AS (
+WITH actor AS (
   SELECT id FROM workbench_users
   WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
     AND must_change_password = FALSE
 ),
 req AS (
-  SELECT r.id, r.initiator_id, r.target_id FROM workbench_owner_change_requests r, actor a, gov_lock
+  SELECT r.id, r.initiator_id, r.target_id FROM workbench_owner_change_requests r, actor a
   WHERE r.id = $1 AND r.kind = 'demote' AND r.status = 'pending'
     AND r.initiator_id <> a.id AND r.expires_at > NOW()
   FOR UPDATE OF r
@@ -448,18 +476,18 @@ SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
 
 /**
  * Reject/cancel a live request. Params: $1 requestId, $2 auditId,
- * $3 actorId. Any Active OWNER may reject (initiator cancels, the
- * other owner vetoes during cooling-off) -- symmetric by design.
+ * $3 actorId. Second statement after OWNER_GOVERNANCE_LOCK_SQL in
+ * the same transaction (see its doc). Any Active OWNER may reject
+ * (initiator cancels, the other owner vetoes during cooling-off) -- symmetric by design.
  */
 export const OWNER_CHANGE_REJECT_SQL = `
-WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
-actor AS (
+WITH actor AS (
   SELECT id FROM workbench_users
   WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
     AND must_change_password = FALSE
 ),
 req AS (
-  SELECT r.id, r.target_id, r.kind FROM workbench_owner_change_requests r, actor a, gov_lock
+  SELECT r.id, r.target_id, r.kind FROM workbench_owner_change_requests r, actor a
   WHERE r.id = $1 AND r.status IN ('pending', 'countersigned')
   FOR UPDATE OF r
 ),
@@ -479,13 +507,14 @@ SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
 /**
  * Execute a cooled-off promotion. Params:
  * $1 actorId (must be initiator), $2 targetId, $3 requestId, $4 auditId.
- * Cap, eligibility, cooling-off and expiry are re-checked under the
- * governance lock in the same statement as the role transition,
- * session/token rotation, request completion and audit insert.
+ * Cap, eligibility, cooling-off and expiry are re-checked in this
+ * statement, executed second after OWNER_GOVERNANCE_LOCK_SQL in
+ * the same transaction (see its doc), atomically with the role
+ * transition, session/token rotation, request completion and
+ * audit insert.
  */
 export const OWNER_PROMOTION_SQL = `
-WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
-actor AS (
+WITH actor AS (
   SELECT id FROM workbench_users
   WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
     AND must_change_password = FALSE
@@ -496,7 +525,7 @@ target AS (
   FROM workbench_users WHERE id = $2 FOR UPDATE
 ),
 req AS (
-  SELECT r.id FROM workbench_owner_change_requests r, gov_lock
+  SELECT r.id FROM workbench_owner_change_requests r
   WHERE r.id = $3 AND r.kind = 'promote' AND r.status = 'pending'
     AND r.initiator_id = $1 AND r.target_id = $2
     AND r.not_before <= NOW() AND r.expires_at > NOW()
@@ -560,11 +589,12 @@ FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
 /**
  * Execute a countersigned, cooled-off demotion to MANAGER. Params:
  * $1 actorId (initiator), $2 targetId, $3 requestId, $4 auditId.
- * Never demotes the last owner; rotation + audit are atomic.
+ * Second statement after OWNER_GOVERNANCE_LOCK_SQL in the same
+ * transaction (see its doc). Never demotes the last owner;
+ * rotation + audit are atomic.
  */
 export const OWNER_DEMOTION_SQL = `
-WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
-actor AS (
+WITH actor AS (
   SELECT id FROM workbench_users
   WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
     AND must_change_password = FALSE
@@ -575,7 +605,7 @@ target AS (
   FROM workbench_users WHERE id = $2 FOR UPDATE
 ),
 req AS (
-  SELECT r.id FROM workbench_owner_change_requests r, gov_lock
+  SELECT r.id FROM workbench_owner_change_requests r
   WHERE r.id = $3 AND r.kind = 'demote' AND r.status = 'countersigned'
     AND r.initiator_id = $1 AND r.target_id = $2
     AND r.countersigner_id IS NOT NULL AND r.countersigner_id <> $1
