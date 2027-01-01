@@ -2,7 +2,7 @@ import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
 import { requireMigratedSchema } from "./migration-lib.mjs"
-import { BOOTSTRAP_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL } from "./owner-provisioning.mjs"
+import { BOOTSTRAP_FIRST_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL, validateBootstrapPassword } from "./owner-provisioning.mjs"
 
 /**
  * Create one OWNER account from env-supplied credentials.
@@ -11,9 +11,14 @@ import { BOOTSTRAP_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL } from "./owner-p
  * until the explicit versioned migration has been applied
  * (`npm run db:migrate`, docs/auth-schema-migration.md). Insert-only:
  * an existing email is a safe skip, never an overwrite/promotion.
- * Prefer scripts/seed-owners.mjs for owner provisioning (temporary
- * password + forced reset); this helper remains for a first owner
- * whose password the operator sets directly.
+ * First-owner ONLY (#78 P2-4): once any Active OWNER exists this
+ * refuses -- a second equal owner must come via seed-owners
+ * (temporary password + forced reset) or countersigned governance,
+ * never a singular operator-known password the existing owner
+ * never hears about. Even the first owner is created with
+ * must_change_password=true, so the operator-set password must be
+ * rotated at first login (password + emailed OTP) before any
+ * session or owner authority.
  */
 const databaseUrl = process.env.DATABASE_URL?.trim()
 const name = process.env.OWNER_NAME?.trim()
@@ -25,19 +30,23 @@ if (!databaseUrl || !name || !email || !password) {
   process.exit(1)
 }
 
+const policyError = validateBootstrapPassword(password)
+if (policyError) {
+  console.error(policyError)
+  process.exit(1)
+}
 const sql = neon(databaseUrl)
 await requireMigratedSchema(sql, "create-owner")
 
 const passwordHash = await bcrypt.hash(password, 12)
 const id = `USR-${randomUUID()}`
-// Cap-2 under the governance lock: bootstrap cannot mint a third
-// Active OWNER, even racing a promotion or another seed run.
+// First-owner-only under the governance lock, forced rotation on.
 const [, inserted] = await sql.transaction([
   sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
-  sql.query(BOOTSTRAP_OWNER_INSERT_SQL, [id, name, email, passwordHash, false]),
+  sql.query(BOOTSTRAP_FIRST_OWNER_INSERT_SQL, [id, name, email, passwordHash, true]),
 ])
 if (inserted.length === 0) {
-  console.log("Not created — account already exists (skipped, untouched) or the cap of 2 Active OWNERs is already reached. Use the separate recovery/rotation procedure if an existing credential must change.")
+  console.log("Not created — an Active OWNER already exists (create-owner is first-owner only; use seed-owners or governance for a second owner), or the account already exists (skipped, untouched).")
 } else {
-  console.log(`Created OWNER account ${email} with id ${id}`)
+  console.log(`Created first OWNER account ${email} with id ${id}. Password rotation is required at first login.`)
 }

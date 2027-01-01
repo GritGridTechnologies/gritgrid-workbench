@@ -69,3 +69,30 @@ WHERE (SELECT COUNT(*) FROM workbench_users
                    WHERE LOWER(email) = LOWER($3))
 ON CONFLICT (LOWER(email)) DO NOTHING
 RETURNING id`
+
+/** Operator password policy for create-owner (#78 P2-4): same
+ * 10-72-byte bound as signup/reset; bcrypt truncates past 72 bytes. */
+export function validateBootstrapPassword(password) {
+  if (typeof password !== "string" || password.length < 10 ||
+      Buffer.byteLength(password, "utf8") > 72)
+    return "OWNER_PASSWORD must be 10-72 characters (max 72 bytes)."
+  return null
+}
+
+/**
+ * First-owner-only insert for scripts/create-owner.mjs (#78 P2-4):
+ * refuses once any Active OWNER exists, so the singular
+ * operator-password path can never mint a second equal owner the
+ * existing owner never hears about. Second owners go through
+ * seed-owners (temporary password + forced reset) or the
+ * countersigned governance flow. Params as BOOTSTRAP_OWNER_INSERT_SQL.
+ */
+export const BOOTSTRAP_FIRST_OWNER_INSERT_SQL = `
+INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
+SELECT $1, $2, $3, $4, 'OWNER', 'Active', $5
+WHERE (SELECT COUNT(*) FROM workbench_users
+        WHERE role = 'OWNER' AND status = 'Active') = 0
+  AND NOT EXISTS (SELECT 1 FROM workbench_users
+                   WHERE LOWER(email) = LOWER($3))
+ON CONFLICT (LOWER(email)) DO NOTHING
+RETURNING id`
