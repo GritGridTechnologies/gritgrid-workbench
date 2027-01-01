@@ -804,3 +804,70 @@ test("classify: prototype keys are unreachable, never inherited-object kinds", (
     "unreachable",
   )
 })
+
+test("browser client: mutation upstream 429 outcome-unknown; pre-forward 429 and read 429 preserved", async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "rate limited, safe to retry" }),
+      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "30" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError
+        && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
+        && !/safe to retry/.test(error.message),
+    )
+    // An explicitly pre-forward 429 (never forwarded) keeps its diagnostic.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "Rate limited before forwarding" }),
+      { status: 429, headers: { "Content-Type": "application/json", "X-Workbench-Pre-Forward": "rate-limited" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError && error.status === 429
+        && /before forwarding/.test(error.message),
+    )
+    // Read 429 detail passes through for wait messaging.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "slow down" }),
+      { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "30" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.getTasks(),
+      (error: unknown) => error instanceof AiApiError && error.status === 429
+        && /slow down/.test(error.message),
+    )
+    // 425 Too Early = not processed: definitive, detail preserved.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "too early" }),
+      { status: 425, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError && error.status === 425
+        && /too early/.test(error.message),
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("classify: read 429 is rate-limited wait; outcome-unknown detail still wins", () => {
+  const limited = classifyBackendFailure(429, "slow down")
+  assert.equal(limited.kind, "rate-limited")
+  assert.match(limited.message, /[Ww]ait/)
+  assert.equal(classifyBackendFailure(429).kind, "rate-limited")
+  // Converted mutation 429 carries the canonical outcome-unknown detail:
+  // it must never be reclassified as a safe wait-and-retry.
+  assert.equal(
+    classifyBackendFailure(
+      429,
+      "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly",
+    ).kind,
+    "outcome-unknown",
+  )
+  // 425 is not rate-limited and not outcome-unknown.
+  assert.notEqual(classifyBackendFailure(425, "too early").kind, "rate-limited")
+  assert.notEqual(classifyBackendFailure(425, "too early").kind, "outcome-unknown")
+})
