@@ -61,9 +61,17 @@ authorised by this document.
   cannot echo request data or internal diagnostics to the browser
   (upstream 401 and approval-decision 403 keep their existing
   backend-auth diagnostics; Workbench-generated pre-forward
-  diagnostics are unchanged). The browser client's `AiApiError`
-  carries `outcomeUnknown`, true only for ambiguous mutations, so
-  classifiers need not infer retry safety from status alone.
+  diagnostics are unchanged). Read 5xx bodies are canonicalised
+  the same way (status preserved, incl. public health 5xx), with
+  one exception: an exact-match canonical backend-config 503
+  detail (`API principal token configuration is invalid` or
+  `API authentication is not configured`) survives as the sole
+  `detail` field so config classification keeps working; extra
+  upstream fields are dropped. The browser client's `AiApiError`
+  carries `outcomeUnknown` (required constructor argument), true
+  only for ambiguous mutations; UI classifiers consume it as the
+  authoritative retry-safety signal and never echo raw upstream
+  detail.
 
 ## Forwarded shapes and roles
 
