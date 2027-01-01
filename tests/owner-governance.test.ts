@@ -4,9 +4,14 @@ import test from "node:test"
 import {
   OWNER_AUDIT_QUERY_SQL, OWNER_CAP, OWNER_CHANGE_COUNTERSIGN_SQL,
   OWNER_CHANGE_INITIATE_SQL, OWNER_CHANGE_REJECT_SQL, OWNER_DEMOTION_SQL,
-  OWNER_PROMOTION_SQL, LOGIN_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
+  OWNER_PROMOTION_SQL, OWNER_GOVERNANCE_LOCK_SQL,
+  LOGIN_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
   ownerDemotionDecision, ownerPromotionDecision,
 } from "../lib/auth-flow.ts"
+import {
+  canCountersign, canExecute, canReject, executeActionFor,
+  governanceNotice, requestPhaseLabel, type GovernanceRequest,
+} from "../lib/owner-governance-ui.ts"
 import { CAPABILITIES, can } from "../lib/permissions.ts"
 import { canDecideApproval } from "../lib/workbench-helpers.ts"
 
@@ -14,6 +19,13 @@ import { canDecideApproval } from "../lib/workbench-helpers.ts"
  * Option C equal-owner governance: exact production SQL vs PGlite
  * with migrations 0001-0004. Owner-confirmed equal permissions;
  * GPT ratification G-Q2-1..9 still owed.
+ *
+ * Race contract (GPT P1, PR #74): every governance statement runs
+ * as the SECOND statement of a transaction whose first statement
+ * is OWNER_GOVERNANCE_LOCK_SQL, so under READ COMMITTED its counts
+ * snapshot is taken after the advisory-lock wait. The helpers
+ * below mirror lib/auth-server.ts runOwnerGovernance(); no test
+ * may execute a governance statement standalone.
  */
 const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8")
 let seq = 0
@@ -30,16 +42,23 @@ async function govDb() {
       "INSERT INTO workbench_users (id,name,email,password_hash,role,status,must_change_password) VALUES ($1,$2,$3,'x',$4,$5,$6)",
       [uid, uid, `${uid.toLowerCase()}@example.test`, role, status, mustChange])
   await seed("USR-owner1", "OWNER")
+  // Mirror runOwnerGovernance(): lock statement first, governance
+  // statement second, one transaction.
+  const gov = async (text: string, params: unknown[]) =>
+    db.transaction(async (tx: any) => {
+      await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
+      return (await tx.query(text, params)).rows[0] as any
+    })
   const initiate = async (actor: string, target: string, kind: string) => {
     const reqId = id("REQ")
-    const row = (await db.query(OWNER_CHANGE_INITIATE_SQL,
-      [reqId, id("AUD"), actor, target, kind])).rows[0] as any
+    const row = await gov(OWNER_CHANGE_INITIATE_SQL,
+      [reqId, id("AUD"), actor, target, kind])
     return { reqId, row }
   }
   const cool = (reqId: string) => db.query(
     "UPDATE workbench_owner_change_requests SET not_before = NOW() - interval '1 minute' WHERE id=$1", [reqId])
   const executePromote = async (actor: string, target: string, reqId: string) =>
-    (await db.query(OWNER_PROMOTION_SQL, [actor, target, reqId, id("AUD")])).rows[0] as any
+    gov(OWNER_PROMOTION_SQL, [actor, target, reqId, id("AUD")])
   const promoteFully = async (actor: string, target: string) => {
     const { reqId, row } = await initiate(actor, target, "promote")
     assert.equal(row.initiated, true)
@@ -50,7 +69,7 @@ async function govDb() {
   }
   const state = async (uid: string) =>
     (await db.query("SELECT role,status FROM workbench_users WHERE id=$1", [uid])).rows[0] as any
-  return { db, seed, initiate, cool, executePromote, promoteFully, state }
+  return { db, seed, gov, initiate, cool, executePromote, promoteFully, state }
 }
 
 test("parity: both owners identical in every capability and decision gate", () => {
@@ -95,7 +114,7 @@ test("cooling-off: execution before 24h fails, after succeeds, audit atomic", as
 })
 
 test("cap: second live promotion initiation and execution past cap fail closed", async () => {
-  const { db, seed, initiate, promoteFully, state } = await govDb()
+  const { db, seed, gov, initiate, promoteFully, state } = await govDb()
   try {
     await seed("USR-a", "MANAGER"); await seed("USR-b", "EMPLOYEE")
     const first = await initiate("USR-owner1", "USR-a", "promote")
@@ -104,8 +123,7 @@ test("cap: second live promotion initiation and execution past cap fail closed",
     const second = await initiate("USR-owner1", "USR-b", "promote")
     assert.equal(second.row.initiated, false)
     await db.query("UPDATE workbench_owner_change_requests SET not_before=NOW()-interval '1 minute' WHERE id=$1", [first.reqId])
-    assert.equal(((await db.query(OWNER_PROMOTION_SQL,
-      ["USR-owner1", "USR-a", first.reqId, id("AUD")])).rows[0] as any).promoted, true)
+    assert.equal((await gov(OWNER_PROMOTION_SQL, ["USR-owner1", "USR-a", first.reqId, id("AUD")])).promoted, true)
     // Promoted owner is equal but cap binds both symmetrically.
     for (const actor of ["USR-owner1", "USR-a"]) {
       const attempt = await initiate(actor, "USR-b", "promote")
@@ -118,7 +136,7 @@ test("cap: second live promotion initiation and execution past cap fail closed",
 })
 
 test("demotion: countersign by other owner + cooling + rotation; promoted owner initiates equally", async () => {
-  const { db, seed, initiate, cool, promoteFully, state } = await govDb()
+  const { db, seed, gov, initiate, cool, promoteFully, state } = await govDb()
   try {
     await seed("USR-mgr", "MANAGER")
     await promoteFully("USR-owner1", "USR-mgr")
@@ -128,15 +146,15 @@ test("demotion: countersign by other owner + cooling + rotation; promoted owner 
     const { reqId, row } = await initiate("USR-mgr", "USR-owner1", "demote")
     assert.equal(row.initiated, true)
     // Initiator cannot countersign own request; target owner can.
-    const self = (await db.query(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-mgr"])).rows[0] as any
+    const self = await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-mgr"])
     assert.equal(self.countersigned, false)
     // Execution before countersign/cooling fails.
     await cool(reqId)
-    const early = (await db.query(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD")])).rows[0] as any
+    const early = await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD")])
     assert.equal(early.demoted, false)
-    const counter = (await db.query(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-owner1"])).rows[0] as any
+    const counter = await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-owner1"])
     assert.equal(counter.countersigned, true)
-    const done = (await db.query(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD")])).rows[0] as any
+    const done = await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD")])
     assert.equal(done.demoted, true)
     assert.equal(done.revoked_sessions, 1)
     assert.deepEqual(await state("USR-owner1"), { role: "MANAGER", status: "Active" })
@@ -148,20 +166,19 @@ test("demotion: countersign by other owner + cooling + rotation; promoted owner 
 })
 
 test("self-demotion requires other owner countersign; veto/reject during cooling works", async () => {
-  const { db, seed, initiate, cool, promoteFully, state } = await govDb()
+  const { db, seed, gov, initiate, cool, promoteFully, state } = await govDb()
   try {
     await seed("USR-mgr", "EMPLOYEE")
     await promoteFully("USR-owner1", "USR-mgr")
     const vetoed = await initiate("USR-owner1", "USR-mgr", "demote")
-    const rej = (await db.query(OWNER_CHANGE_REJECT_SQL, [vetoed.reqId, id("AUD"), "USR-mgr"])).rows[0] as any
+    const rej = await gov(OWNER_CHANGE_REJECT_SQL, [vetoed.reqId, id("AUD"), "USR-mgr"])
     assert.equal(rej.rejected, true)
     const selfReq = await initiate("USR-mgr", "USR-mgr", "demote")
     assert.equal(selfReq.row.initiated, true)
     await cool(selfReq.reqId)
-    assert.equal(((await db.query(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).rows[0] as any).demoted, false)
-    assert.equal(((await db.query(OWNER_CHANGE_COUNTERSIGN_SQL,
-      [selfReq.reqId, id("AUD"), "USR-owner1"])).rows[0] as any).countersigned, true)
-    assert.equal(((await db.query(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).rows[0] as any).demoted, true)
+    assert.equal((await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).demoted, false)
+    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [selfReq.reqId, id("AUD"), "USR-owner1"])).countersigned, true)
+    assert.equal((await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).demoted, true)
     assert.equal((await state("USR-mgr")).role, "MANAGER")
     // After demotion a fresh promotion may be initiated by the
     // remaining owner (cap has room again).
@@ -210,4 +227,230 @@ test("stub P3: nested sparse/extra-prop arrays and Date extra props rejected", a
   await assert.rejects(sql.query("SELECT $1", [[extra]]), /sparse|extra/)
   const dated: any = new Date(); dated.extra = 1
   await assert.rejects(sql.query("SELECT $1", [dated]), /extra properties/)
+})
+
+test("race contract: lock is a separate statement, governance SQL carries no lock CTE", () => {
+  assert.equal(OWNER_GOVERNANCE_LOCK_SQL,
+    "SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))")
+  for (const sqlText of [OWNER_CHANGE_INITIATE_SQL, OWNER_CHANGE_COUNTERSIGN_SQL,
+    OWNER_CHANGE_REJECT_SQL, OWNER_PROMOTION_SQL, OWNER_DEMOTION_SQL]) {
+    assert.ok(!sqlText.includes("pg_advisory"), "lock must not be folded into the statement")
+    assert.ok(!sqlText.includes("gov_lock"))
+  }
+  const server = read("lib/auth-server.ts")
+  // Lock first, governance statement second, one Neon transaction:
+  // the main statement snapshots only after the lock wait.
+  assert.match(server,
+    /sql\.transaction\(\[\s*sql\.query\(OWNER_GOVERNANCE_LOCK_SQL, \[\]\),\s*sql\.query\(text, params\),\s*\]\)/)
+  assert.equal(server.match(/await runOwnerGovernance</g)?.length, 5)
+  for (const name of ["OWNER_CHANGE_INITIATE_SQL", "OWNER_CHANGE_COUNTERSIGN_SQL",
+    "OWNER_CHANGE_REJECT_SQL", "OWNER_PROMOTION_SQL", "OWNER_DEMOTION_SQL"])
+    assert.match(server, new RegExp(`runOwnerGovernance<[^>]*>\\(\\s*sql, ${name}|runOwnerGovernance<[^>]*>\\(sql, ${name}`), name)
+  // No governance statement is executed directly; the audit read is
+  // the only direct OWNER_* query (read-only, needs no lock).
+  assert.ok(!/sql\.query\(OWNER_(CHANGE|PROMOTION|DEMOTION)/.test(server))
+  assert.equal(server.match(/sql\.query\(OWNER_AUDIT_QUERY_SQL/g)?.length, 1)
+})
+
+test("stub transaction: lazy descriptors, BEGIN/lock/main/COMMIT order, rollback on error", async () => {
+  const specifier = "./e2e/stubs/neon-serverless.mjs"
+  const { neon } = await import(specifier) as any
+  const log: string[] = []
+  ;(globalThis as any).__e2eDb = {
+    query: async (text: string) => {
+      log.push(text)
+      if (text === "SELECT boom") throw new Error("boom")
+      return { rows: [{ text }] }
+    },
+  }
+  try {
+    const sql = neon("postgres://unused")
+    const lockQ = sql.query(OWNER_GOVERNANCE_LOCK_SQL, [])
+    const mainQ = sql.query("SELECT main", [])
+    assert.deepEqual(log, [], "creating descriptors must execute nothing")
+    const results = await sql.transaction([lockQ, mainQ])
+    assert.deepEqual(log, ["BEGIN", OWNER_GOVERNANCE_LOCK_SQL, "SELECT main", "COMMIT"])
+    assert.deepEqual(results[1], [{ text: "SELECT main" }])
+    // Function form (Neon parity) and fail-closed shapes.
+    log.length = 0
+    await sql.transaction((txn: any) => [txn.query(OWNER_GOVERNANCE_LOCK_SQL, []), txn`SELECT tagged`])
+    assert.deepEqual(log, ["BEGIN", OWNER_GOVERNANCE_LOCK_SQL, "SELECT tagged", "COMMIT"])
+    await assert.rejects(sql.transaction([sql.query("SELECT main", [])], { isolationLevel: "Serializable" }),
+      /options are not supported/)
+    await assert.rejects(sql.transaction([Promise.resolve([])]), /descriptors/)
+    // Error in the main statement rolls the whole transaction back.
+    log.length = 0
+    await assert.rejects(
+      sql.transaction([sql.query(OWNER_GOVERNANCE_LOCK_SQL, []), sql.query("SELECT boom", [])]),
+      /boom/)
+    assert.deepEqual(log, ["BEGIN", OWNER_GOVERNANCE_LOCK_SQL, "SELECT boom", "ROLLBACK"])
+    // Standalone await still executes (existing call shape).
+    assert.deepEqual(await sql.query("SELECT solo", []), [{ text: "SELECT solo" }])
+  } finally { delete (globalThis as any).__e2eDb }
+})
+
+test("concurrent execution: cap-2 and last-owner hold when the second transaction waits", async () => {
+  // PGlite is a single session, so true multi-connection lock-wait
+  // cannot run here; the stub serialises whole transactions the
+  // way separate Neon connections contending on the advisory xact
+  // lock behave (second main statement starts/snapshots only after
+  // the first commits), and the real lock statement runs inside
+  // each transaction. The gate proves the second transaction does
+  // not begin while the first is mid-main-statement.
+  const specifier = "./e2e/stubs/neon-serverless.mjs"
+  const { neon } = await import(specifier) as any
+  const label = (text: string) =>
+    text === "BEGIN" || text === "COMMIT" || text === "ROLLBACK" ? text
+    : text === OWNER_GOVERNANCE_LOCK_SQL ? "lock" : "main"
+  const insertRequest = (db: any, reqId: string, kind: string, initiator: string,
+    target: string, status: string, countersigner: string | null) =>
+    db.query(
+      `INSERT INTO workbench_owner_change_requests
+         (id, kind, initiator_id, target_id, countersigner_id, status, not_before, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6, NOW() - interval '1 minute', NOW() + interval '1 day')`,
+      [reqId, kind, initiator, target, countersigner, status])
+
+  // Cap: two cooled promotion requests (seeded directly, as if both
+  // were initiated before either executed) race to execute.
+  {
+    const { db, seed } = await govDb()
+    try {
+      await seed("USR-a", "MANAGER"); await seed("USR-b", "MANAGER")
+      await insertRequest(db, "REQ-pa", "promote", "USR-owner1", "USR-a", "pending", null)
+      await insertRequest(db, "REQ-pb", "promote", "USR-owner1", "USR-b", "pending", null)
+      const log: string[] = []
+      let release!: () => void
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      let gated = false
+      ;(globalThis as any).__e2eDb = {
+        query: async (text: string, params: unknown[]) => {
+          log.push(label(text))
+          if (label(text) === "main" && !gated) { gated = true; await gate }
+          return db.query(text, params)
+        },
+      }
+      const sql = neon("postgres://unused")
+      const run = (target: string, reqId: string) => sql.transaction([
+        sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+        sql.query(OWNER_PROMOTION_SQL, ["USR-owner1", target, reqId, id("AUD")]),
+      ])
+      const first = run("USR-a", "REQ-pa")
+      const second = run("USR-b", "REQ-pb")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.deepEqual(log, ["BEGIN", "lock", "main"],
+        "second transaction must not start while the first holds the lock")
+      release()
+      const [r1, r2] = await Promise.all([first, second])
+      assert.deepEqual(log,
+        ["BEGIN", "lock", "main", "COMMIT", "BEGIN", "lock", "main", "COMMIT"])
+      assert.equal(r1[1][0].promoted, true)
+      assert.equal(r2[1][0].promoted, false, "cap-2: second promotion sees owner_count=2")
+      const owners = await db.query(
+        "SELECT COUNT(*)::int AS n FROM workbench_users WHERE role='OWNER' AND status='Active'")
+      assert.equal((owners.rows[0] as any).n, 2)
+    } finally { delete (globalThis as any).__e2eDb; await db.close() }
+  }
+
+  // Last owner: both owners race to demote each other (both
+  // countersigned + cooled); exactly one demotion may execute.
+  {
+    const { db, seed } = await govDb()
+    try {
+      await seed("USR-owner2", "OWNER")
+      await insertRequest(db, "REQ-d1", "demote", "USR-owner2", "USR-owner1", "countersigned", "USR-owner1")
+      await insertRequest(db, "REQ-d2", "demote", "USR-owner1", "USR-owner2", "countersigned", "USR-owner2")
+      ;(globalThis as any).__e2eDb = db
+      const sql = neon("postgres://unused")
+      const run = (actor: string, target: string, reqId: string) => sql.transaction([
+        sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+        sql.query(OWNER_DEMOTION_SQL, [actor, target, reqId, id("AUD")]),
+      ])
+      const [r1, r2] = await Promise.all([
+        run("USR-owner2", "USR-owner1", "REQ-d1"),
+        run("USR-owner1", "USR-owner2", "REQ-d2"),
+      ])
+      assert.deepEqual([r1[1][0].demoted, r2[1][0].demoted].sort(), [false, true])
+      const owners = await db.query(
+        "SELECT COUNT(*)::int AS n FROM workbench_users WHERE role='OWNER' AND status='Active'")
+      assert.equal((owners.rows[0] as any).n, 1, "never below one owner")
+    } finally { delete (globalThis as any).__e2eDb; await db.close() }
+  }
+})
+
+// Lane B UI wiring: pure governance helpers mirror the server rules
+// (cooling-off, countersign, initiator-only execution is copy-enforced
+// because GET does not return the signed-in owner id), and the pending
+// page source pins the step-up / active-first contract.
+const NOW = Date.parse("2027-01-03T00:00:00Z")
+const govRequest = (over: Partial<GovernanceRequest> = {}): GovernanceRequest => ({
+  id: "REQ-1", kind: "promote", initiator_id: "USR-owner1",
+  target_id: "USR-target", countersigner_id: null, status: "pending",
+  not_before: "2027-01-02T00:00:00Z", expires_at: "2027-01-08T00:00:00Z",
+  created_at: "2027-01-01T00:00:00Z", ...over,
+})
+
+test("UI governance: execute only after cooling-off, before expiry, right status", () => {
+  assert.equal(canExecute(govRequest(), NOW), true)
+  assert.equal(executeActionFor(govRequest()), "execute-promotion")
+  // Still cooling off.
+  assert.equal(canExecute(govRequest({ not_before: "2027-01-04T00:00:00Z" }), NOW), false)
+  // Expired.
+  assert.equal(canExecute(govRequest({ expires_at: "2027-01-02T00:00:00Z" }), NOW), false)
+  // Demotion must be countersigned first; promotion has no countersign step.
+  const demote = govRequest({ kind: "demote" })
+  assert.equal(canExecute(demote, NOW), false)
+  assert.equal(executeActionFor(demote), null)
+  const countersigned = govRequest({ kind: "demote", status: "countersigned", countersigner_id: "USR-owner2" })
+  assert.equal(canExecute(countersigned, NOW), true)
+  assert.equal(executeActionFor(countersigned), "execute-demotion")
+  for (const status of ["rejected", "executed", "bogus"])
+    assert.equal(canExecute(govRequest({ status }), NOW), false, status)
+})
+
+test("UI governance: countersign is demote-only, pending, unexpired; reject clears live incl. expired", () => {
+  assert.equal(canCountersign(govRequest({ kind: "demote" }), NOW), true)
+  assert.equal(canCountersign(govRequest(), NOW), false)
+  assert.equal(canCountersign(govRequest({ kind: "demote", status: "countersigned" }), NOW), false)
+  assert.equal(canCountersign(govRequest({ kind: "demote", expires_at: "2027-01-02T00:00:00Z" }), NOW), false)
+  assert.equal(canReject(govRequest()), true)
+  assert.equal(canReject(govRequest({ status: "countersigned" })), true)
+  assert.equal(canReject(govRequest({ expires_at: "2027-01-02T00:00:00Z" })), true)
+  for (const status of ["rejected", "executed", "bogus"])
+    assert.equal(canReject(govRequest({ status })), false, status)
+})
+
+test("UI governance: phase and notice copy never claims a change took effect early", () => {
+  assert.match(requestPhaseLabel(govRequest({ not_before: "2027-01-04T00:00:00Z" }), NOW), /Cooling off/)
+  assert.match(requestPhaseLabel(govRequest({ kind: "demote" }), NOW), /Awaiting countersign by the owner who did not initiate/)
+  assert.match(requestPhaseLabel(govRequest(), NOW), /has not taken effect yet/)
+  assert.match(requestPhaseLabel(govRequest({ expires_at: "2027-01-02T00:00:00Z" }), NOW), /Expired/)
+  const initiated = governanceNotice("promote-owner",
+    { notBefore: "2027-01-04T00:00:00Z", expiresAt: "2027-01-10T00:00:00Z", emailsSent: 0, emailRecipients: 2 },
+    "Target (target@example.test)")
+  assert.match(initiated, /do not have owner access yet/)
+  assert.match(initiated, /No notification email could be sent/)
+  assert.doesNotMatch(initiated, /now has owner access/)
+  const executed = governanceNotice("execute-promotion",
+    { emailsSent: 2, emailRecipients: 2 }, "Target (target@example.test)")
+  assert.match(executed, /now has owner access/)
+  assert.match(executed, /Notification emails sent: 2 of 2/)
+  assert.match(governanceNotice("demote-owner", {}, "Owner (o@example.test)"), /still an owner/)
+  assert.match(governanceNotice("reject-owner-change", {}, "Owner (o@example.test)"), /will not take effect/)
+})
+
+test("UI governance: pending page wires step-up, all six actions, active-first", () => {
+  const src = read("app/pending/page.tsx") + read("lib/owner-governance-ui.ts")
+  for (const action of [
+    "promote-owner", "execute-promotion", "demote-owner",
+    "execute-demotion", "countersign-owner-change", "reject-owner-change",
+  ]) assert.match(src, new RegExp(action), action)
+  assert.match(src, /stepUpPassword/)
+  assert.match(src, /type="password"/)
+  // Cleared after every attempt; never persisted or logged.
+  assert.match(src, /setStepUpPassword\(""\)/)
+  assert.doesNotMatch(src, /localStorage|sessionStorage|console\./)
+  // Pending is not promotable: no direct approve-as-owner path remains.
+  assert.doesNotMatch(src, /Approve as owner/)
+  assert.match(src, /Pending accounts cannot be promoted to owner directly/)
+  assert.match(src, /governance/)
 })
