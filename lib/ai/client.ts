@@ -91,6 +91,21 @@ export function clampedRetryAfterSeconds(value: string | null): number | null {
 }
 
 /**
+ * Largest timeout `setTimeout` accepts without overflow: above
+ * 2^31 - 1 ms both Node and browsers clamp/wrap the delay to ~1 ms,
+ * which would abort a request almost immediately instead of after the
+ * intended budget. Budgets above this (like 0/negative/NaN/Infinity)
+ * fail closed before forwarding rather than being silently clamped to
+ * a ~24-day deadline nobody asked for; production budgets are
+ * 25s/60s upstream and 35s/75s browser, far below the bound.
+ */
+export const MAX_TIMEOUT_MS = 2_147_483_647
+
+function timeoutBudgetValid(timeoutMs: number): boolean {
+  return Number.isFinite(timeoutMs) && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS
+}
+
+/**
  * Link a caller signal into our deadline controller. A caller signal in
  * `init` must never be silently dropped by overwriting `signal:` (R89):
  * an already-aborted caller aborts the controller immediately, and a
@@ -133,6 +148,76 @@ async function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T
   }
 }
 
+/**
+ * Fetch under the hard deadline, with loser cancellation: if the abort
+ * wins but the fetch implementation ignores the signal and later
+ * resolves anyway, its response body is cancelled (bounded) instead of
+ * being abandoned unread. The rejection is not delayed waiting for the
+ * loser. Residual, bounded: a fetch that never settles has no response
+ * to cancel — the underlying connection stays held by the fetch
+ * implementation until it settles or the platform reaps it; nothing
+ * here can force-cancel a promise that ignores AbortSignal.
+ */
+async function raceFetch(promise: Promise<Response>, signal: AbortSignal): Promise<Response> {
+  try {
+    return await raceAbort(promise, signal)
+  } catch (error) {
+    void promise
+      .then((response) =>
+        response.body ? cancelBounded(() => response.body!.cancel()) : undefined,
+      )
+      .catch(() => undefined)
+    throw error
+  }
+}
+
+/**
+ * Browser JSON body read via an explicit reader instead of
+ * `response.json()`: json() locks the stream, so on deadline abort
+ * `response.body.cancel()` is a no-op/rejection against the locked
+ * stream and the stalled body is never actually cancelled. A reader we
+ * own can always be cancelled (bounded). Parse failure/empty/oversize
+ * yields null, matching the previous `json().catch(() => null)`
+ * contract; oversize is capped at the same limits the proxy enforces,
+ * so a larger body is by definition not a well-formed proxy response.
+ */
+async function readJsonPayload(
+  response: Response,
+  signal: AbortSignal,
+  limit: number,
+): Promise<unknown> {
+  if (!response.body) return null
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await raceAbort(reader.read(), signal)
+      if (done) break
+      total += value.byteLength
+      if (total > limit) {
+        await cancelBounded(() => reader.cancel())
+        return null
+      }
+      chunks.push(value)
+    }
+  } catch (error) {
+    await cancelBounded(() => reader.cancel())
+    throw error
+  } finally {
+    try { reader.releaseLock() } catch { /* already released/cancelled */ }
+  }
+  if (total === 0) return null
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
+  try {
+    return JSON.parse(new TextDecoder().decode(merged)) as unknown
+  } catch {
+    return null
+  }
+}
+
 function apiUrl() {
   // Server-only. Normalised so a configured trailing "/api" or slashes do
   // not 404 every root backend route. The configured value is never echoed.
@@ -151,21 +236,33 @@ async function request<T>(
   init: RequestInit = {},
   timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
+  if (init.signal?.aborted || !timeoutBudgetValid(timeoutMs)) {
+    // Never sent: definitively not persisted, so 408 pre-send — not
+    // outcome-unknown and not a safe-retry invitation either (R89).
+    // Checked before linking/timer/headers so no listener or timer
+    // exists yet to leak, and an absurd budget never reaches
+    // setTimeout's overflow clamp.
+    throw new AiApiError(
+      init.signal?.aborted
+        ? "Request was aborted before sending"
+        : "Request was not sent: invalid timeout budget",
+      408,
+    )
+  }
   const controller = new AbortController()
   const unlinkCaller = linkCallerSignal(controller, init.signal)
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  const headers = new Headers(init.headers)
-  headers.set("Accept", "application/json")
-  if (init.body) headers.set("Content-Type", "application/json")
-  // No credentials in browser code: the server-side proxy attaches the
-  // backend token. (A non-NEXT_PUBLIC_ env var is never exposed here.)
+  let timeout: ReturnType<typeof setTimeout> | undefined
   try {
-    if (init.signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-      // Never sent: definitively not persisted, so 408 pre-send — not
-      // outcome-unknown and not a safe-retry invitation either (R89).
-      throw new AiApiError("Request was aborted before sending", 408)
-    }
-    const response = await raceAbort(fetch(`/api/ai${path}`, {
+    timeout = setTimeout(() => controller.abort(), timeoutMs)
+    // Headers construction is inside the cleanup scope: a throw here
+    // (invalid header name/value) must still unlink + clear the timer.
+    const headers = new Headers(init.headers)
+    headers.set("Accept", "application/json")
+    if (init.body) headers.set("Content-Type", "application/json")
+    // No credentials in browser code: the server-side proxy attaches the
+    // backend token. (A non-NEXT_PUBLIC_ env var is never exposed here.)
+    try {
+    const response = await raceFetch(fetch(`/api/ai${path}`, {
       ...init,
       headers,
       cache: "no-store",
@@ -174,6 +271,12 @@ async function request<T>(
       signal: controller.signal,
     }), controller.signal)
     const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
+    if (response.status === 304 || response.status === 204 || response.status === 205) {
+      // Body is never read on these paths: cancel it (bounded,
+      // fire-and-forget so a hung cancel cannot delay the definitive
+      // status) instead of abandoning the stream.
+      if (response.body) void cancelBounded(() => response.body!.cancel())
+    }
     if (response.status === 304) {
       // 304 pinned (GPT 8276803082): this client never sends
       // conditional headers (cache: no-store), so a 304 is a
@@ -192,14 +295,13 @@ async function request<T>(
       return {} as T
     }
     // Hard body deadline (R89): a stalled body that ignores the abort
-    // signal must not hang past the timeout; cancel is bounded too.
-    let payload: unknown
-    try {
-      payload = await raceAbort(response.json().catch(() => null), controller.signal)
-    } catch (error) {
-      if (response.body) await cancelBounded(() => response.body!.cancel())
-      throw error
-    }
+    // signal must not hang past the timeout; the reader we own is
+    // actually cancelled (bounded), unlike a json()-locked stream.
+    const payload: unknown = await readJsonPayload(
+      response,
+      controller.signal,
+      mutation ? PROXY_MUTATION_RESPONSE_MAX_BYTES : PROXY_READ_RESPONSE_MAX_BYTES,
+    )
     if (!response.ok) {
       // Any post-forward mutation 5xx or upstream 408/429 (which may
       // follow persistence; Astra 8276089174, 429 review 6582266082 —
@@ -265,8 +367,9 @@ async function request<T>(
         : "AI Workforce backend is unavailable",
       0,
     )
+  }
   } finally {
-    clearTimeout(timeout)
+    if (timeout !== undefined) clearTimeout(timeout)
     unlinkCaller()
   }
 }
@@ -370,21 +473,26 @@ export async function proxyAiRequest(
   tokenKind: BackendTokenKind = "general",
   timeoutMs: number = UPSTREAM_TIMEOUT_MS,
 ): Promise<Response> {
-  const controller = new AbortController()
-  const unlinkCaller = linkCallerSignal(controller, init.signal)
-  const timeout = setTimeout(() => controller.abort(), timeoutMs)
-  if (init.signal?.aborted || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    // Already-aborted caller / expired-or-invalid budget (R89): never
-    // forward, and never report outcome-unknown for a request that
-    // definitively never reached the backend.
-    clearTimeout(timeout)
-    unlinkCaller()
+  if (init.signal?.aborted || !timeoutBudgetValid(timeoutMs)) {
+    // Already-aborted caller / expired-or-invalid-or-absurd budget
+    // (R89): never forward, and never report outcome-unknown for a
+    // request that definitively never reached the backend. Checked
+    // before linking/timer/headers so nothing exists yet to leak and
+    // an absurd budget never reaches setTimeout's overflow clamp.
     throw new BackendAbortedBeforeForwardError(
       init.signal?.aborted
         ? "Request was aborted before forwarding"
-        : "Request timed out before forwarding",
+        : "Request was not forwarded: invalid timeout budget",
     )
   }
+  const controller = new AbortController()
+  const unlinkCaller = linkCallerSignal(controller, init.signal)
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+  timeout = setTimeout(() => controller.abort(), timeoutMs)
+  // Everything from here to the fetch — Headers construction, token
+  // selection, equal-token check — is inside the cleanup scope: any
+  // throw still unlinks the caller listener and clears the timer.
   const headers = new Headers(init.headers)
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
@@ -395,8 +503,6 @@ export async function proxyAiRequest(
         ? process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
         : process.env.GRITGRID_AI_API_TOKEN?.trim()
   if (tokenKind === "approver" && !token) {
-    clearTimeout(timeout)
-    unlinkCaller()
     throw new BackendConfigError(
       "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
     )
@@ -407,8 +513,6 @@ export async function proxyAiRequest(
     // unauthenticated upstream request (which misreports as a backend
     // auth failure). Tokenless local development stays allowed, and
     // public GET health uses tokenKind "none", so it is exempt.
-    clearTimeout(timeout)
-    unlinkCaller()
     throw new BackendConfigError(
       "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable",
     )
@@ -419,7 +523,6 @@ export async function proxyAiRequest(
     if (general && approver && general === approver) {
       // Equal general/approver credentials collapse the principal
       // separation approval decisions rely on: fail closed.
-      clearTimeout(timeout)
       throw new BackendConfigError(
         "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct; protected backend requests are unavailable",
       )
@@ -429,7 +532,7 @@ export async function proxyAiRequest(
 
   const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
   try {
-    const response = await raceAbort(fetch(`${apiUrl()}${path}`, {
+    const response = await raceFetch(fetch(`${apiUrl()}${path}`, {
       ...init,
       headers,
       cache: "no-store",
@@ -511,8 +614,9 @@ export async function proxyAiRequest(
     }
     // Redirect/network failure after forwarding a mutation is ambiguous.
     throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
+  }
   } finally {
-    clearTimeout(timeout)
+    if (timeout !== undefined) clearTimeout(timeout)
     unlinkCaller()
   }
 }

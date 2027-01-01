@@ -129,7 +129,7 @@ test("failure classification never labels auth/config/contract as downtime", () 
 })
 
 import { readFileSync } from "node:fs"
-import { aiClient, AiApiError, BackendAbortedBeforeForwardError, BackendConfigError, MUTATION_REQUEST_TIMEOUT_MS, proxyAiRequest, REQUEST_TIMEOUT_MS } from "../lib/ai/client.ts"
+import { aiClient, AiApiError, BackendAbortedBeforeForwardError, BackendConfigError, BackendOutcomeUnknownError, MUTATION_REQUEST_TIMEOUT_MS, proxyAiRequest, REQUEST_TIMEOUT_MS } from "../lib/ai/client.ts"
 
 test("B4 contract: caller uses /workforce/status, never /workforce/metrics", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8")
@@ -1134,4 +1134,148 @@ test("R89 pins: omitted method is fetch-default GET read; timeout slack strictly
   )
   assert.equal(REQUEST_TIMEOUT_MS - READ_UPSTREAM_TIMEOUT_MS, 10_000)
   assert.equal(MUTATION_REQUEST_TIMEOUT_MS - PROXY_REQUEST_BODY_TIMEOUT_MS - MUTATION_UPSTREAM_TIMEOUT_MS, 5_000)
+})
+
+// --- Astra formal review 6582645065 P3 successor pins ---
+test("P3 proxy: pre-try throws (equal tokens, invalid Headers) unlink caller + clear timer", async () => {
+  const saved = { ...process.env }
+  const originalFetch = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = (async () => { fetchCalls += 1; return new Response("{}") }) as typeof fetch
+  const spySignal = () => {
+    const controller = new AbortController()
+    let added = 0
+    let removed = 0
+    const signal = controller.signal
+    const add = signal.addEventListener.bind(signal)
+    const remove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = ((...args: never[]) => { added += 1; return add(...args) }) as typeof signal.addEventListener
+    signal.removeEventListener = ((...args: never[]) => { removed += 1; return remove(...args) }) as typeof signal.removeEventListener
+    return { signal, counts: () => ({ added, removed }) }
+  }
+  try {
+    process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+    // Equal-token branch previously cleared the timer but leaked the
+    // caller abort listener.
+    process.env.GRITGRID_AI_API_TOKEN = "same-token"
+    process.env.GRITGRID_AI_APPROVER_TOKEN = "same-token"
+    const equal = spySignal()
+    await assert.rejects(
+      proxyAiRequest("/tasks", { method: "POST", signal: equal.signal }, "general"),
+      BackendConfigError,
+    )
+    assert.deepEqual(equal.counts(), { added: 1, removed: 1 })
+    // Invalid Headers construction previously threw before try/finally,
+    // leaking both listener and timer.
+    process.env.GRITGRID_AI_APPROVER_TOKEN = "approver-token"
+    const badHeaders = spySignal()
+    await assert.rejects(
+      proxyAiRequest("/tasks", {
+        method: "POST",
+        signal: badHeaders.signal,
+        headers: [["bad header name", "x"]],
+      }, "general"),
+      TypeError,
+    )
+    assert.deepEqual(badHeaders.counts(), { added: 1, removed: 1 })
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("P3 proxy: timeoutMs above setTimeout overflow fail-closed pre-forward; boundary allowed", async () => {
+  const saved = { ...process.env }
+  const originalFetch = globalThis.fetch
+  let fetchCalls = 0
+  globalThis.fetch = (async () => { fetchCalls += 1; return new Response("{}") }) as typeof fetch
+  try {
+    process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+    process.env.GRITGRID_AI_API_TOKEN = "general-token"
+    delete process.env.GRITGRID_AI_APPROVER_TOKEN
+    // 2^31 would overflow setTimeout to a ~1ms abort; it must be
+    // rejected pre-forward instead of firing almost immediately.
+    for (const absurd of [2 ** 31, Number.MAX_SAFE_INTEGER]) {
+      const started = Date.now()
+      await assert.rejects(
+        proxyAiRequest("/tasks", { method: "POST" }, "general", absurd),
+        (e: unknown) => e instanceof BackendAbortedBeforeForwardError
+          && /invalid timeout budget/.test(e.message),
+      )
+      assert.ok(Date.now() - started < 1_000)
+    }
+    assert.equal(fetchCalls, 0)
+    // Exactly 2^31 - 1 is accepted (and its timer cleared on success,
+    // so this test does not wait ~24 days).
+    const { MAX_TIMEOUT_MS } = await import("../lib/ai/client.ts")
+    assert.equal(MAX_TIMEOUT_MS, 2_147_483_647)
+    const response = await proxyAiRequest("/tasks", {}, "general", MAX_TIMEOUT_MS)
+    assert.equal(response.status, 200)
+    assert.equal(fetchCalls, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("P3 proxy: fetch ignoring AbortSignal that resolves after deadline has body cancelled", async () => {
+  const saved = { ...process.env }
+  const originalFetch = globalThis.fetch
+  let cancelCalls = 0
+  try {
+    process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+    process.env.GRITGRID_AI_API_TOKEN = "general-token"
+    delete process.env.GRITGRID_AI_APPROVER_TOKEN
+    globalThis.fetch = (async () => {
+      // Ignores the abort signal entirely and resolves late.
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) { c.enqueue(new TextEncoder().encode("{}")) },
+          cancel() { cancelCalls += 1 },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    }) as typeof fetch
+    const started = Date.now()
+    await assert.rejects(
+      proxyAiRequest("/tasks", { method: "POST" }, "general", 20),
+      BackendOutcomeUnknownError,
+    )
+    assert.ok(Date.now() - started < 80, "deadline rejection must not wait for the loser")
+    // Loser settles at ~80ms; its unread body must then be cancelled.
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(cancelCalls, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("P3 browser: oversize JSON body read via owned reader is cancelled, read unavailable", async () => {
+  const originalFetch = globalThis.fetch
+  let cancelCalls = 0
+  try {
+    globalThis.fetch = (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new Uint8Array(2 * 1024 * 1024 + 1)) },
+        cancel() { cancelCalls += 1 },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    // json() would lock the stream and make cancel a no-op; the owned
+    // reader is actually cancelled and the payload fails closed.
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 502)
+    assert.equal(cancelCalls, 1)
+    // Normal small JSON still parses through the reader path.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify([{ id: 1 }]),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    assert.deepEqual(await aiClient.getTasks(), [{ id: 1 }])
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
