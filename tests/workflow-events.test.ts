@@ -134,7 +134,8 @@ test("client: exact paths, 404 unavailable (not empty), malformed contract fails
 
 test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", () => {
   for (const path of ["orchestrator/workflows/wf1/events", "orchestrator/workflows/wf1/events/snapshot"]) {
-    assert.equal(isAllowedAiPath(path), true, path)
+    // Backend-absent while orchestrator paused: denied pre-upstream.
+    assert.equal(isAllowedAiPath(path), false, path)
     assert.deepEqual(proxyAuthRoles("GET", path), ["OWNER"], path)
     assert.deepEqual(proxyAuthRoles("POST", path), ["OWNER"], path)
     assert.equal(isWorkflowEventsRequest("GET", path), true)
@@ -172,8 +173,8 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
   // tests/ai-proxy-route.test.ts hostile-header regression).
   const headerReads = [...route.matchAll(/request\.headers\.get\("([^"]+)"\)/g)]
     .map((m) => m[1]).sort()
-  assert.deepEqual(headerReads, ["content-type", "origin", "sec-fetch-site"])
-  assert.doesNotMatch(route, /request\.headers(?!\.get\("(?:origin|sec-fetch-site|content-type)"\))/)
+  assert.deepEqual(headerReads, ["content-length", "content-type", "origin", "sec-fetch-site"])
+  assert.doesNotMatch(route, /request\.headers(?!\.get\("(?:origin|sec-fetch-site|content-type|content-length)"\))/)
   assert.match(route, /\{ method: request\.method, body: body \|\| undefined \}/)
   // Contract references cite #66 repository playback, never stale #65,
   // and state it is not a live API.

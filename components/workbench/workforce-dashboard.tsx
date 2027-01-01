@@ -37,7 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
-import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
+import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, workforceStatusIsValid } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
   deriveBackendStatus,
@@ -146,7 +146,14 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     quiet ? setRefreshing(true) : setLoading(true)
     setError(null)
     const results = await Promise.allSettled([
-      aiClient.getHealth(), aiClient.getAgents(), aiClient.getTasks(), aiClient.getApprovals(),
+      aiClient.getHealth(), aiClient.getAgents(), aiClient.getTasks(),
+      // Approval history explicitly requests approved/rejected; the
+      // pending-default list alone never populates history.
+      Promise.all([
+        aiClient.getApprovals("pending"),
+        aiClient.getApprovals("approved"),
+        aiClient.getApprovals("rejected"),
+      ]).then(([pending, approved, rejected]) => [...pending, ...approved, ...rejected]),
       aiClient.getArtifacts(), aiClient.getProviders(), aiClient.getWorkforceStatus(), aiClient.getRuns(50), aiClient.getEvents(50),
     ])
     const [healthResult, agentsResult, tasksResult, approvalsResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
@@ -165,7 +172,13 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (providersResult.status === "fulfilled") { setProviders(providersResult.value.providers); setProviderRouting(providersResult.value.routing ?? {}) }
     if (runsResult.status === "fulfilled") setRuns(runsResult.value)
     if (eventsResult.status === "fulfilled") setEvents(eventsResult.value)
-    if (statusResult.status === "fulfilled") setStatus(statusResult.value)
+    if (statusResult.status === "fulfilled" && workforceStatusIsValid(statusResult.value)) {
+      setStatus(statusResult.value)
+    } else if (statusResult.status === "fulfilled") {
+      // Malformed workforce/status body is never shown as online.
+      setStatus(null)
+      setResourceErrorStatuses((prev) => ({ ...prev, status: 502 }))
+    }
     const resourceResults = results.slice(1)
     if (healthResult.status === "fulfilled" && !backendHealthIsOk(healthResult.value)) {
       setError("Backend health is degraded: the health endpoint responded, but its body reports a degraded status or an unconfigured/unavailable database. Protected data may fail until the backend configuration is corrected.")

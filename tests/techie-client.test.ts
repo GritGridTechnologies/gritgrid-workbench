@@ -98,6 +98,6 @@ test("timeout and network failure are unavailable/timeout, not success", async (
 })
 
 test("approved-run remains not admitted by proxy allowlist", () => {
-  assert.equal(isAllowedAiPath("orchestrator/techie/run"), true)
+  assert.equal(isAllowedAiPath("orchestrator/techie/run"), false) // backend-absent, denied pre-upstream
   assert.equal(isAllowedAiPath("orchestrator/techie/approved-run"), false)
 })

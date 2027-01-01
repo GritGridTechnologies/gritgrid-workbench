@@ -26,22 +26,12 @@ const ALLOWED_PATHS = [
   /^workforce\/status$/,
   /^tasks(?:\/[^/]+)?(?:\/execute|\/cancel)?$/,
   /^orchestrator\/run$/,
-  /^orchestrator\/techie\/run$/,
-  /^orchestrator\/catalog$/,
   /^orchestrator\/workflows\/[^/]+\/resume$/,
   /^artifacts(?:\/[^/]+)?$/,
   /^providers$/,
   /^memory(?:\/\d+)?$/,
   /^approvals(?:\/\d+\/(?:approve|reject))?$/,
   /^events$/,
-  // Live Map/Playback proposed paths (gritgrid-ai PR #66 repository
-  // playback contract, not a live API; no activated backend HTTP route):
-  // exact workflow-events shapes only, workflow id restricted to the
-  // client charset so dot segments can never normalise upstream into a
-  // different path. OWNER-only + GET-only enforced in
-  // lib/workbench-helpers.ts and the proxy route.
-  /^orchestrator\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/events$/,
-  /^orchestrator\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/events\/snapshot$/,
   /^runs$/,
 ]
 
@@ -50,13 +40,32 @@ export function isAllowedAiPath(path: string): boolean {
 }
 
 /**
+ * Backend-absent shapes (GPT 8275483839): the deployed backend has no
+ * Techie run, catalog, or workflow-events routes while the orchestrator
+ * is paused. These are denied pre-upstream with a clear unavailable
+ * response — no token-bearing path to a nonexistent route is retained.
+ * Panels stay unmounted; shapes return only with deployed routes.
+ * (Workflow-events contract: gritgrid-ai PR #66 repository playback,
+ * not a live API.)
+ */
+const BACKEND_ABSENT_PATHS = [
+  /^orchestrator\/techie\/run$/,
+  /^orchestrator\/catalog$/,
+  /^orchestrator\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/events(?:\/snapshot)?$/,
+]
+
+export function isBackendAbsentAiPath(path: string): boolean {
+  return BACKEND_ABSENT_PATHS.some((pattern) => pattern.test(path))
+}
+
+/**
  * Method+path allowlist (G-W3): a path being known never authorises every
  * verb on it. The proxy must reject e.g. POST approvals, PUT tasks/{id}
  * or DELETE health before auth/upstream, so the server-side backend
  * credential is only ever attached to the exact contract shapes below.
- * Techie/catalog/workflow-events shapes stay listed for contract
- * compatibility, but their dashboard panels are gated off until the
- * deployed backend exposes those routes (see workforce-dashboard).
+ * Techie/catalog/workflow-events shapes are NOT listed (backend-absent,
+ * denied via isBackendAbsentAiPath) and their dashboard panels stay
+ * gated off until the deployed backend exposes those routes.
  */
 const ALLOWED_METHOD_PATHS: ReadonlyArray<readonly [readonly string[], RegExp]> = [
   [["GET"], /^health$/],
@@ -67,8 +76,6 @@ const ALLOWED_METHOD_PATHS: ReadonlyArray<readonly [readonly string[], RegExp]> 
   [["GET"], /^tasks\/[^/]+$/],
   [["POST"], /^tasks\/[^/]+\/(?:execute|cancel)$/],
   [["POST"], /^orchestrator\/run$/],
-  [["POST"], /^orchestrator\/techie\/run$/],
-  [["GET"], /^orchestrator\/catalog$/],
   [["POST"], /^orchestrator\/workflows\/[^/]+\/resume$/],
   [["GET"], /^artifacts(?:\/[^/]+)?$/],
   [["GET"], /^providers$/],
@@ -77,7 +84,6 @@ const ALLOWED_METHOD_PATHS: ReadonlyArray<readonly [readonly string[], RegExp]> 
   [["GET"], /^approvals$/],
   [["POST"], /^approvals\/\d+\/(?:approve|reject)$/],
   [["GET"], /^events$/],
-  [["GET"], /^orchestrator\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/events(?:\/snapshot)?$/],
   [["GET"], /^runs$/],
 ]
 

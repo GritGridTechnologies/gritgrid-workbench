@@ -52,6 +52,10 @@ async function call(
     headers?: Record<string, string>
     body?: string
     segments?: string[]
+    bodyStream?: ReadableStream<Uint8Array>
+    upstreamBody?: string
+    upstreamHeaders?: Record<string, string>
+    upstreamError?: string
   } = {},
 ) {
   const state = routeTestState()
@@ -59,6 +63,9 @@ async function call(
   state.upstreamCalls = []
   state.upstreamInits = []
   state.upstreamStatus = upstreamStatus
+  state.upstreamBody = options.upstreamBody
+  state.upstreamHeaders = options.upstreamHeaders
+  state.upstreamError = options.upstreamError
   const headers = new Headers(options.headers ?? {})
   if (method !== "GET" && !headers.has("content-type")) {
     headers.set("content-type", "application/json")
@@ -67,6 +74,7 @@ async function call(
     method,
     headers,
     nextUrl: new URL(`http://workbench.test/api/ai/${path}`),
+    body: options.bodyStream ?? null,
     text: async () =>
       method === "GET" ? "" : (options.body ?? JSON.stringify({ title: "test" })),
   }
@@ -129,19 +137,19 @@ test("route: GET /health remains intentionally public (logged out)", async () =>
   assert.deepEqual(upstream, [{ path: "/health", method: "GET", tokenKind: "none", timeoutMs: 25_000 }])
 })
 
-test("route: logged-out GET orchestrator/catalog -> 401, upstream not called", async () => {
-  const { response, upstream } = await call("GET", "orchestrator/catalog", null)
-  assert.equal(response.status, 401); assert.equal(upstream.length, 0)
-})
-test("route: EMPLOYEE GET orchestrator/catalog -> proxied once, general token", async () => {
-  const { response, upstream } = await call("GET", "orchestrator/catalog", "EMPLOYEE")
-  assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/orchestrator/catalog", method: "GET", tokenKind: "general", timeoutMs: 25_000 }])
-})
-test("route: POST orchestrator/catalog -> 405 before auth/upstream, even OWNER", async () => {
-  for (const role of ["OWNER", null] as const) {
-    const { response, upstream } = await call("POST", "orchestrator/catalog", role)
-    assert.equal(response.status, 405); assert.equal(upstream.length, 0)
+test("route: backend-absent shapes denied pre-upstream for every role/method", async () => {
+  for (const [method, path] of [
+    ["GET", "orchestrator/catalog"], ["POST", "orchestrator/catalog"],
+    ["POST", "orchestrator/techie/run"],
+    ["GET", "orchestrator/workflows/wf1/events"],
+    ["GET", "orchestrator/workflows/wf1/events/snapshot"],
+  ] as const) {
+    for (const role of ["OWNER", "EMPLOYEE", null] as const) {
+      const { response, upstream } = await call(method, path, role)
+      assert.equal(response.status, 404, `${method} ${path} ${role}`)
+      assert.equal(response.headers.get("x-workbench-pre-forward"), "backend-absent-route")
+      assert.equal(upstream.length, 0)
+    }
   }
 })
 
@@ -253,4 +261,59 @@ test("route: hostile caller headers never reach upstream init", async () => {
   const get = await call("GET", "tasks", "EMPLOYEE", 200, { headers: hostile })
   assert.equal(get.response.status, 200)
   assert.deepEqual(get.inits, [{ keys: ["body", "method"], headers: undefined }])
+})
+
+test("route: mutation outcome-unknown stays 504 explicit, never generic 502", async () => {
+  const { response } = await call("POST", "tasks/1/execute", "MANAGER", 200, {
+    upstreamError: "outcome-unknown",
+  })
+  assert.equal(response.status, 504)
+  const body = await response.json() as { detail: string }
+  assert.match(body.detail, /outcome is unknown/)
+  assert.match(body.detail, /do not resubmit/)
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff")
+})
+
+test("route: upstream redirect/non-JSON mutation -> 504, read -> 502, no Location/Set-Cookie copy", async () => {
+  const redirect = await call("POST", "tasks", "OWNER", 302, {
+    upstreamBody: JSON.stringify({}),
+    upstreamHeaders: { "Content-Type": "application/json", Location: "https://evil.example/", "Set-Cookie": "x=1" },
+  })
+  assert.equal(redirect.response.status, 504)
+  assert.equal(redirect.response.headers.get("location"), null)
+  assert.equal(redirect.response.headers.get("set-cookie"), null)
+  const html = await call("GET", "tasks", "EMPLOYEE", 200, {
+    upstreamBody: "<html>nope</html>",
+    upstreamHeaders: { "Content-Type": "text/html" },
+  })
+  assert.equal(html.response.status, 502)
+  const htmlMutation = await call("POST", "tasks", "OWNER", 200, {
+    upstreamBody: "<html>persisted?</html>",
+    upstreamHeaders: { "Content-Type": "text/html" },
+  })
+  assert.equal(htmlMutation.response.status, 504)
+})
+
+test("route: streaming body cap — boundary ok, over/lying/multibyte rejected pre-upstream", async () => {
+  const streamOf = (chunks: Uint8Array[]) => new ReadableStream<Uint8Array>({
+    start(controller) { for (const c of chunks) controller.enqueue(c); controller.close() },
+  })
+  const exact = new TextEncoder().encode(JSON.stringify({ t: "x".repeat(256 * 1024 - 8) }))
+  assert.equal(exact.byteLength, 256 * 1024)
+  const ok = await call("POST", "tasks", "OWNER", 200, { bodyStream: streamOf([exact]) })
+  assert.equal(ok.response.status, 200)
+  const over = await call("POST", "tasks", "OWNER", 200, {
+    headers: { "content-length": "10" },
+    bodyStream: streamOf([exact, new Uint8Array([120])]),
+  })
+  assert.equal(over.response.status, 413); assert.equal(over.upstream.length, 0)
+  const declared = await call("POST", "tasks", "OWNER", 200, {
+    headers: { "content-length": String(256 * 1024 + 1) },
+    bodyStream: streamOf([new TextEncoder().encode("{}")]),
+  })
+  assert.equal(declared.response.status, 413); assert.equal(declared.upstream.length, 0)
+  const multibyte = new TextEncoder().encode(JSON.stringify({ t: "é".repeat(200_000) }))
+  assert.ok(multibyte.byteLength > 256 * 1024)
+  const multi = await call("POST", "tasks", "OWNER", 200, { bodyStream: streamOf([multibyte]) })
+  assert.equal(multi.response.status, 413); assert.equal(multi.upstream.length, 0)
 })

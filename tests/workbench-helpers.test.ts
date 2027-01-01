@@ -10,6 +10,7 @@ import {
   proxyAuthRoles,
   safeNextPath,
   selectBackendTokenKind,
+  workforceStatusIsValid,
 } from "../lib/workbench-helpers.ts"
 
 test("safeNextPath accepts internal paths only", () => {
@@ -228,12 +229,15 @@ test("P1: auth guard runs before upstream proxying in route source", () => {
   assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
 })
 
-test("health honesty: degraded body / unconfigured database is not ok", () => {
-  assert.equal(backendHealthIsOk({ status: "ok", database: "configured" }), true)
-  assert.equal(backendHealthIsOk({ status: "degraded", database: "configured" }), false)
-  assert.equal(backendHealthIsOk({ status: "ok", database: "not_configured" }), false)
-  assert.equal(backendHealthIsOk({ status: " Degraded ", database: "ok" }), false)
-  assert.equal(backendHealthIsOk({ status: "ok", database: "unavailable" }), false)
+test("health honesty: positive healthy shape only, incl. database", () => {
+  assert.equal(backendHealthIsOk({ api: "healthy", status: "healthy", database: "healthy" }), true)
+  assert.equal(backendHealthIsOk({ status: "healthy", database: "healthy" }), true)
+  assert.equal(backendHealthIsOk({ status: "ok", database: "configured" }), false)
+  assert.equal(backendHealthIsOk({ status: "healthy" }), false)
+  assert.equal(backendHealthIsOk({ database: "healthy" }), false)
+  assert.equal(backendHealthIsOk({ api: "degraded", status: "healthy", database: "healthy" }), false)
+  assert.equal(backendHealthIsOk({ status: "degraded", database: "healthy" }), false)
+  assert.equal(backendHealthIsOk({ status: "healthy", database: "not_configured" }), false)
   assert.equal(backendHealthIsOk(null), false)
   assert.equal(backendHealthIsOk(undefined), false)
   const dashboard = readFileSync(
@@ -360,4 +364,130 @@ test("panel gating: Techie/LiveMap panels not mounted against absent routes", ()
   assert.doesNotMatch(dashboard, /<LiveWorkforceMap/)
   assert.match(dashboard, /Not available on the deployed backend yet/)
   assert.match(dashboard, /does not submit to or poll endpoints/)
+})
+
+test("outcome-unknown classification is never generic timeout/unreachable", () => {
+  const detail = "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+  for (const status of [504, 502, 0]) {
+    const failure = classifyBackendFailure(status, detail)
+    assert.equal(failure.kind, "outcome-unknown", String(status))
+    assert.match(failure.message, /do not resubmit/)
+  }
+  assert.equal(classifyBackendFailure(504).kind, "timeout")
+})
+
+test("workforce status positive shape validation", () => {
+  const good = {
+    status: "online", total_agents: 12, active_agents: 3, pending_tasks: 1,
+    running_tasks: 2, completed_tasks: 4, failed_tasks: 0,
+    pending_approvals: 1, artifact_count: 5,
+  }
+  assert.equal(workforceStatusIsValid(good), true)
+  for (const bad of [null, [], {}, { ...good, status: "" }, { ...good, running_tasks: "2" },
+    { ...good, artifact_count: -1 }, { ...good, total_agents: Number.NaN }]) {
+    assert.equal(workforceStatusIsValid(bad), false, JSON.stringify(bad))
+  }
+  const dashboard = readFileSync(
+    new URL("../components/workbench/workforce-dashboard.tsx", import.meta.url), "utf8")
+  assert.match(dashboard, /workforceStatusIsValid\(statusResult\.value\)/)
+  assert.match(dashboard, /getApprovals\("approved"\)/)
+  assert.match(dashboard, /getApprovals\("rejected"\)/)
+})
+
+test("production URL guard: trailing-dot/mapped/private/internal/non-root rejected", () => {
+  for (const bad of [
+    "https://localhost.", "https://foo.localhost.", "https://svc.internal",
+    "https://db.lan", "https://host.home.arpa", "https://[::ffff:127.0.0.1]",
+    "https://[::ffff:7f00:1]", "https://[fd00::1]", "https://[fe80::1]",
+    "https://[ff02::1]", "https://100.64.1.1", "https://198.18.0.1",
+    "https://224.0.0.1", "https://backend.example.com/base",
+    "https://backend.example.com/api/v1",
+  ]) assert.equal(backendBaseUrlAllowedForEnv(bad, "production"), false, bad)
+  assert.equal(backendBaseUrlAllowedForEnv("https://gritgrid-ai.onrender.com", "production"), true)
+  assert.equal(backendBaseUrlAllowedForEnv("https://[2606:4700::1]", "production"), true)
+})
+
+test("proxy: equal general/approver tokens fail closed before forwarding", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "same-dummy"
+  process.env.GRITGRID_AI_APPROVER_TOKEN = "same-dummy"
+  let fetchCalls = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => { fetchCalls += 1; return new Response("{}") }) as typeof fetch
+  try {
+    await assert.rejects(proxyAiRequest("/tasks", {}, "general"), BackendConfigError)
+    await assert.rejects(
+      proxyAiRequest("/approvals/1/approve", { method: "POST" }, "approver"),
+      BackendConfigError,
+    )
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("proxy: bounded upstream body inside deadline; oversize/slow-drip classified", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  const { BackendOutcomeUnknownError } = await import("../lib/ai/client.ts")
+  try {
+    // Oversized mutation response (declared) -> outcome unknown.
+    globalThis.fetch = (async () => new Response("{}", {
+      headers: { "Content-Type": "application/json", "Content-Length": String(2 * 1024 * 1024) },
+    })) as typeof fetch
+    await assert.rejects(
+      proxyAiRequest("/tasks", { method: "POST" }, "general"),
+      BackendOutcomeUnknownError,
+    )
+    // Oversized read body streamed -> unreachable 502 class, not success.
+    globalThis.fetch = (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new Uint8Array(3 * 1024 * 1024)); c.close() },
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    await assert.rejects(proxyAiRequest("/tasks", {}, "general"), /unavailable/)
+    // Slow drip after headers: deadline covers body read; mutation
+    // timeout is outcome-unknown (persisted-then-response-lost shape).
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new TextEncoder().encode("{\"persisted\":true"))
+          init?.signal?.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")))
+        },
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    await assert.rejects(
+      proxyAiRequest("/tasks/1/execute", { method: "POST" }, "general", 30),
+      BackendOutcomeUnknownError,
+    )
+    // Redirects are refused, credentials never replayed.
+    let seenRedirect: unknown
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      seenRedirect = init?.redirect
+      throw new TypeError("redirect")
+    }) as typeof fetch
+    await assert.rejects(
+      proxyAiRequest("/tasks", { method: "POST" }, "general"),
+      BackendOutcomeUnknownError,
+    )
+    assert.equal(seenRedirect, "error")
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("browser client: memory mutations use long timeout, redirect error", () => {
+  const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
+  assert.match(client, /createMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
+  assert.match(client, /updateMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
+  assert.match(client, /deleteMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
+  assert.equal((client.match(/redirect: "error"/g) ?? []).length, 2)
 })

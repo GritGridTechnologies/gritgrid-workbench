@@ -15,6 +15,12 @@ export class BackendTimeoutError extends Error {
 export class BackendUnreachableError extends Error {
   constructor() { super("AI Workforce backend is unavailable"); this.name = "BackendUnreachableError" }
 }
+export class BackendOutcomeUnknownError extends Error {
+  constructor() {
+    super("AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly")
+    this.name = "BackendOutcomeUnknownError"
+  }
+}
 
 export async function proxyAiRequest(
   path: string,
@@ -25,8 +31,9 @@ export async function proxyAiRequest(
   const state = routeTestState()
   state.upstreamCalls.push({ path, method: init.method ?? "GET", tokenKind, timeoutMs })
   state.upstreamInits.push({ keys: Object.keys(init).sort(), headers: init.headers })
-  return new Response(JSON.stringify({ ok: state.upstreamStatus < 400 }), {
+  if (state.upstreamError === "outcome-unknown") throw new BackendOutcomeUnknownError()
+  return new Response(state.upstreamBody ?? JSON.stringify({ ok: state.upstreamStatus < 400 }), {
     status: state.upstreamStatus,
-    headers: { "Content-Type": "application/json" },
+    headers: state.upstreamHeaders ?? { "Content-Type": "application/json" },
   })
 }

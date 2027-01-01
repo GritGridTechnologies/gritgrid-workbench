@@ -19,7 +19,13 @@ import type {
   WorkforceStatus,
 } from "./types"
 
-import { backendBaseUrlAllowedForEnv, normalizeBackendBaseUrl, type BackendTokenKind } from "../workbench-helpers.ts"
+import {
+  backendBaseUrlAllowedForEnv,
+  normalizeBackendBaseUrl,
+  PROXY_MUTATION_RESPONSE_MAX_BYTES,
+  PROXY_READ_RESPONSE_MAX_BYTES,
+  type BackendTokenKind,
+} from "../workbench-helpers.ts"
 
 // The browser talks only to the same-origin proxy; its timeout must exceed
 // the proxy's upstream timeout so the proxy diagnostic is not lost.
@@ -39,6 +45,13 @@ export class BackendTimeoutError extends Error {
 }
 export class BackendUnreachableError extends Error {
   constructor() { super("AI Workforce backend is unavailable"); this.name = "BackendUnreachableError" }
+}
+/** Post-forward ambiguous mutation failure: may already be persisted. */
+export class BackendOutcomeUnknownError extends Error {
+  constructor() {
+    super("AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly")
+    this.name = "BackendOutcomeUnknownError"
+  }
 }
 
 export class AiApiError extends Error {
@@ -80,14 +93,19 @@ async function request<T>(
       ...init,
       headers,
       cache: "no-store",
+      // Never replay a mutation body to a redirect target.
+      redirect: "error",
       signal: controller.signal,
     })
     const payload = await response.json().catch(() => null)
     if (!response.ok) {
+      const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
       const detail =
         payload && typeof payload === "object" && "detail" in payload
           ? String(payload.detail)
-          : `AI backend returned ${response.status}`
+          : mutation && response.status >= 500
+            ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+            : `AI backend returned ${response.status}`
       throw new AiApiError(detail, response.status)
     }
     return payload as T
@@ -102,7 +120,13 @@ async function request<T>(
         504,
       )
     }
-    throw new AiApiError("AI Workforce backend is unavailable", 0)
+    const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
+    throw new AiApiError(
+      mutation
+        ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+        : "AI Workforce backend is unavailable",
+      0,
+    )
   } finally {
     clearTimeout(timeout)
   }
@@ -164,11 +188,11 @@ export const aiClient = {
   getMemory: (query?: string) =>
     request<MemoryRecord[]>(query ? `/memory?query=${encodeURIComponent(query)}` : "/memory"),
   createMemory: (input: MemoryCreateInput) =>
-    request<MemoryRecord>("/memory", { method: "POST", body: JSON.stringify(input) }),
+    request<MemoryRecord>("/memory", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
   updateMemory: (memoryId: number, input: MemoryUpdateInput) =>
-    request<MemoryRecord>(`/memory/${memoryId}`, { method: "PUT", body: JSON.stringify(input) }),
+    request<MemoryRecord>(`/memory/${memoryId}`, { method: "PUT", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
   deleteMemory: (memoryId: number) =>
-    request<{ deleted: boolean; id: number }>(`/memory/${memoryId}`, { method: "DELETE" }),
+    request<{ deleted: boolean; id: number }>(`/memory/${memoryId}`, { method: "DELETE" }, MUTATION_REQUEST_TIMEOUT_MS),
   getApprovals: (status?: "pending" | "approved" | "rejected") =>
     request<ApprovalRecord[]>(status ? `/approvals?status=${status}` : "/approvals"),
   decideApproval: (approvalId: number, decision: "approve" | "reject") =>
@@ -235,19 +259,74 @@ export async function proxyAiRequest(
       "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable",
     )
   }
+  if (tokenKind !== "none") {
+    const general = process.env.GRITGRID_AI_API_TOKEN?.trim()
+    const approver = process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
+    if (general && approver && general === approver) {
+      // Equal general/approver credentials collapse the principal
+      // separation approval decisions rely on: fail closed.
+      clearTimeout(timeout)
+      throw new BackendConfigError(
+        "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct; protected backend requests are unavailable",
+      )
+    }
+  }
   if (token) headers.set("Authorization", `Bearer ${token}`)
 
+  const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
   try {
-    return await fetch(`${apiUrl()}${path}`, {
+    const response = await fetch(`${apiUrl()}${path}`, {
       ...init,
       headers,
       cache: "no-store",
+      // Never replay Authorization/approver credentials or a mutation
+      // body to a redirect target.
+      redirect: "error",
       signal: controller.signal,
+    })
+    // Response-body reading stays inside the abort/deadline window and
+    // is size-bounded; only status + content-type survive (never
+    // upstream Set-Cookie/Location or other headers).
+    const limit = mutation
+      ? PROXY_MUTATION_RESPONSE_MAX_BYTES
+      : PROXY_READ_RESPONSE_MAX_BYTES
+    const declared = Number(response.headers.get("content-length") ?? "")
+    if (Number.isFinite(declared) && declared > limit) {
+      throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
+    }
+    const chunks: Uint8Array[] = []
+    let total = 0
+    if (response.body) {
+      const reader = response.body.getReader()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > limit) {
+          await reader.cancel().catch(() => undefined)
+          throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
+        }
+        chunks.push(value)
+      }
+    }
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
+    return new Response(merged, {
+      status: response.status,
+      headers: {
+        "Content-Type": response.headers.get("Content-Type") ?? "application/json",
+      },
     })
   } catch (error) {
     if (error instanceof BackendConfigError) throw error
-    if (error instanceof Error && error.name === "AbortError") throw new BackendTimeoutError()
-    throw new BackendUnreachableError()
+    if (error instanceof BackendOutcomeUnknownError) throw error
+    if (error instanceof BackendUnreachableError) throw error
+    if (error instanceof Error && error.name === "AbortError") {
+      throw mutation ? new BackendOutcomeUnknownError() : new BackendTimeoutError()
+    }
+    // Redirect/network failure after forwarding a mutation is ambiguous.
+    throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
   } finally {
     clearTimeout(timeout)
   }
