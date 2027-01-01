@@ -37,7 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
-import { MutationLatch, dispatchWithLatch, reconcileAfterRefresh } from "@/lib/mutation-latch"
+import { MutationLatch, dispatchBusyMutation, reconcileAfterRefresh } from "@/lib/mutation-latch"
 import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, mergeApprovalLists, workforceStatusIsValid } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
@@ -144,6 +144,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   // resume mutations; cleared only after a successful Refresh
   // reconciliation, never by the background interval.
   const mutationLatchRef = React.useRef(new MutationLatch())
+  // Synced immediately on dispatch via dispatchBusyMutation (not only
+  // in finally), so cross-controls disable while a mutation is in
+  // flight; re-synced on settle and after Refresh reconciliation.
   const [mutationBlocked, setMutationBlocked] = React.useState(false)
   const syncMutationBlocked = React.useCallback(() => {
     setMutationBlocked(mutationLatchRef.current.blocked)
@@ -266,19 +269,21 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (!user) { router.push(loginPath); return }
     if (decision && !canDecideApproval(user.role)) { setNotice("Approval decisions are restricted to the owner."); return }
     if (!decision && !canMutate(user.role)) { setNotice("Your role cannot change workforce state."); return }
-    setBusyId(id)
     try {
-      const result = await dispatchWithLatch(mutationLatchRef.current, action, latchOutcomeUnknown)
+      const result = await dispatchBusyMutation({
+        latch: mutationLatchRef.current, id,
+        ui: { setBusyId, syncMutationBlocked: setMutationBlocked },
+        action, isOutcomeUnknown: latchOutcomeUnknown,
+        onSuccess: async () => { setNotice(message); await loadData(true) },
+      })
       if (!result.dispatched) {
         setNotice(result.reason === "outcome-unknown"
           ? "A previous change may already be saved. Refresh and check the persisted state before making another change — do not resubmit blindly."
           : "A change is already being sent. Wait for it to finish before making another.")
         return
       }
-      setNotice(message); await loadData(true)
     }
     catch (error) { await handleActionError(error, "The backend could not complete that action.") }
-    finally { setBusyId(null); syncMutationBlocked() }
   }
   async function createTask(event: React.FormEvent) {
     event.preventDefault()
@@ -287,43 +292,49 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (busyId === "ceo") return
     const submission = ceoSubmission(ceoMode, goal)
     if (!submission) { setNotice("Enter a goal first (maximum 10,000 characters)."); return }
-    setBusyId("ceo")
     try {
-      const dispatched = await dispatchWithLatch(mutationLatchRef.current, async () =>
-        submission.path === "/agents/ceo/tasks"
-          ? await aiClient.createCeoTask(submission.body as { goal: string })
-          : await aiClient.runObjective((submission.body as { objective: string }).objective),
-        latchOutcomeUnknown)
+      const dispatched = await dispatchBusyMutation({
+        latch: mutationLatchRef.current, id: "ceo",
+        ui: { setBusyId, syncMutationBlocked: setMutationBlocked },
+        action: async () =>
+          submission.path === "/agents/ceo/tasks"
+            ? await aiClient.createCeoTask(submission.body as { goal: string })
+            : await aiClient.runObjective((submission.body as { objective: string }).objective),
+        isOutcomeUnknown: latchOutcomeUnknown,
+        onSuccess: async (result) => {
+          setCeoResult(result); setGoal("")
+          setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : `CEO objective submitted; backend status: ${result.status ?? "not reported"}.`)
+          await loadData(true)
+        },
+      })
       if (!dispatched.dispatched) {
         setNotice(dispatched.reason === "outcome-unknown"
           ? "A previous change may already be saved. Refresh and check the persisted state before submitting another goal — do not resubmit blindly."
           : "A change is already being sent. Wait for it to finish before submitting another goal.")
         return
       }
-      const result = dispatched.value
-      setCeoResult(result); setGoal("")
-      setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : `CEO objective submitted; backend status: ${result.status ?? "not reported"}.`)
-      await loadData(true)
     }
     catch (error) { await handleActionError(error, "AI task could not be created.") }
-    finally { setBusyId(null); syncMutationBlocked() }
   }
   async function resumeWorkflow(workflowId: string) {
     if (!user) { router.push(loginPath); return }
     if (!canMutate(user.role)) { setNotice("Your role cannot resume workflows."); return }
-    setBusyId(`resume:${workflowId}`)
     try {
-      const dispatched = await dispatchWithLatch(mutationLatchRef.current, () => aiClient.resumeWorkflow(workflowId), latchOutcomeUnknown)
+      const dispatched = await dispatchBusyMutation({
+        latch: mutationLatchRef.current, id: `resume:${workflowId}`,
+        ui: { setBusyId, syncMutationBlocked: setMutationBlocked },
+        action: () => aiClient.resumeWorkflow(workflowId),
+        isOutcomeUnknown: latchOutcomeUnknown,
+        onSuccess: async (value) => { setCeoResult(value); setNotice(`Workflow ${workflowId} resume requested.`); await loadData(true) },
+      })
       if (!dispatched.dispatched) {
         setNotice(dispatched.reason === "outcome-unknown"
           ? "A previous change may already be saved. Refresh and check the persisted state before resuming — do not resubmit blindly."
           : "A change is already being sent. Wait for it to finish before resuming.")
         return
       }
-      setCeoResult(dispatched.value); setNotice(`Workflow ${workflowId} resume requested.`); await loadData(true)
     }
     catch (error) { await handleActionError(error, "Workflow could not be resumed.") }
-    finally { setBusyId(null); syncMutationBlocked() }
   }
   const filteredTasks = tasks.filter((task) => {
     const text = `${task.task_id} ${task.title} ${task.assigned_agent}`.toLowerCase()
