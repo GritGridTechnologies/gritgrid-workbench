@@ -779,3 +779,28 @@ test("classify: exact canonical diagnostics only, gritgrid_ai_ prefix spoof reje
     "backend-auth",
   )
 })
+
+test("classify: prototype keys are unreachable, never inherited-object kinds", () => {
+  // Buchiki 8277160346: a plain-object exact-match table resolved
+  // "constructor"/"__proto__" to inherited Object.prototype values,
+  // yielding { kind: undefined } at 503 instead of "unreachable".
+  for (const key of ["constructor", "__proto__", "hasOwnProperty", "toString"]) {
+    for (const status of [503, 502]) {
+      const failure = classifyBackendFailure(status, key)
+      assert.equal(failure.kind, "unreachable", `${status} ${key}`)
+      assert.equal(typeof failure.message, "string", `${status} ${key}`)
+      assert.notEqual(failure.message, "", `${status} ${key}`)
+    }
+  }
+  // Canonical exact matches and spoof rejection are preserved.
+  assert.equal(classifyBackendFailure(503, "GRITGRID_AI_API_URL is not configured").kind, "config")
+  assert.equal(classifyBackendFailure(503, "API authentication is not configured").kind, "backend-config")
+  assert.equal(
+    classifyBackendFailure(502, "AI backend authentication failed; check GRITGRID_AI_API_TOKEN").kind,
+    "backend-auth",
+  )
+  assert.equal(
+    classifyBackendFailure(503, "gritgrid_ai_evil GRITGRID_AI_API_TOKEN").kind,
+    "unreachable",
+  )
+})
