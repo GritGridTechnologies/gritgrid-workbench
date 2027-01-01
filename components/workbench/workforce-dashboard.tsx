@@ -37,7 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
-import { MutationLatch, dispatchBusyMutation, reconcileAfterRefresh } from "@/lib/mutation-latch"
+import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, reconcileAfterRefreshDetailed, sharedMutationLatch } from "@/lib/mutation-latch"
 import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, mergeApprovalLists, workforceStatusIsValid } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
@@ -143,11 +143,13 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   // in-flight guard + outcome-unknown hold across CEO/task/approval/
   // resume mutations; cleared only after a successful Refresh
   // reconciliation, never by the background interval.
-  const mutationLatchRef = React.useRef(new MutationLatch())
+  // Shared scope with ai-workforce: remounts/sibling instances hold
+  // the same latch, so an outcome-unknown hold survives navigation.
+  const mutationLatchRef = React.useRef(sharedMutationLatch("workforce-mutations"))
   // Synced immediately on dispatch via dispatchBusyMutation (not only
   // in finally), so cross-controls disable while a mutation is in
   // flight; re-synced on settle and after Refresh reconciliation.
-  const [mutationBlocked, setMutationBlocked] = React.useState(false)
+  const [mutationBlocked, setMutationBlocked] = React.useState(() => mutationLatchRef.current.blocked)
   const syncMutationBlocked = React.useCallback(() => {
     setMutationBlocked(mutationLatchRef.current.blocked)
   }, [])
@@ -257,6 +259,21 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   }, [loadData])
 
   async function handleActionError(error: unknown, fallback: string) {
+    // The mutation already saved; only its success refresh failed
+    // or timed out. Never route this through the generic failure
+    // copy, which would invite a duplicate resubmit.
+    if (error instanceof BusyMutationOnSuccessTimeoutError) {
+      setNotice("Your change was saved, but refreshing the latest state is taking longer than expected. Refresh and check the persisted state before repeating this change — do not resubmit it.")
+      return
+    }
+    if (error instanceof BusyMutationOnSuccessError) {
+      setNotice("Your change was saved, but refreshing the latest state failed. Refresh and check the persisted state before repeating this change — do not resubmit it.")
+      return
+    }
+    if (error instanceof MutationDispatchSetupError) {
+      setNotice("That change was not sent because the interface failed to update. Nothing was submitted; try again.")
+      return
+    }
     if (error instanceof AiApiError && error.status === 401) {
       await refresh()
       setNotice("Your session has expired. Sign in again to continue.")
@@ -363,7 +380,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     </aside>
     {menuOpen && <button className="workbenchOverlay" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
     <section className="workbenchContent"><header className="workbenchTopbar"><button className="mobileMenuButton" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu className="size-5" /></button><div><span className="workbenchEyebrow">AI WORKFORCE / CONTROL</span><h1>{title}</h1></div><div className="topbarActions"><div className={cn("systemStatus", (backendStatus.state === "degraded" || backendStatus.state === "unavailable") && "systemStatusWarn")} role="status" aria-live="polite" title={backendStatus.detail}><span />{backendStatus.label}</div>{authLoading ? <button className="profileButton" disabled aria-label="Checking session">GG</button> : user ? <span className="profileWrap"><button className="profileButton" title="Open account menu" aria-haspopup="menu" aria-expanded={profileOpen} onClick={() => setProfileOpen((open) => !open)}>{user.name.slice(0, 2).toUpperCase()}</button>{profileOpen && <div className="profileMenu" role="menu"><strong>{user.name}</strong><span>{user.email}</span><span className="profileRole">{user.role} access</span><button role="menuitem" onClick={async () => { try { await logout(); setProfileOpen(false); router.replace(loginPath) } catch { setNotice("Unable to sign out. Please try again.") } }}>Sign out</button></div>}</span> : <button className="primaryButton signInButton" onClick={() => router.push(loginPath)}>Sign in</button>}</div></header>
-      <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefresh(mutationLatchRef.current, () => loadData(true)).then((reconciled) => { syncMutationBlocked(); if (!reconciled && mutationLatchRef.current.outcomeUnknown) setNotice("Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
+      <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefreshDetailed(mutationLatchRef.current, () => loadData(true), { timeoutMs: 30_000 }).then((result) => { syncMutationBlocked(); if (result.reconciled) return; if (!result.refreshRan) setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change."); else if (mutationLatchRef.current.outcomeUnknown) setNotice(result.reason === "refresh-timeout" ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change." : "Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
         {notice && <div className="actionNotice" role="status"><CheckCircle2 className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
         {error && <div className="errorBanner" role="alert"><XCircle className="size-4" /><div><strong>{bannerTitle}</strong><span>{error}</span></div></div>}
         {(view === "Dashboard" || view === "CEO") && <Dashboard ceoOnly={view === "CEO"} backendStatus={backendStatus} status={status} statusErrorStatus={resourceErrorStatuses.status ?? null} agents={agents} agentsErrorStatus={resourceErrorStatuses.agents ?? null} tasks={tasks} approvals={approvals} approvalsErrorStatus={resourceErrorStatuses.approvals ?? null} artifacts={artifacts} artifactsErrorStatus={resourceErrorStatuses.artifacts ?? null} providers={providers} providersErrorStatus={resourceErrorStatuses.providers ?? null} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo" || mutationBlocked} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={(nextView) => router.push(routeForView(nextView).path)} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}

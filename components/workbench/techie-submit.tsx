@@ -8,7 +8,7 @@ import {
   TechieSubmitError,
   type TechieResultDisplay,
 } from "@/lib/techie-client"
-import { MutationLatch, dispatchWithLatch, reconcileAfterRefresh } from "@/lib/mutation-latch"
+import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchWithLatch, reconcileAfterRefreshDetailed, sharedMutationLatch } from "@/lib/mutation-latch"
 import { aiClient } from "@/lib/ai/client"
 
 /**
@@ -31,8 +31,10 @@ export function TechieSubmitPanel({
   // Dispatch latch (#54 residual): outcome-unconfirmed submissions
   // hold until a successful persisted-state (Tasks+Approvals)
   // reconciliation; double-submit in one tick dispatches once.
-  const latchRef = React.useRef(new MutationLatch())
-  const [latchBlocked, setLatchBlocked] = React.useState(false)
+  // Shared scope so a remounted panel keeps an outcome-unknown
+  // hold instead of admitting a blind resubmit.
+  const latchRef = React.useRef(sharedMutationLatch("techie-submit"))
+  const [latchBlocked, setLatchBlocked] = React.useState(() => latchRef.current.blocked)
   const syncLatch = () => setLatchBlocked(latchRef.current.blocked)
   const [display, setDisplay] = React.useState<TechieResultDisplay | null>(null)
   const [error, setError] = React.useState<string | null>(null)
@@ -51,6 +53,15 @@ export function TechieSubmitPanel({
           || err.kind === "outcome_unconfirmed" || err.kind === "timeout"
           || err.kind === "unavailable"
           || (err.kind === "backend" && (err.status >= 500 || err.status === 408 || err.status === 429)),
+        {
+          // Latch held through the post-submit refresh (bounded),
+          // so a second submission cannot dispatch mid-refresh.
+          onSuccess: async (result) => {
+            setDisplay(techieResultDisplay(result))
+            if (result.status === "completed") setObjective("")
+            await onSubmitted?.()
+          },
+        },
       )
       if (!dispatched.dispatched) {
         setError(dispatched.reason === "outcome-unknown"
@@ -58,15 +69,17 @@ export function TechieSubmitPanel({
           : "A submission is already being sent. Wait for it to finish.")
         return
       }
-      const result = dispatched.value
-      setDisplay(techieResultDisplay(result))
-      if (result.status === "completed") setObjective("")
-      await onSubmitted?.()
     } catch (err) {
       setError(
-        err instanceof TechieSubmitError
-          ? err.message
-          : "Techie submission failed. Nothing is claimed executed.",
+        err instanceof BusyMutationOnSuccessTimeoutError
+          ? "Your submission was received, but refreshing the latest state is taking longer than expected. Check Tasks/Approvals before submitting again — do not resubmit it."
+          : err instanceof BusyMutationOnSuccessError
+            ? "Your submission was received, but refreshing the latest state failed. Check Tasks/Approvals before submitting again — do not resubmit it."
+            : err instanceof MutationDispatchSetupError
+              ? "That submission was not sent because the interface failed to update. Nothing was submitted; try again."
+              : err instanceof TechieSubmitError
+                ? err.message
+                : "Techie submission failed. Nothing is claimed executed.",
       )
     } finally {
       setBusy(false)
@@ -75,18 +88,22 @@ export function TechieSubmitPanel({
   }
 
   async function onReconcile() {
-    const reconciled = await reconcileAfterRefresh(latchRef.current, async () => {
+    const result = await reconcileAfterRefreshDetailed(latchRef.current, async () => {
       const [tasks, approvals] = await Promise.allSettled([
         aiClient.getTasks(),
         aiClient.getApprovals(),
       ])
       return tasks.status === "fulfilled" && approvals.status === "fulfilled"
-    })
+    }, { timeoutMs: 30_000 })
     syncLatch()
-    setError(reconciled
+    setError(result.reconciled
       ? null
-      : "Reconciliation refresh did not fully succeed, so the previous submission is still unreconciled. Check Tasks/Approvals and try again before submitting.")
-    if (reconciled) await onSubmitted?.()
+      : !result.refreshRan
+        ? "A submission is still being sent, so reconciliation was not run. Wait for it to finish, then reconcile before submitting again."
+        : result.reason === "refresh-timeout"
+          ? "Reconciliation refresh timed out, so the previous submission is still unreconciled. Check Tasks/Approvals and try again before submitting."
+          : "Reconciliation refresh did not fully succeed, so the previous submission is still unreconciled. Check Tasks/Approvals and try again before submitting.")
+    if (result.reconciled) await onSubmitted?.()
   }
 
   const toneClass =
