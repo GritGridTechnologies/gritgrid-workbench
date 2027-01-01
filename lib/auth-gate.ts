@@ -75,3 +75,55 @@ export function authGateDecision(input: AuthGateInput): AuthGateDecision {
     location: loginRedirectPath(input.pathname, input.search ?? ""),
   }
 }
+
+/**
+ * Middleware matcher (Next.js requires a static literal in
+ * middleware.ts; this copy exists so tests can pin the exact pattern
+ * and prove the two stay in sync).
+ *
+ * Pages only: API routes are excluded at a path boundary (`/api/...`
+ * or exactly `/api`, never a page prefix such as `/apiary`), as are
+ * Next internals, the favicon, and known static-file extensions.
+ * A dotted dynamic segment such as `/tasks/a.b` is NOT excluded —
+ * an earlier `.*\..*` exclusion let any dotted path skip the gate
+ * and render the dashboard shell signed out.
+ */
+export const AUTH_GATE_MATCHER =
+  "/((?!api(?:/|$)|_next/static(?:/|$)|_next/image(?:/|$)|favicon\\.ico$|favicon\\.svg$|.*\\.(?:png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|txt|xml|json|woff2?|ttf|otf|eot|pdf)$).*)"
+
+/** Whether the middleware matcher runs for a pathname (test helper). */
+export function authGateMatcherMatches(pathname: string): boolean {
+  return new RegExp(`^${AUTH_GATE_MATCHER}$`).test(pathname)
+}
+
+/** Session-verification self-fetch must never hang a protected page. */
+export const SESSION_VERIFY_TIMEOUT_MS = 3000
+
+/**
+ * Cookie header for the session-verification self-fetch: only the
+ * session cookie is forwarded, never the visitor's whole Cookie
+ * header, so no unrelated cookie can reach a spoofed host.
+ */
+export function sessionCookieHeader(sessionCookieValue: string): string {
+  return `gg_session=${encodeURIComponent(sessionCookieValue)}`
+}
+
+/**
+ * Whether the request origin may receive the session cookie in the
+ * verification self-fetch. When WORKBENCH_BASE_URL is configured
+ * (production), the request origin must equal its origin exactly;
+ * a mismatch (spoofed Host) or an unparseable configured value
+ * fails closed and no cookie is sent. When it is unset
+ * (local/preview), the request origin is used as-is.
+ */
+export function isTrustedRequestOrigin(
+  requestOrigin: string,
+  configuredBaseUrl: string | undefined,
+): boolean {
+  if (!configuredBaseUrl) return true
+  try {
+    return new URL(configuredBaseUrl).origin === requestOrigin
+  } catch {
+    return false
+  }
+}

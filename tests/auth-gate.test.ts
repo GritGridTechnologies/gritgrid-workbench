@@ -1,10 +1,16 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
 import {
+  AUTH_GATE_MATCHER,
   authGateDecision,
+  authGateMatcherMatches,
   isPublicAuthPath,
+  isTrustedRequestOrigin,
   loginRedirectPath,
   PUBLIC_AUTH_PATHS,
+  sessionCookieHeader,
+  SESSION_VERIFY_TIMEOUT_MS,
 } from "../lib/auth-gate.ts"
 
 const PROTECTED = [
@@ -79,4 +85,52 @@ test("public pages stay reachable signed out and signed in", () => {
       pathname,
     )
   }
+})
+
+
+test("matcher gates dotted segments and api-prefixed pages, skips static/api", () => {
+  // Dotted dynamic segments and api* page prefixes must run the gate:
+  // an earlier `.*\..*` / `(?!api)` matcher let them render signed out.
+  for (const path of ["/", "/dashboard", "/tasks/a.b", "/tasks/TASK-1.2", "/apiary", "/apis", "/login-help"]) {
+    assert.equal(authGateMatcherMatches(path), true, path)
+  }
+  for (const path of [
+    "/api/auth/session",
+    "/api",
+    "/_next/static/chunk.js",
+    "/_next/image",
+    "/favicon.ico",
+    "/favicon.svg",
+    "/logo.png",
+    "/styles.css",
+    "/font.woff2",
+  ]) {
+    assert.equal(authGateMatcherMatches(path), false, path)
+  }
+  // Dotted protected paths still redirect signed out.
+  assert.equal(
+    authGateDecision({ pathname: "/tasks/a.b", hasSessionCookie: false, sessionValid: null }).action,
+    "redirect-login",
+  )
+})
+
+test("middleware matcher literal stays in sync with AUTH_GATE_MATCHER", () => {
+  const middleware = readFileSync(new URL("../middleware.ts", import.meta.url), "utf8")
+  assert.ok(middleware.includes(JSON.stringify(AUTH_GATE_MATCHER)), "matcher literal drifted")
+})
+
+test("session verification forwards only the session cookie, with a timeout", () => {
+  assert.equal(sessionCookieHeader("abc123"), "gg_session=abc123")
+  assert.equal(sessionCookieHeader("a b;c=d"), "gg_session=a%20b%3Bc%3Dd")
+  assert.ok(SESSION_VERIFY_TIMEOUT_MS > 0 && SESSION_VERIFY_TIMEOUT_MS <= 5000)
+})
+
+test("session cookie is sent only to the configured origin", () => {
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "https://workbench.gritgrid.in"), true)
+  assert.equal(isTrustedRequestOrigin("https://evil.example", "https://workbench.gritgrid.in"), false)
+  assert.equal(isTrustedRequestOrigin("http://workbench.gritgrid.in", "https://workbench.gritgrid.in"), false)
+  // Unparseable configured value fails closed; unset is local/preview.
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "not a url"), false)
+  assert.equal(isTrustedRequestOrigin("http://localhost:3000", undefined), true)
+  assert.equal(isTrustedRequestOrigin("http://localhost:3000", ""), true)
 })
