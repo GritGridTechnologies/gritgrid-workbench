@@ -3,11 +3,13 @@ import { randomBytes } from "node:crypto"
 /**
  * Pure helpers for owner provisioning (unit-tested, no DB, no secrets).
  *
- * Contract: provisioning is insert-only and idempotent. An email that
- * already exists — including the pre-existing owner account — is a
- * safe conflict/skip: its password, role, and status are never reset,
- * overwritten, promoted, or silently rotated by a seed rerun. Recovery
- * or rotation of an existing account is a separate, explicit procedure.
+ * Contract: provisioning is insert-only and idempotent. Existing
+ * accounts are never reset, overwritten, promoted, or silently
+ * rotated by a seed rerun: a rerun whose requested emails all
+ * already exist is a safe no-op, and a request mixing an existing
+ * email with new owners is refused whole (never filtered down to
+ * a partial seed). Recovery or rotation of an existing account is
+ * a separate, explicit procedure.
  * Bootstrap authority is initial-state only and expires permanently
  * once any OWNER row or governance history exists (see
  * bootstrapExpiryGuardSql below); it is not a recovery path.
@@ -26,17 +28,43 @@ export function parseSeedEmails(raw) {
   return { emails, error: null }
 }
 
+export const OWNER_CAP = 2
+
 /**
- * Decide, per requested email, whether to create or skip. Existing
- * accounts (any role/status, matched case-insensitively) are always
- * skipped untouched.
+ * Decide the whole bootstrap seed request BEFORE any filtering,
+ * hashing, or password generation (#80 successor; GPT 8289226073
+ * P2). The cap and the existing-account check apply to the
+ * ORIGINAL requested list, never to a filtered subset:
+ * - more than OWNER_CAP requested emails: refuse whole (three
+ *   requested with one existing must not filter down to a pair);
+ * - any requested email already exists (any role/status, matched
+ *   case-insensitively) while any new owner is planned: refuse
+ *   whole (an existing non-owner + one new email must not become
+ *   a single-owner partial seed that expires bootstrap);
+ * - every requested email already exists: safe no-op rerun,
+ *   existing accounts and credentials untouched;
+ * - otherwise create exactly the requested emails (1 or 2).
+ * The SQL insert remains the race backstop for an email claimed
+ * between this decision read and the insert: its unique-email
+ * conflict aborts the whole statement/transaction.
  */
-export function planProvisioning(requestedEmails, existingEmails) {
-  const existing = new Set([...existingEmails].map((e) => String(e).trim().toLowerCase()))
-  return requestedEmails.map((email) => ({
-    email,
-    action: existing.has(email) ? "skip-existing" : "create",
-  }))
+export function decideBootstrapSeed(requestedEmails, existingEmails) {
+  const requested = [...requestedEmails].map((e) => String(e).trim().toLowerCase())
+  const existing = new Set(
+    [...existingEmails].map((e) => String(e).trim().toLowerCase()))
+  const existingRequested = requested.filter((e) => existing.has(e))
+  const refuse = (reason) => ({
+    action: "refuse", reason, createEmails: [], existingEmails: existingRequested,
+  })
+  if (requested.length === 0) return refuse("empty-request")
+  if (new Set(requested).size !== requested.length) return refuse("duplicate-requested")
+  if (requested.length > OWNER_CAP) return refuse("too-many-requested")
+  if (existingRequested.length === requested.length)
+    return { action: "noop", reason: null, createEmails: [],
+             existingEmails: existingRequested }
+  if (existingRequested.length > 0) return refuse("existing-plus-new")
+  return { action: "create", reason: null, createEmails: requested,
+           existingEmails: [] }
 }
 
 /**
@@ -50,7 +78,6 @@ export function generateTemporaryPassword(bytes = randomBytes(24)) {
   return bytes.toString("base64url")
 }
 
-export const OWNER_CAP = 2
 export const OWNER_GOVERNANCE_LOCK_SQL =
   "SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))"
 
@@ -96,11 +123,18 @@ function bootstrapExpiryGuardSql(batch) {
  * zero-owner, zero-history state and bootstrap then expires --
  * seeding one owner alone likewise expires it, and the second
  * owner must then arrive via governance promotion. All-or-
- * nothing: if any batch email already exists (any account) or
- * the expiry guard refuses, zero rows are inserted and existing
- * accounts are untouched; a refused attempt does not consume
- * bootstrap. Params per owner, in order: id,name,email,
- * passwordHash. Returns id,email per created owner.
+ * nothing: there is deliberately NO per-row conflict skip and
+ * NO email existence filter (#80 successor; GPT 8289226073 P2),
+ * so a batch email claimed concurrently (or already existing)
+ * raises the unique-email conflict and aborts the whole
+ * statement/transaction instead of skipping that row and
+ * committing a partial single-owner bootstrap whose temporary
+ * password is never printed. If the expiry guard refuses, zero
+ * rows are inserted. Either way existing accounts are untouched
+ * and a refused/aborted attempt does not consume bootstrap; a
+ * clean initial-pair seed remains possible. Params per owner,
+ * in order: id,name,email,passwordHash. Returns id,email per
+ * created owner.
  */
 export function buildBootstrapOwnersInsertSql(count) {
   if (count !== 1 && count !== 2)
@@ -108,16 +142,12 @@ export function buildBootstrapOwnersInsertSql(count) {
   const values = Array.from({ length: count }, (_, i) =>
     `(CAST($${i * 4 + 1} AS TEXT), CAST($${i * 4 + 2} AS TEXT), ` +
     `CAST($${i * 4 + 3} AS TEXT), CAST($${i * 4 + 4} AS TEXT))`).join(", ")
-  const emails = Array.from({ length: count }, (_, i) => `LOWER($${i * 4 + 3})`)
   return `
 INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
 SELECT v.id, v.name, v.email, v.password_hash, 'OWNER', 'Active', TRUE
 FROM (VALUES ${values}) AS v(id, name, email, password_hash)
-WHERE ${bootstrapExpiryGuardSql(count)}
-  AND NOT EXISTS (SELECT 1 FROM workbench_users
-                   WHERE LOWER(email) IN (${emails.join(", ")}))${count === 2 ? `
+WHERE ${bootstrapExpiryGuardSql(count)}${count === 2 ? `
   AND LOWER($3) <> LOWER($7)` : ""}
-ON CONFLICT (LOWER(email)) DO NOTHING
 RETURNING id, email`
 }
 

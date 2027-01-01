@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 // @ts-expect-error plain-JS helper shared with the operator scripts
-import { BOOTSTRAP_FIRST_OWNER_INSERT_SQL, OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql } from "../scripts/owner-provisioning.mjs"
+import { BOOTSTRAP_FIRST_OWNER_INSERT_SQL, OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, decideBootstrapSeed } from "../scripts/owner-provisioning.mjs"
 
 /**
  * gritgrid-workbench #79 successor: seed-owners governance bypass
@@ -204,12 +204,13 @@ test("batch is all-or-nothing and a refused attempt does not consume bootstrap",
   const { db, seedBatch, insertUser, owners } = await freshDb()
   try {
     await insertUser("USR-employee", "EMPLOYEE")
-    // One batch email already exists (non-owner): neither owner is
-    // created and the existing account is untouched.
-    assert.equal((await seedBatch([
+    // One batch email already exists (non-owner): the unique-email
+    // conflict aborts the whole statement/transaction; neither
+    // owner is created and the existing account is untouched.
+    await assert.rejects(seedBatch([
       ["USR-owner1", "owner1@example.test"],
       ["USR-owner2", "usr-employee@example.test"],
-    ])).length, 0)
+    ]))
     assert.equal((await owners()).length, 0)
     const employee = (await db.query(
       "SELECT role,status FROM workbench_users WHERE id='USR-employee'")).rows[0] as any
@@ -230,6 +231,11 @@ test("scripts use only the expiring bootstrap paths; no cap-only mint remains", 
   const create = read("scripts/create-owner.mjs")
   assert.doesNotMatch(seed + provisioning + create, /BOOTSTRAP_OWNER_INSERT_SQL/)
   assert.match(seed, /buildBootstrapOwnersInsertSql/)
+  // #80 P2: original-request decision before any filtering/hashing,
+  // and the pair insert carries no per-row conflict skip.
+  assert.match(seed, /decideBootstrapSeed/)
+  assert.doesNotMatch(seed, /planProvisioning/)
+  assert.doesNotMatch(buildBootstrapOwnersInsertSql(2), /ON CONFLICT/)
   assert.match(seed, /OWNER_GOVERNANCE_LOCK_SQL/)
   assert.doesNotMatch(seed, /DO UPDATE/)
   // Temporary passwords print only after the insert is confirmed.
@@ -238,4 +244,87 @@ test("scripts use only the expiring bootstrap paths; no cap-only mint remains", 
   assert.match(create, /BOOTSTRAP_FIRST_OWNER_INSERT_SQL/)
   assert.match(provisioning, /workbench_owner_change_requests/)
   assert.match(provisioning, /workbench_owner_audit/)
+})
+
+test("seed decision refuses partial pairs before filtering (direction-swapped, #80 P2)", () => {
+  // Existing non-owner + new owner, either order: refuse the whole
+  // request; never filter down to a single-owner seed.
+  for (const requested of [
+    ["employee@example.test", "owner2@example.test"],
+    ["owner1@example.test", "employee@example.test"],
+  ]) {
+    const d = decideBootstrapSeed(requested, ["Employee@Example.Test"])
+    assert.equal(d.action, "refuse", requested.join(","))
+    assert.equal(d.reason, "existing-plus-new")
+    assert.deepEqual(d.createEmails, [])
+  }
+  // Three requested with one existing must not filter to a pair;
+  // three all-new likewise exceeds the original-request cap.
+  for (const [requested, existing] of [
+    [["employee@example.test", "owner1@example.test", "owner2@example.test"],
+     ["employee@example.test"]],
+    [["owner1@example.test", "owner2@example.test", "owner3@example.test"], []],
+  ] as const) {
+    const d = decideBootstrapSeed([...requested], [...existing])
+    assert.equal(d.action, "refuse")
+    assert.equal(d.reason, "too-many-requested")
+    assert.deepEqual(d.createEmails, [])
+  }
+  // Clean initial pair / single: create exactly what was requested.
+  assert.deepEqual(
+    decideBootstrapSeed(["owner1@example.test", "owner2@example.test"], []),
+    { action: "create", reason: null,
+      createEmails: ["owner1@example.test", "owner2@example.test"],
+      existingEmails: [] })
+  assert.equal(decideBootstrapSeed(["owner1@example.test"], []).action, "create")
+  // Rerun with every requested account already present: safe no-op,
+  // nothing created, credentials untouched.
+  const rerun = decideBootstrapSeed(
+    ["owner1@example.test", "owner2@example.test"],
+    ["owner2@example.test", "owner1@example.test"])
+  assert.equal(rerun.action, "noop")
+  assert.deepEqual(rerun.createEmails, [])
+})
+
+test("concurrent email claim aborts the whole initial pair (direction-swapped, #80 P2)", async () => {
+  // Deterministic concurrent-signup simulation: a trigger claims
+  // the second batch email (as a non-owner) the moment the first
+  // owner row is inserted, i.e. after the guard snapshot. With
+  // ON CONFLICT DO NOTHING the first owner committed alone
+  // (partial bootstrap, stranded must-change account); the pair
+  // insert must instead abort and roll back everything.
+  for (const [first, second] of [["owner1", "owner2"], ["owner2", "owner1"]]) {
+    const { db, seedBatch, owners } = await freshDb()
+    try {
+      await db.exec(`
+        CREATE FUNCTION claim_second_email() RETURNS trigger AS $$
+        BEGIN
+          INSERT INTO workbench_users
+            (id,name,email,password_hash,role,status,must_change_password)
+          VALUES ('USR-claimant','Claimant','${second}@example.test',
+                  'x','EMPLOYEE','Active',FALSE);
+          RETURN NEW;
+        END $$ LANGUAGE plpgsql;
+        CREATE TRIGGER claim_second_email_trigger
+          AFTER INSERT ON workbench_users
+          FOR EACH ROW WHEN (NEW.email = '${first}@example.test')
+          EXECUTE FUNCTION claim_second_email();`)
+      await assert.rejects(seedBatch([
+        [`USR-${first}`, `${first}@example.test`],
+        [`USR-${second}`, `${second}@example.test`],
+      ]), `${first} first, ${second} claimed concurrently -> abort`)
+      assert.equal((await owners()).length, 0,
+        "no partial single-owner bootstrap remains")
+      const claimant = await db.query(
+        "SELECT COUNT(*)::int AS n FROM workbench_users WHERE id='USR-claimant'")
+      assert.equal((claimant.rows[0] as any).n, 0,
+        "statement rollback leaves no residue")
+      // A clean subsequent initial-pair seed remains possible.
+      await db.exec("DROP TRIGGER claim_second_email_trigger ON workbench_users")
+      assert.equal((await seedBatch([
+        ["USR-owner1", "owner1@example.test"],
+        ["USR-owner2", "owner2@example.test"],
+      ])).length, 2)
+    } finally { await db.close() }
+  }
 })

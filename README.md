@@ -127,11 +127,16 @@ bootstrap authority then expires permanently. Once any OWNER account
 (any status) or any owner-change/audit history exists, seeding
 refuses and creates nothing — a second or replacement owner must go
 through the governance flow (initiate, 24h cooling-off, execute,
-durable audit, notify owners), never an operator script. Existing
-accounts are preserved exactly: reruns never reset/overwrite any
-existing account's password, role, or status, never promote, and
-never silently rotate credentials — an existing email is a safe
-conflict/skip requiring a separate explicit recovery procedure. Each NEW owner account (emails
+durable audit, notify owners), never an operator script. The
+original requested list is decided whole: more than two requested
+emails, or an already-existing email mixed with new owners,
+refuses the entire seed (never filtered down to a partial
+single-owner seed), and an email claimed concurrently aborts the
+whole insert. Existing accounts are preserved exactly: a rerun
+whose requested emails all already exist is a safe no-op, and
+reruns never reset/overwrite any existing account's password,
+role, or status, never promote, and never silently rotate
+credentials — recovery requires a separate explicit procedure. Each NEW owner account (emails
 from env only, never committed) gets a separate cryptographically random
 temporary password generated during the seed, stored only as a bcrypt
 hash with `must_change_password = TRUE`. At first login (temporary

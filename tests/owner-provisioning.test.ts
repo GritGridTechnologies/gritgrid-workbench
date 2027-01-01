@@ -2,18 +2,21 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 // @ts-expect-error plain-JS helper shared with the seed script
-import { OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../scripts/owner-provisioning.mjs"
+import { OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, decideBootstrapSeed } from "../scripts/owner-provisioning.mjs"
 
-test("provisioning preserves existing accounts: reruns skip, never overwrite", () => {
-  const requested = ["existing-owner@example.com", "new-a@example.com", "new-b@example.com"]
-  // First run: existing owner present, two new owners created.
-  assert.deepEqual(planProvisioning(requested, ["Existing-Owner@Example.com"]), [
-    { email: "existing-owner@example.com", action: "skip-existing" },
-    { email: "new-a@example.com", action: "create" },
-    { email: "new-b@example.com", action: "create" },
-  ])
-  // Rerun after creation: everything exists, everything skipped untouched.
-  assert.ok(planProvisioning(requested, requested).every((p: { action: string }) => p.action === "skip-existing"))
+test("provisioning preserves existing accounts: whole-request decision, never overwrite", () => {
+  // #80 successor (GPT 8289226073): the original request is decided
+  // whole. Three requested with one existing refuses (never filters
+  // to a pair); existing + new refuses (never a partial seed).
+  const three = ["existing-owner@example.com", "new-a@example.com", "new-b@example.com"]
+  assert.equal(decideBootstrapSeed(three, ["Existing-Owner@Example.com"]).action, "refuse")
+  assert.equal(
+    decideBootstrapSeed(["existing-owner@example.com", "new-a@example.com"],
+      ["existing-owner@example.com"]).reason, "existing-plus-new")
+  // Rerun after creation: everything exists, safe no-op untouched.
+  const rerun = decideBootstrapSeed(three.slice(0, 2), three.slice(0, 2))
+  assert.equal(rerun.action, "noop")
+  assert.deepEqual(rerun.createEmails, [])
 })
 
 test("seed emails come from env parsing only; duplicates/invalid refused", () => {

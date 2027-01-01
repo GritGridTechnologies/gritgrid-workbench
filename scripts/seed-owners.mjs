@@ -1,7 +1,7 @@
 import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
-import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./owner-provisioning.mjs"
+import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, decideBootstrapSeed, generateTemporaryPassword, parseSeedEmails } from "./owner-provisioning.mjs"
 import { requireMigratedSchema } from "./migration-lib.mjs"
 
 /**
@@ -28,11 +28,20 @@ import { requireMigratedSchema } from "./migration-lib.mjs"
  * countersigned), never an operator-printed temporary password
  * outside that flow. Seeding one owner alone also expires
  * bootstrap; seed both owners in this one run.
- * - An already-existing email is a safe conflict/skip: reruns
+ * - The ORIGINAL requested list is decided whole before any
+ *   filtering or password generation (#80 successor; GPT
+ *   8289226073 P2): more than two requested emails, or any
+ *   already-existing email mixed with new owners, refuses the
+ *   entire request and creates nothing -- it is never filtered
+ *   down to a partial (single-owner) seed. A rerun whose
+ *   requested emails all already exist is a safe no-op: reruns
  *   never reset/overwrite password, role, or status, never
  *   promote, and never silently rotate credentials. Recovery of
  *   an existing account is the forgot-password flow (Active
  *   owners) or a separate explicit owner procedure, not seeding.
+ *   An email claimed concurrently between the decision read and
+ *   the insert aborts the whole transaction (unique-email
+ *   conflict, no per-row skip), leaving no partial bootstrap.
  * - Each NEW account gets its own cryptographically random
  *   temporary password (192 bits) generated here, stored only as
  *   a bcrypt hash, with must_change_password = TRUE. At first
@@ -70,29 +79,32 @@ const sql = neon(databaseUrl)
 await requireMigratedSchema(sql, "seed-owners")
 
 const existingRows = await sql`SELECT email FROM workbench_users WHERE LOWER(email) = ANY(${emails})`
-const plan = planProvisioning(emails, existingRows.map((r) => r.email))
-const creates = plan
-  .map((step, i) => ({ ...step, name: names[i] || "Owner" }))
-  .filter((step) => step.action === "create")
-for (const step of plan) {
-  if (step.action === "skip-existing")
-    // Safe conflict/skip: leave the account and credential untouched.
-    console.log(`Account ${step.email}: already exists — skipped, untouched. Use the separate recovery/rotation procedure if its credential must change.`)
+// Decide the original request whole, before filtering/hashing:
+// >2 requested, or existing + new mixed, refuses everything.
+const decision = decideBootstrapSeed(emails, existingRows.map((r) => r.email))
+if (decision.action === "refuse") {
+  console.error(
+    decision.reason === "too-many-requested"
+      ? `Refusing: ${emails.length} owner emails requested, cap is 2. ` +
+        "Seed at most the initial pair in one run; nothing was created."
+      : "Refusing: a requested email already belongs to an existing " +
+        "account while new owners are also requested. The initial pair " +
+        "is all-or-nothing and is never filtered down to a partial " +
+        "seed; nothing was created and the existing account is " +
+        "untouched. Seed both owners from a zero-owner state, or add " +
+        "later owners through the owner governance flow.")
+  process.exit(1)
 }
-if (creates.length === 0) {
+if (decision.action === "noop") {
   console.log("Done. No accounts created; existing accounts and credentials left untouched.")
   process.exit(0)
 }
-if (creates.length > 2) {
-  console.error(`Refusing: ${creates.length} new owners requested, cap is 2. Seed at most the initial pair.`)
-  process.exit(1)
-}
-
 const batch = []
-for (const step of creates) {
+for (const email of decision.createEmails) {
   const temporaryPassword = generateTemporaryPassword()
   batch.push({
-    ...step,
+    email,
+    name: names[emails.indexOf(email)] || "Owner",
     id: `USR-${randomUUID()}`,
     temporaryPassword,
     passwordHash: await bcrypt.hash(temporaryPassword, 12),
@@ -101,21 +113,38 @@ for (const step of creates) {
 // One transaction, one insert statement: governance lock first
 // (snapshot after the lock wait), then the atomic initial-pair
 // insert whose expiry guard refuses once any owner/governance
-// history exists. All-or-nothing; a refusal creates no owner.
-const [, inserted] = await sql.transaction([
-  sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
-  sql.query(buildBootstrapOwnersInsertSql(batch.length),
-    batch.flatMap((b) => [b.id, b.name, b.email, b.passwordHash])),
-])
+// history exists. All-or-nothing; a refusal creates no owner,
+// and a concurrent unique-email claim aborts the transaction.
+let inserted
+try {
+  ;[, inserted] = await sql.transaction([
+    sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+    sql.query(buildBootstrapOwnersInsertSql(batch.length),
+      batch.flatMap((b) => [b.id, b.name, b.email, b.passwordHash])),
+  ])
+} catch (error) {
+  if (error?.code === "23505") {
+    console.error(
+      "Refusing: a requested email was claimed concurrently, so the " +
+      "whole initial-pair insert was rolled back. No accounts were " +
+      "created and no temporary passwords are shown; bootstrap is " +
+      "not consumed. Resolve the conflicting account, then seed the " +
+      "clean initial pair in one run.")
+  } else {
+    console.error(
+      "Seed failed before completion; no temporary passwords are " +
+      "shown. Verify the account state before retrying.")
+  }
+  process.exit(1)
+}
 if (inserted.length !== batch.length) {
   console.error(
-    "Refusing: bootstrap authority has expired or the batch conflicts — " +
-    "an OWNER account or governance history already exists, a pending " +
-    "promotion reservation holds a cap-2 slot, or a batch email was " +
-    "created concurrently. No accounts were created and no temporary " +
-    "passwords are shown. Later owners must be added through the " +
-    "owner governance flow (initiate, 24h cooling-off, execute), " +
-    "not by seeding.")
+    "Refusing: bootstrap authority has expired — " +
+    "an OWNER account or governance history already exists, or a " +
+    "pending promotion reservation holds a cap-2 slot. No accounts " +
+    "were created and no temporary passwords are shown. Later " +
+    "owners must be added through the owner governance flow " +
+    "(initiate, 24h cooling-off, execute), not by seeding.")
   process.exit(1)
 }
 const createdEmails = new Set(inserted.map((r) => String(r.email).toLowerCase()))
