@@ -180,6 +180,15 @@ async function raceFetch(promise: Promise<Response>, signal: AbortSignal): Promi
  * yields null, matching the previous `json().catch(() => null)`
  * contract; oversize is capped at the same limits the proxy enforces,
  * so a larger body is by definition not a well-formed proxy response.
+ * A non-abort stream/read error (including getReader() itself
+ * throwing, e.g. a locked stream) likewise yields null (Astra R130):
+ * the HTTP status is already known, so the caller must preserve its
+ * semantics — a definite 401, a read 429 with Retry-After, a marked
+ * pre-forward 503 — instead of collapsing to status 0. Returning
+ * null does not weaken mutation ambiguity: the caller still maps a
+ * null payload on a post-forward mutation 5xx/408/429 or 2xx to
+ * outcome-unknown. Only a deadline/caller abort (signal aborted)
+ * rethrows, preserving the timeout path.
  */
 async function readJsonPayload(
   response: Response,
@@ -187,7 +196,13 @@ async function readJsonPayload(
   limit: number,
 ): Promise<unknown> {
   if (!response.body) return null
-  const reader = response.body.getReader()
+  let reader: ReadableStreamDefaultReader<Uint8Array>
+  try {
+    reader = response.body.getReader()
+  } catch (error) {
+    if (signal.aborted) throw error
+    return null
+  }
   const chunks: Uint8Array[] = []
   let total = 0
   try {
@@ -203,7 +218,8 @@ async function readJsonPayload(
     }
   } catch (error) {
     await cancelBounded(() => reader.cancel())
-    throw error
+    if (signal.aborted) throw error
+    return null
   } finally {
     try { reader.releaseLock() } catch { /* already released/cancelled */ }
   }
