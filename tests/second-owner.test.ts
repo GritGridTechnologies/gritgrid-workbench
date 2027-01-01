@@ -6,7 +6,8 @@ import {
   OWNER_PROMOTION_SQL, OWNER_CHANGE_INITIATE_SQL, OWNER_GOVERNANCE_LOCK_SQL,
   SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
-  FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_PAIR_MINT_SQL, DECISION_APPLY_SQL,
+  FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL, NOTIFICATION_OUTBOX_INSERT_SQL,
+  NOTIFICATION_OUTBOX_MARK_SQL,
   ownerPromotionDecision,
   ownerPromotionOutcome,
   type OwnerPromotionRow,
@@ -96,6 +97,7 @@ async function promotionDb() {
   await db.exec(read("db/migrations/0002_password_reset_purpose.sql"))
   await db.exec(read("db/migrations/0003_signup_email_verification.sql"))
   await db.exec(read("db/migrations/0004_owner_promotion_audit.sql"))
+  await db.exec(read("db/migrations/0005_decision_audit_outbox.sql"))
   const seed = async (id: string, role: string, status: string, mustChange = false) => {
     await db.query(
       "INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password) VALUES ($1,$2,$3,'x',$4,$5,$6)",
@@ -122,13 +124,13 @@ async function promote(db: any, actorId: string, targetId: string): Promise<Owne
       return tx.query(text, params)
     })
   const init = (await gov(OWNER_CHANGE_INITIATE_SQL,
-    [reqId, `AUD-i${reqSeq}`, actorId, targetId, "promote"])).rows[0] as any
+    [reqId, `AUD-i${reqSeq}`, actorId, targetId, "promote", `AUD-id${reqSeq}`])).rows[0] as any
   if (!init.initiated) {
     return { ...init, promoted: false, revoked_sessions: 0,
       invalidated_approval_tokens: 0, consumed_otps: 0, invalidated_resets: 0 }
   }
   await db.query("UPDATE workbench_owner_change_requests SET not_before = NOW() - interval '1 minute' WHERE id = $1", [reqId])
-  const result = await gov(OWNER_PROMOTION_SQL, [actorId, targetId, reqId, `AUD-e${reqSeq}`])
+  const result = await gov(OWNER_PROMOTION_SQL, [actorId, targetId, reqId, `AUD-e${reqSeq}`, `AUD-ed${reqSeq}`])
   return result.rows[0] as OwnerPromotionRow
 }
 
@@ -309,7 +311,7 @@ test("route: body role/status claims are ignored; approve never promotes", async
   )
   assert.equal(response.status, 200)
   assert.deepEqual(state.promotionCalls, [])
-  assert.deepEqual(state.decideCalls, [{ userId: "USR-pending", action: "approve" }])
+  assert.deepEqual(state.decideCalls, [{ actorId: "USR-test", userId: "USR-pending", action: "approve", stepUp: false }])
   const bogus = await route.POST(post({ userId: "USR-pending", action: "make-owner" }))
   assert.equal(bogus.status, 400)
   assert.deepEqual(state.promotionCalls, [])
@@ -318,11 +320,11 @@ test("route: body role/status claims are ignored; approve never promotes", async
 test("route: queue listing is OWNER-only and includes owners/promotable", async () => {
   const state = routeTestState()
   state.sessionRole = "MANAGER"
-  assert.equal((await route.GET()).status, 403)
+  assert.equal((await route.GET(new Request("https://workbench.example.test/api/auth/pending"))).status, 403)
   state.sessionRole = null
-  assert.equal((await route.GET()).status, 401)
+  assert.equal((await route.GET(new Request("https://workbench.example.test/api/auth/pending"))).status, 401)
   state.sessionRole = "OWNER"
-  const response = await route.GET()
+  const response = await route.GET(new Request("https://workbench.example.test/api/auth/pending"))
   assert.equal(response.status, 200)
   const payload = await response.json()
   assert.equal(payload.pending.length, 1)
@@ -410,25 +412,35 @@ test("Q1c: forced-reset mint requires snapshot role+must-change; signup mint req
   } finally { await db.close() }
 })
 
-test("Q1d: approve/reject pair mints atomically, Pending-only, both or neither", async () => {
+test("Q1d retired: no bearer pair mint; decision by either owner audits actor, legacy tokens invalidated", async () => {
   const { db, seed } = await promotionDb()
   try {
     await seed("USR-f", "EMPLOYEE", "Pending")
-    const pair = await db.query(APPROVAL_TOKEN_PAIR_MINT_SQL,
-      ["N-approve", "N-reject", "USR-f", future()])
-    assert.deepEqual(pair.rows.map((r: any) => r.action).sort(), ["approve", "reject"])
-    // Degenerate pair (same nonce twice) mints neither row.
-    assert.equal((await db.query(APPROVAL_TOKEN_PAIR_MINT_SQL,
-      ["N-same", "N-same", "USR-f", future()])).rows.length, 0)
-    await db.query(DECISION_APPLY_SQL, ["USR-f", "Active"])
-    await promote(db, "USR-owner1", "USR-f")
-    // After approval+promotion the pair mints nothing at all.
-    assert.equal((await db.query(APPROVAL_TOKEN_PAIR_MINT_SQL,
-      ["N-stale-a", "N-stale-r", "USR-f", future()])).rows.length, 0)
+    await seed("USR-owner2", "OWNER", "Active")
+    // Legacy bearer rows from before retirement: decision kills them.
+    await db.query("INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES ('N-approve', 'USR-f', 'approve', NOW() + interval '1 day'), ('N-reject', 'USR-f', 'reject', NOW() + interval '1 day')")
+    // Non-owner actor decides and audits nothing.
+    await seed("USR-mgrx", "MANAGER", "Active")
+    assert.equal((await db.query(DECISION_APPLY_SQL,
+      ["USR-f", "Active", "USR-mgrx", "AUD-dec-x"])).rows.length, 0)
+    assert.equal(((await db.query(
+      "SELECT COUNT(*)::int AS n FROM workbench_owner_audit WHERE id = 'AUD-dec-x'")).rows[0] as any).n, 0)
+    // Second owner decides identically to the first (parity).
+    assert.equal((await db.query(DECISION_APPLY_SQL,
+      ["USR-f", "Active", "USR-owner2", "AUD-dec-1"])).rows.length, 1)
+    const audit = await db.query(
+      "SELECT actor_id, target_id, action FROM workbench_owner_audit WHERE id = 'AUD-dec-1'")
+    assert.deepEqual(audit.rows, [{ actor_id: "USR-owner2", target_id: "USR-f", action: "signup-approved" }])
     const rows = await db.query(
       "SELECT nonce, used_at IS NOT NULL AS used FROM workbench_approval_tokens WHERE user_id = 'USR-f' ORDER BY nonce")
     assert.deepEqual(rows.rows, [
       { nonce: "N-approve", used: true }, { nonce: "N-reject", used: true }])
+    // Repeat decision by first owner: denied, audited as denial.
+    assert.equal((await db.query(DECISION_APPLY_SQL,
+      ["USR-f", "Rejected", "USR-owner1", "AUD-dec-2"])).rows.length, 0)
+    assert.equal(((await db.query(
+      "SELECT action FROM workbench_owner_audit WHERE id = 'AUD-dec-2'")).rows[0] as any).action,
+      "signup-decision-denied")
   } finally { await db.close() }
 })
 
@@ -436,15 +448,15 @@ test("Q1e: stale decision after promotion invalidates no fresh approval token", 
   const { db, seed } = await promotionDb()
   try {
     await seed("USR-g", "EMPLOYEE", "Pending")
-    await db.query(DECISION_APPLY_SQL, ["USR-g", "Active"])
+    await db.query(DECISION_APPLY_SQL, ["USR-g", "Active", "USR-owner1", "AUD-g1"])
     await promote(db, "USR-owner1", "USR-g")
     await db.query("INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES ('N-fresh', 'USR-g', 'approve', NOW() + interval '1 day')")
-    assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-g", "Active"])).rows.length, 0)
+    assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-g", "Active", "USR-owner1", "AUD-g2"])).rows.length, 0)
     const fresh = await db.query("SELECT used_at FROM workbench_approval_tokens WHERE nonce = 'N-fresh'")
     assert.equal((fresh.rows[0] as any).used_at, null)
     await seed("USR-h", "EMPLOYEE", "Pending")
     await db.query("INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES ('N-h', 'USR-h', 'reject', NOW() + interval '1 day')")
-    assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-h", "Active"])).rows.length, 1)
+    assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-h", "Active", "USR-owner1", "AUD-h1"])).rows.length, 1)
     const decided = await db.query("SELECT used_at FROM workbench_approval_tokens WHERE nonce = 'N-h'")
     assert.notEqual((decided.rows[0] as any).used_at, null)
   } finally { await db.close() }
@@ -457,7 +469,7 @@ test("Q1f: reset claim+completion are one statement; failed guard consumes nothi
     await promote(db, "USR-owner1", "USR-i")
     await db.query("INSERT INTO workbench_sessions (id, user_id, token_hash, expires_at) VALUES ('S-fresh', 'USR-i', 'h', NOW() + interval '1 hour')")
     await db.query("INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES ('O-fresh', 'USR-i', 'ch', 'code', 'LOGIN', NOW() + interval '10 minutes')")
-    await db.query("INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-fresh', 'USR-i', 'rh', 'FORGOT_PASSWORD', NOW() + interval '15 minutes')")
+    await db.query("INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-fresh', 'USR-i', 'rh', 'FORGOT_PASSWORD', NOW() + interval '15 minutes'), ('R-other', 'USR-i', 'rh2', 'FORCED_FIRST_LOGIN', NOW() + interval '15 minutes')")
     const usedAt = async () => ((await db.query(
       "SELECT used_at FROM workbench_password_resets WHERE id = 'R-fresh'")).rows[0] as any).used_at
     // Stale pre-promotion snapshot: completion fails AND the reset
@@ -482,6 +494,11 @@ test("Q1f: reset claim+completion are one statement; failed guard consumes nothi
       "SELECT COUNT(*)::int AS n FROM workbench_sessions WHERE user_id = 'USR-i'")).rows[0] as any).n, 0)
     assert.notEqual(((await db.query(
       "SELECT consumed_at FROM workbench_login_otps WHERE id = 'O-fresh'")).rows[0] as any).consumed_at, null)
+    // GPT P2 (#76): claimed row excluded from cleanup CTE; every
+    // OTHER outstanding reset is still invalidated on success.
+    assert.notEqual(((await db.query(
+      "SELECT used_at FROM workbench_password_resets WHERE id = 'R-other'")).rows[0] as any).used_at, null)
+    assert.match(PASSWORD_RESET_COMPLETION_SQL, /id <> \$5/)
     // Replay of the consumed token fails closed.
     assert.equal((await db.query(PASSWORD_RESET_COMPLETION_SQL,
       ["other-hash", "USR-i", false, "OWNER", "R-fresh", "FORGOT_PASSWORD"])).rows.length, 0)
@@ -498,14 +515,14 @@ test("execute promotion re-checks from_status Active after cooling-off", async (
         return tx.query(text, params)
       })
     const init = (await gov(OWNER_CHANGE_INITIATE_SQL,
-      ["REQ-j", "AUD-ij", "USR-owner1", "USR-j", "promote"])).rows[0] as any
+      ["REQ-j", "AUD-ij", "USR-owner1", "USR-j", "promote", "AUD-ijd"])).rows[0] as any
     assert.equal(init.initiated, true)
     await db.query("UPDATE workbench_owner_change_requests SET not_before = NOW() - interval '1 minute' WHERE id = 'REQ-j'")
     // Target is disabled during cooling-off: execution must not
     // reactivate them as OWNER.
     await db.query("UPDATE workbench_users SET status = 'Disabled' WHERE id = 'USR-j'")
     const exec = (await gov(OWNER_PROMOTION_SQL,
-      ["USR-owner1", "USR-j", "REQ-j", "AUD-ej"])).rows[0] as any
+      ["USR-owner1", "USR-j", "REQ-j", "AUD-ej", "AUD-ejd"])).rows[0] as any
     assert.equal(exec.promoted, false)
     const row = (await db.query(
       "SELECT role, status FROM workbench_users WHERE id = 'USR-j'")).rows[0] as any
@@ -513,7 +530,7 @@ test("execute promotion re-checks from_status Active after cooling-off", async (
     // Control: reactivated target executes under the same request.
     await db.query("UPDATE workbench_users SET status = 'Active' WHERE id = 'USR-j'")
     const ok = (await gov(OWNER_PROMOTION_SQL,
-      ["USR-owner1", "USR-j", "REQ-j", "AUD-ej2"])).rows[0] as any
+      ["USR-owner1", "USR-j", "REQ-j", "AUD-ej2", "AUD-ejd2"])).rows[0] as any
     assert.equal(ok.promoted, true)
   } finally { await db.close() }
 })
@@ -523,25 +540,51 @@ test("Pending OWNER cannot be approved into Active owner; reject and employee ap
   try {
     await seed("USR-pend-owner", "OWNER", "Pending")
     assert.equal((await db.query(DECISION_APPLY_SQL,
-      ["USR-pend-owner", "Active"])).rows.length, 0)
+      ["USR-pend-owner", "Active", "USR-owner1", "AUD-po1"])).rows.length, 0)
+    assert.equal(((await db.query(
+      "SELECT action FROM workbench_owner_audit WHERE id = 'AUD-po1'")).rows[0] as any).action,
+      "signup-decision-denied")
     assert.equal(((await db.query(
       "SELECT status FROM workbench_users WHERE id = 'USR-pend-owner'")).rows[0] as any).status, "Pending")
     assert.equal((await db.query(DECISION_APPLY_SQL,
-      ["USR-pend-owner", "Rejected"])).rows.length, 1)
+      ["USR-pend-owner", "Rejected", "USR-owner1", "AUD-po2"])).rows.length, 1)
     await seed("USR-pend-emp", "EMPLOYEE", "Pending")
     assert.equal((await db.query(DECISION_APPLY_SQL,
-      ["USR-pend-emp", "Active"])).rows.length, 1)
+      ["USR-pend-emp", "Active", "USR-owner1", "AUD-pe1"])).rows.length, 1)
   } finally { await db.close() }
 })
 
-test("source pins: pair mint, no split reset claim, no app-code createOwner, GET actorId", () => {
+test("source pins: bearer retired, env mailbox gone, outbox, GET actorId", () => {
   const server = read("lib/auth-server.ts")
-  assert.match(server, /APPROVAL_TOKEN_PAIR_MINT_SQL/)
+  assert.doesNotMatch(server, /APPROVAL_TOKEN_PAIR_MINT_SQL|signApprovalToken|ownerEmail/)
+  assert.doesNotMatch(read("lib/email-core.ts"), /WORKBENCH_OWNER_EMAIL|ownerEmail/)
+  assert.match(server, /Approval links are retired/)
+  assert.match(server, /NOTIFICATION_OUTBOX_INSERT_SQL/)
   assert.doesNotMatch(server, /export async function createOwner/)
   assert.doesNotMatch(server,
     /UPDATE workbench_password_resets SET used_at = NOW\(\) WHERE id = \$\{row\.id\}/)
   const route = read("app/api/auth/pending/route.ts")
   assert.match(route, /actorId: session\.user\.id/)
+  assert.match(route, /decidePendingUser\(session\.user, userId, action, stepUpPassword\)/)
+})
+
+test("outbox: insert pending, mark sent/failed, secret kinds rejected by schema", async () => {
+  const { db } = await promotionDb()
+  try {
+    await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      ["OB-1", "owner-change", "o@example.test", "s", "b"])
+    await db.query(NOTIFICATION_OUTBOX_MARK_SQL, ["OB-1", "failed", "provider-500"])
+    let row = (await db.query(
+      "SELECT status, attempts, last_reason, sent_at FROM workbench_notification_outbox WHERE id = 'OB-1'")).rows[0] as any
+    assert.deepEqual([row.status, row.attempts, row.last_reason, row.sent_at],
+      ["failed", 1, "provider-500", null])
+    await db.query(NOTIFICATION_OUTBOX_MARK_SQL, ["OB-1", "sent", null])
+    row = (await db.query(
+      "SELECT status, attempts, sent_at IS NOT NULL AS sent FROM workbench_notification_outbox WHERE id = 'OB-1'")).rows[0] as any
+    assert.deepEqual([row.status, row.attempts, row.sent], ["sent", 2, true])
+    await assert.rejects(db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      ["OB-2", "otp", "o@example.test", "s", "secret"]))
+  } finally { await db.close() }
 })
 
 test("stub P3: sql.query branch hardening (4th arg, sparse, extra props, element types)", async () => {

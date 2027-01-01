@@ -51,10 +51,16 @@ export async function listOwners() {
   return [{ id: "USR-test", name: "Test", email: "test@example.com", created_at: "2027-01-01T00:00:00.000Z" }]
 }
 
-export async function decidePendingUser(userId: string, action: "approve" | "reject") {
+export async function decidePendingUser(
+  actor: { id: string; role: string }, userId: string,
+  action: "approve" | "reject", stepUpPassword?: unknown,
+) {
   const state = routeTestState()
   state.decideCalls ??= []
-  state.decideCalls.push({ userId, action })
+  state.decideCalls.push({
+    actorId: actor.id, userId, action,
+    stepUp: typeof stepUpPassword === "string" && stepUpPassword.length > 0,
+  })
   return { status: action === "approve" ? "Active" : "Rejected", emailSent: true }
 }
 
@@ -76,4 +82,4 @@ export async function initiateOwnerDemotion() { return { status: "pending", kind
 export async function executeOwnerDemotion() { return { demoted: true, role: "MANAGER" } }
 export async function countersignOwnerChange() { return { status: "countersigned" } }
 export async function rejectOwnerChange() { return { status: "rejected" } }
-export async function listOwnerGovernance() { return { requests: [], audit: [] } }
+export async function listOwnerGovernance() { return { requests: [], audit: [], nextCursor: null } }
