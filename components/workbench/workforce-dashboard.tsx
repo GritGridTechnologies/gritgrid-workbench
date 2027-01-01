@@ -95,9 +95,9 @@ function StatusBadge({ value }: { value: string }) {
 }
 function errorMessage(error: unknown, fallback: string) {
   if (!(error instanceof AiApiError)) return fallback
-  if (error.status === 409) return "The backend rejected this state transition."
-  if (error.status === 422) return "The backend rejected the request data."
-  return classifyBackendFailure(error.status, error.message).message
+  if (!error.outcomeUnknown && error.status === 409) return "The backend rejected this state transition."
+  if (!error.outcomeUnknown && error.status === 422) return "The backend rejected the request data."
+  return classifyBackendFailure(error.status, error.message, error.outcomeUnknown).message
 }
 function Empty({ title, detail }: { title: string; detail: string }) {
   return <div className="emptyState"><Activity className="size-5" /><strong>{title}</strong><p>{detail}</p></div>
