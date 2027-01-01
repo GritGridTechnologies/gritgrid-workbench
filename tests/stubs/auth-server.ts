@@ -32,3 +32,38 @@ export async function requireRole(roles: readonly WorkbenchRole[]) {
     expiresAt: "2099-01-01T00:00:00.000Z",
   }
 }
+
+/** Pending-approvals route stubs: record calls, never decide/promote
+ *  for real. Route tests assert these are NOT called for non-owners. */
+export async function dbRateLimited() {
+  return false
+}
+
+export async function listPendingUsers() {
+  return [{ id: "USR-pending", name: "Pending", email: "pending@example.com", created_at: "2027-01-01T00:00:00.000Z" }]
+}
+
+export async function listPromotableUsers() {
+  return [{ id: "USR-manager", name: "Manager", email: "manager@example.com", role: "MANAGER", created_at: "2027-01-01T00:00:00.000Z" }]
+}
+
+export async function listOwners() {
+  return [{ id: "USR-test", name: "Test", email: "test@example.com", created_at: "2027-01-01T00:00:00.000Z" }]
+}
+
+export async function decidePendingUser(userId: string, action: "approve" | "reject") {
+  const state = routeTestState()
+  state.decideCalls ??= []
+  state.decideCalls.push({ userId, action })
+  return { status: action === "approve" ? "Active" : "Rejected", emailSent: true }
+}
+
+export async function promoteUserToOwner(
+  actor: { id: string; role: string },
+  userId: string,
+) {
+  const state = routeTestState()
+  state.promotionCalls ??= []
+  state.promotionCalls.push({ actorId: actor.id, actorRole: actor.role, userId })
+  return { status: "Active", role: "OWNER", promoted: true, alreadyOwner: false, emailSent: true }
+}

@@ -237,3 +237,180 @@ export function forgotPasswordEligible(account: { status: string; mustChangePass
 
 export const FORGOT_PASSWORD_GENERIC_MESSAGE =
   "If an active account exists for that email, a password-reset link has been sent. It expires in 15 minutes."
+
+/**
+ * Second-owner promotion (pure decision + the single SQL statement that
+ * executes it; lib/auth-server.ts runs the statement, tests run the exact
+ * same statement against PGlite with the real migrations).
+ *
+ * Authority model: promotion is NEVER self-service, NEVER email-token
+ * based, and never mints a temporary password. The only caller is the
+ * OWNER-session-gated pending-approvals route, and the SQL re-verifies
+ * the actor row in the database (Active OWNER, not in forced password
+ * change) inside the same statement, so a stale or forged in-process
+ * actor object cannot promote anyone.
+ *
+ * Eligible targets, decided atomically in one UPDATE:
+ *   - Pending (email-verified, awaiting approval) -> Active + OWNER
+ *   - Active MANAGER/EMPLOYEE -> OWNER (status unchanged)
+ *   - Active OWNER -> idempotent no-op success (already-owner)
+ * Everything else fails closed: Rejected, Disabled, Unverified,
+ * unknown role/status, a missing target, a non-owner actor, and any
+ * target still in forced first-login password change (they must set
+ * their own password before receiving owner authority; promotion never
+ * clears must_change_password).
+ *
+ * Session decision: getSession() reads the role fresh from the DB on
+ * every request, so a promoted account's existing sessions would gain
+ * OWNER instantly. That is deliberately NOT left to happen silently:
+ * the same statement revokes the target's sessions and invalidates
+ * outstanding approval tokens, login/signup OTPs and password-reset
+ * tokens, so the new owner signs in again (password + emailed OTP)
+ * and no pre-activation session row can become valid on activation.
+ * The idempotent already-owner path revokes nothing.
+ *
+ * Audit decision: there is no audit table in the auth schema and this
+ * slice adds no migration, so auth-server emits one structured log
+ * event per attempt (actor id, target id, from-role/from-status,
+ * outcome, revocation counts; no email/name). A durable, queryable
+ * audit record needs a schema migration and is a separate,
+ * owner-approved slice — log-only audit is an explicit residual.
+ */
+export type OwnerPromotionActor = { id: string; role: string; status: string }
+export type OwnerPromotionTarget = {
+  id: string
+  role: string
+  status: string
+  mustChangePassword: boolean
+}
+export type OwnerPromotionDecision =
+  | { kind: "promote"; fromRole: string; fromStatus: string }
+  | { kind: "already-owner" }
+  | {
+      kind: "denied"
+      reason:
+        | "actor-not-owner"
+        | "target-not-found"
+        | "target-ineligible"
+        | "target-must-change-password"
+    }
+
+const PROMOTABLE_ROLES: ReadonlySet<string> = new Set(["OWNER", "MANAGER", "EMPLOYEE"])
+
+export function ownerPromotionDecision(
+  actor: OwnerPromotionActor,
+  target: OwnerPromotionTarget | null | undefined,
+): OwnerPromotionDecision {
+  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
+    return { kind: "denied", reason: "actor-not-owner" }
+  if (!target) return { kind: "denied", reason: "target-not-found" }
+  if (target.status === "Active" && target.role === "OWNER") return { kind: "already-owner" }
+  if (target.mustChangePassword)
+    return { kind: "denied", reason: "target-must-change-password" }
+  const eligible =
+    PROMOTABLE_ROLES.has(target.role) &&
+    (target.status === "Pending" ||
+      (target.status === "Active" && target.role !== "OWNER"))
+  if (!eligible) return { kind: "denied", reason: "target-ineligible" }
+  // An Active OWNER actor can only be their own target in the
+  // already-owner case above; anything else claiming the actor's id is
+  // an inconsistent snapshot and fails closed.
+  if (target.id === actor.id) return { kind: "denied", reason: "target-ineligible" }
+  return { kind: "promote", fromRole: target.role, fromStatus: target.status }
+}
+
+/**
+ * One statement, parameters $1 = actor user id, $2 = target user id.
+ * Actor authority, target eligibility, the role/status transition and
+ * session/token revocation all commit or fail together. The target row
+ * is locked (FOR UPDATE) so a concurrent approve/reject/promote of the
+ * same account serializes instead of interleaving.
+ */
+export const OWNER_PROMOTION_SQL = `
+WITH actor AS (
+  SELECT id FROM workbench_users
+  WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
+    AND must_change_password = FALSE
+),
+target AS (
+  SELECT id, name, email, role AS from_role, status AS from_status,
+         must_change_password
+  FROM workbench_users WHERE id = $2 FOR UPDATE
+),
+promoted AS (
+  UPDATE workbench_users u
+  SET role = 'OWNER', status = 'Active', updated_at = NOW()
+  FROM target t, actor a
+  WHERE u.id = t.id AND t.id <> a.id
+    AND t.must_change_password = FALSE
+    AND t.from_role IN ('OWNER', 'MANAGER', 'EMPLOYEE')
+    AND (t.from_status = 'Pending'
+         OR (t.from_status = 'Active' AND t.from_role <> 'OWNER'))
+  RETURNING u.id
+),
+revoked_sessions AS (
+  DELETE FROM workbench_sessions
+  WHERE user_id IN (SELECT id FROM promoted) RETURNING id
+),
+invalidated_approval_tokens AS (
+  UPDATE workbench_approval_tokens SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM promoted) AND used_at IS NULL
+  RETURNING nonce
+),
+consumed_otps AS (
+  UPDATE workbench_login_otps SET consumed_at = NOW()
+  WHERE user_id IN (SELECT id FROM promoted) AND consumed_at IS NULL
+  RETURNING id
+),
+invalidated_resets AS (
+  UPDATE workbench_password_resets SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM promoted) AND used_at IS NULL
+  RETURNING id
+)
+SELECT
+  EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
+  t.id AS target_id, t.name AS target_name, t.email AS target_email,
+  t.from_role, t.from_status, t.must_change_password,
+  EXISTS (SELECT 1 FROM promoted) AS promoted,
+  (SELECT COUNT(*)::int FROM revoked_sessions) AS revoked_sessions,
+  (SELECT COUNT(*)::int FROM invalidated_approval_tokens) AS invalidated_approval_tokens,
+  (SELECT COUNT(*)::int FROM consumed_otps) AS consumed_otps,
+  (SELECT COUNT(*)::int FROM invalidated_resets) AS invalidated_resets
+FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
+
+export type OwnerPromotionRow = {
+  actor_is_owner: boolean
+  target_id: string | null
+  target_name: string | null
+  target_email: string | null
+  from_role: string | null
+  from_status: string | null
+  must_change_password: boolean | null
+  promoted: boolean
+  revoked_sessions: number
+  invalidated_approval_tokens: number
+  consumed_otps: number
+  invalidated_resets: number
+}
+
+/** Map the executed statement's row back to the pure decision, so the
+ *  server and the tests classify outcomes identically. */
+export function ownerPromotionOutcome(
+  actorId: string,
+  row: OwnerPromotionRow,
+): OwnerPromotionDecision {
+  if (!row.actor_is_owner) return { kind: "denied", reason: "actor-not-owner" }
+  if (row.promoted)
+    return { kind: "promote", fromRole: row.from_role ?? "", fromStatus: row.from_status ?? "" }
+  return ownerPromotionDecision(
+    { id: actorId, role: "OWNER", status: "Active" },
+    row.target_id
+      ? {
+          id: row.target_id,
+          role: row.from_role ?? "",
+          status: row.from_status ?? "",
+          mustChangePassword: row.must_change_password === true,
+        }
+      : null,
+  )
+}
