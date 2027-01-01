@@ -11,6 +11,27 @@ The Workbench uses server-side Neon PostgreSQL sessions. Copy `.env.example` to 
 - `GRITGRID_AI_API_TOKEN`: server-only general bearer token (backend shared `API_AUTH_TOKEN`); structurally cannot resolve approvals.
 - `GRITGRID_AI_APPROVER_TOKEN`: server-only token for the named backend principal `workbench-approver` (in backend `API_PRINCIPAL_TOKENS`); used solely for exact `POST approvals/{id}/approve|reject` proxy calls after an OWNER session check. Never `NEXT_PUBLIC_`; if unset, decisions fail closed (503, no fallback to the general token).
 
+Dashboard ↔ backend (Render) link — names only, never commit or share values.
+Manual provider changes are Buchiki's to verify; this repo only documents
+the contract:
+
+- Workbench (Vercel) server-only: `GRITGRID_AI_API_URL` (backend https
+  origin), `GRITGRID_AI_API_TOKEN`, `GRITGRID_AI_APPROVER_TOKEN`.
+- Backend (Render) counterparts: `API_AUTH_TOKEN` (must match
+  `GRITGRID_AI_API_TOKEN`), `API_PRINCIPAL_TOKENS` (must contain the
+  `workbench-approver` principal matching `GRITGRID_AI_APPROVER_TOKEN`,
+  distinct from the shared token), and `ENVIRONMENT=production`.
+- Fail-closed semantics: in production (`NODE_ENV=production`) a missing
+  `GRITGRID_AI_API_TOKEN` returns a named 503 config diagnostic before
+  forwarding — protected requests are never sent unauthenticated.
+  Tokenless local development is allowed. Public `GET /health` is exempt
+  and carries no credential; a health body reporting `status: degraded`
+  or `database: not_configured` is shown as degraded, not healthy.
+- An upstream 403 on an approval decision returns a 502 backend-auth
+  diagnostic naming `GRITGRID_AI_APPROVER_TOKEN` / `API_PRINCIPAL_TOKENS`;
+  a backend 503 principal/auth configuration error is reported as a
+  backend (Render) configuration problem, not a Workbench env problem.
+
 Database schema is managed by explicit, versioned migrations (0001 auth schema, 0002 reset-token purpose discriminator, 0003 signup-verify OTP purpose) — the
 app and seed scripts never create or alter tables, and fail closed
 until the expected schema version is recorded. Apply it before

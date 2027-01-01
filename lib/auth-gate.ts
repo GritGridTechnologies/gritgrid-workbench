@@ -83,13 +83,17 @@ export function authGateDecision(input: AuthGateInput): AuthGateDecision {
  *
  * Pages only: API routes are excluded at a path boundary (`/api/...`
  * or exactly `/api`, never a page prefix such as `/apiary`), as are
- * Next internals, the favicon, and known static-file extensions.
+ * Next internals, the favicon, and root-level static assets only
+ * (single segment, e.g. `/logo.png`). Nested or data-looking paths
+ * (`/tasks/a.png`, `/dashboard.json`, `/tasks/report.pdf`) are NOT
+ * excluded: txt/xml/json/pdf are never static exclusions, so a
+ * protected page cannot skip the gate by suffix.
  * A dotted dynamic segment such as `/tasks/a.b` is NOT excluded —
  * an earlier `.*\..*` exclusion let any dotted path skip the gate
  * and render the dashboard shell signed out.
  */
 export const AUTH_GATE_MATCHER =
-  "/((?!api(?:/|$)|_next/static(?:/|$)|_next/image(?:/|$)|favicon\\.ico$|favicon\\.svg$|.*\\.(?:png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|txt|xml|json|woff2?|ttf|otf|eot|pdf)$).*)"
+  "/((?!api(?:/|$)|_next/static(?:/|$)|_next/image(?:/|$)|favicon\\.ico$|favicon\\.svg$|[^/]+\\.(?:png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|woff2?|ttf|otf|eot)$).*)"
 
 /** Whether the middleware matcher runs for a pathname (test helper). */
 export function authGateMatcherMatches(pathname: string): boolean {
@@ -113,14 +117,17 @@ export function sessionCookieHeader(sessionCookieValue: string): string {
  * verification self-fetch. When WORKBENCH_BASE_URL is configured
  * (production), the request origin must equal its origin exactly;
  * a mismatch (spoofed Host) or an unparseable configured value
- * fails closed and no cookie is sent. When it is unset
- * (local/preview), the request origin is used as-is.
+ * fails closed and no cookie is sent. When it is unset outside
+ * production (local/preview), the request origin is used as-is;
+ * in production a missing/empty value fails closed — arbitrary
+ * Origin/Host is never trusted with the session cookie.
  */
 export function isTrustedRequestOrigin(
   requestOrigin: string,
   configuredBaseUrl: string | undefined,
+  nodeEnv?: string,
 ): boolean {
-  if (!configuredBaseUrl) return true
+  if (!configuredBaseUrl?.trim()) return nodeEnv !== "production"
   try {
     return new URL(configuredBaseUrl).origin === requestOrigin
   } catch {
@@ -133,9 +140,10 @@ export type SessionVerifyFetch = (
   init: {
     headers: { cookie: string }
     cache: "no-store"
+    redirect: "error"
     signal: AbortSignal
   },
-) => Promise<{ ok: boolean; json: () => Promise<unknown> }>
+) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>
 
 /**
  * Verify a presented session cookie against GET /api/auth/session.
@@ -147,11 +155,12 @@ export type SessionVerifyFetch = (
 export async function verifySessionCookie(input: {
   requestOrigin: string
   configuredBaseUrl: string | undefined
+  nodeEnv?: string
   sessionCookieValue: string
   fetchFn: SessionVerifyFetch
   timeoutMs?: number
 }): Promise<boolean> {
-  if (!isTrustedRequestOrigin(input.requestOrigin, input.configuredBaseUrl)) {
+  if (!isTrustedRequestOrigin(input.requestOrigin, input.configuredBaseUrl, input.nodeEnv)) {
     return false
   }
   const controller = new AbortController()
@@ -165,14 +174,20 @@ export async function verifySessionCookie(input: {
       {
         headers: { cookie: sessionCookieHeader(input.sessionCookieValue) },
         cache: "no-store",
+        redirect: "error",
         signal: controller.signal,
       },
     )
-    if (!response.ok) return false
+    // Only an exact 200 is a verified session: redirects are errors
+    // (redirect: "error" above) and any other status fails closed.
+    if (!response.ok || response.status !== 200) return false
     const payload = (await response.json().catch(() => null)) as
       | { user?: unknown }
       | null
-    return typeof payload?.user === "object" && payload.user !== null
+    const user = payload?.user
+    if (typeof user !== "object" || user === null || Array.isArray(user)) return false
+    const id = (user as { id?: unknown }).id
+    return typeof id === "string" && id.trim().length > 0
   } catch {
     return false
   } finally {

@@ -43,20 +43,38 @@ register(`data:text/javascript,${encodeURIComponent(loaderSource)}`, {
 
 const route = await import("../app/api/ai/[...path]/route.ts")
 
-async function call(method: "GET" | "POST", path: string, role: WorkbenchRole | null) {
+async function call(
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  path: string,
+  role: WorkbenchRole | null,
+  upstreamStatus = 200,
+  options: {
+    headers?: Record<string, string>
+    body?: string
+    segments?: string[]
+  } = {},
+) {
   const state = routeTestState()
   state.sessionRole = role
   state.upstreamCalls = []
+  state.upstreamInits = []
+  state.upstreamStatus = upstreamStatus
+  const headers = new Headers(options.headers ?? {})
+  if (method !== "GET" && !headers.has("content-type")) {
+    headers.set("content-type", "application/json")
+  }
   const request = {
     method,
+    headers,
     nextUrl: new URL(`http://workbench.test/api/ai/${path}`),
-    text: async () => (method === "GET" ? "" : JSON.stringify({ title: "test" })),
+    text: async () =>
+      method === "GET" ? "" : (options.body ?? JSON.stringify({ title: "test" })),
   }
   const response = await route[method](
     request as never,
-    { params: Promise.resolve({ path: path.split("/") }) },
+    { params: Promise.resolve({ path: options.segments ?? path.split("/") }) },
   )
-  return { response, upstream: state.upstreamCalls }
+  return { response, upstream: state.upstreamCalls, inits: state.upstreamInits }
 }
 
 test("route: logged-out GET /tasks -> 401, upstream not called", async () => {
@@ -76,7 +94,7 @@ test("route: logged-out GET /approvals -> 401, upstream not called", async () =>
 test("route: authenticated EMPLOYEE GET /tasks -> allowed, proxied once", async () => {
   const { response, upstream } = await call("GET", "tasks", "EMPLOYEE")
   assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/tasks", method: "GET", tokenKind: "general" }])
+  assert.deepEqual(upstream, [{ path: "/tasks", method: "GET", tokenKind: "general", timeoutMs: 25_000 }])
 })
 
 test("route: EMPLOYEE mutation POST /tasks -> 403, upstream not called", async () => {
@@ -89,7 +107,7 @@ test("route: EMPLOYEE mutation POST /tasks -> 403, upstream not called", async (
 test("route: MANAGER mutation POST /tasks -> allowed, proxied once", async () => {
   const { response, upstream } = await call("POST", "tasks", "MANAGER")
   assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/tasks", method: "POST", tokenKind: "general" }])
+  assert.deepEqual(upstream, [{ path: "/tasks", method: "POST", tokenKind: "general", timeoutMs: 60_000 }])
 })
 
 test("route: non-OWNER (MANAGER) approval decision -> 403, upstream not called", async () => {
@@ -102,13 +120,13 @@ test("route: non-OWNER (MANAGER) approval decision -> 403, upstream not called",
 test("route: OWNER approval decision -> allowed, approver token kind", async () => {
   const { response, upstream } = await call("POST", "approvals/1/approve", "OWNER")
   assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/approvals/1/approve", method: "POST", tokenKind: "approver" }])
+  assert.deepEqual(upstream, [{ path: "/approvals/1/approve", method: "POST", tokenKind: "approver", timeoutMs: 60_000 }])
 })
 
 test("route: GET /health remains intentionally public (logged out)", async () => {
   const { response, upstream } = await call("GET", "health", null)
   assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/health", method: "GET", tokenKind: "general" }])
+  assert.deepEqual(upstream, [{ path: "/health", method: "GET", tokenKind: "none", timeoutMs: 25_000 }])
 })
 
 test("route: logged-out GET orchestrator/catalog -> 401, upstream not called", async () => {
@@ -118,11 +136,121 @@ test("route: logged-out GET orchestrator/catalog -> 401, upstream not called", a
 test("route: EMPLOYEE GET orchestrator/catalog -> proxied once, general token", async () => {
   const { response, upstream } = await call("GET", "orchestrator/catalog", "EMPLOYEE")
   assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/orchestrator/catalog", method: "GET", tokenKind: "general" }])
+  assert.deepEqual(upstream, [{ path: "/orchestrator/catalog", method: "GET", tokenKind: "general", timeoutMs: 25_000 }])
 })
 test("route: POST orchestrator/catalog -> 405 before auth/upstream, even OWNER", async () => {
   for (const role of ["OWNER", null] as const) {
     const { response, upstream } = await call("POST", "orchestrator/catalog", role)
     assert.equal(response.status, 405); assert.equal(upstream.length, 0)
   }
+})
+
+test("route: OWNER approval decision upstream 403 -> 502 backend-auth diagnostic, names only", async () => {
+  const { response, upstream } = await call("POST", "approvals/1/approve", "OWNER", 403)
+  assert.equal(response.status, 502)
+  const body = await response.json() as { detail: string }
+  assert.match(body.detail, /authentication failed/)
+  assert.match(body.detail, /GRITGRID_AI_APPROVER_TOKEN/)
+  assert.match(body.detail, /API_PRINCIPAL_TOKENS/)
+  assert.match(body.detail, /workbench-approver/)
+  assert.deepEqual(upstream, [{ path: "/approvals/1/approve", method: "POST", tokenKind: "approver", timeoutMs: 60_000 }])
+})
+
+test("route: non-decision upstream 403 passes through unchanged (no approver diagnostic)", async () => {
+  const { response } = await call("GET", "tasks", "EMPLOYEE", 403)
+  assert.equal(response.status, 403)
+  const body = await response.json() as { detail?: string }
+  assert.doesNotMatch(String(body.detail ?? ""), /GRITGRID_AI_APPROVER_TOKEN/)
+})
+
+test("route: OWNER approval decision upstream 401 -> 502 approver diagnostic (unchanged)", async () => {
+  const { response } = await call("POST", "approvals/1/reject", "OWNER", 401)
+  assert.equal(response.status, 502)
+  const body = await response.json() as { detail: string }
+  assert.match(body.detail, /GRITGRID_AI_APPROVER_TOKEN/)
+})
+
+test("route G-W3: method+path deny cases never reach upstream", async () => {
+  const denied: Array<["GET" | "POST" | "PUT" | "DELETE", string]> = [
+    ["POST", "approvals"],
+    ["PUT", "tasks/1"],
+    ["DELETE", "tasks/1"],
+    ["POST", "health"],
+    ["GET", "orchestrator/run"],
+    ["GET", "tasks/1/execute"],
+    ["POST", "providers"],
+  ]
+  for (const [method, path] of denied) {
+    const { response, upstream } = await call(method, path, "OWNER")
+    assert.equal(response.status, 405, `${method} ${path}`)
+    assert.equal(upstream.length, 0, `${method} ${path}`)
+  }
+})
+
+test("route G-W3: encoded-slash and dot segments rejected pre-forward", async () => {
+  const slash = await call("GET", "agents/ceo%2Ftasks", "OWNER", 200, {
+    segments: ["agents", "ceo/tasks"],
+  })
+  assert.equal(slash.response.status, 404)
+  assert.equal(slash.upstream.length, 0)
+  const dot = await call("GET", "tasks/..", "OWNER", 200, {
+    segments: ["tasks", ".."],
+  })
+  assert.equal(dot.response.status, 404)
+  assert.equal(dot.upstream.length, 0)
+})
+
+test("route G-W3: cross-site / non-JSON mutations rejected, same-origin allowed", async () => {
+  const cross = await call("POST", "tasks", "OWNER", 200, {
+    headers: { origin: "https://evil.example", "sec-fetch-site": "cross-site" },
+  })
+  assert.equal(cross.response.status, 403)
+  assert.equal(cross.upstream.length, 0)
+  const form = await call("POST", "approvals/1/approve", "OWNER", 200, {
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+  })
+  assert.equal(form.response.status, 403)
+  assert.equal(form.upstream.length, 0)
+  const ok = await call("POST", "tasks", "OWNER", 200, {
+    headers: { origin: "http://workbench.test", "sec-fetch-site": "same-origin" },
+  })
+  assert.equal(ok.response.status, 200)
+  assert.equal(ok.upstream.length, 1)
+})
+
+test("route G-W3: oversize mutation body rejected 413 before upstream", async () => {
+  const { response, upstream } = await call("POST", "tasks", "OWNER", 200, {
+    body: JSON.stringify({ title: "x".repeat(300_000) }),
+  })
+  assert.equal(response.status, 413)
+  assert.equal(upstream.length, 0)
+})
+
+test("route G-W3: synchronous mutations use long timeout class", async () => {
+  for (const path of ["tasks/1/execute", "orchestrator/workflows/wf1/resume"]) {
+    const { response, upstream } = await call("POST", path, "MANAGER")
+    assert.equal(response.status, 200, path)
+    assert.equal(upstream[0]?.timeoutMs, 60_000, path)
+  }
+})
+
+test("route: hostile caller headers never reach upstream init", async () => {
+  // GPT 8275149709: only Origin/Sec-Fetch-Site/Content-Type are read
+  // pre-forward; Authorization/Cookie/X-* must not be copied upstream.
+  // The upstream stub records the exact init shape it received.
+  const hostile = {
+    authorization: "Bearer caller-secret",
+    cookie: "gg_session=caller-session; other=1",
+    "x-custom": "caller-value",
+    "x-forwarded-for": "203.0.113.9",
+  }
+  const post = await call("POST", "tasks", "OWNER", 200, {
+    headers: { ...hostile, origin: "http://workbench.test", "sec-fetch-site": "same-origin" },
+  })
+  assert.equal(post.response.status, 200)
+  assert.deepEqual(post.inits, [{ keys: ["body", "method"], headers: undefined }])
+  assert.doesNotMatch(JSON.stringify(post.inits), /caller-secret|caller-session|caller-value/)
+  const get = await call("GET", "tasks", "EMPLOYEE", 200, { headers: hostile })
+  assert.equal(get.response.status, 200)
+  assert.deepEqual(get.inits, [{ keys: ["body", "method"], headers: undefined }])
 })

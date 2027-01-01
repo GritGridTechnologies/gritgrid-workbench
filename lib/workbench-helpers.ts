@@ -37,10 +37,33 @@ export function isApprovalDecisionRequest(method: string, path: string): boolean
   return method.toUpperCase() === "POST" && APPROVAL_DECISION_PATH.test(path)
 }
 
-export type BackendTokenKind = "general" | "approver"
+export type BackendTokenKind = "general" | "approver" | "none"
 
 export function selectBackendTokenKind(method: string, path: string): BackendTokenKind {
-  return isApprovalDecisionRequest(method, path) ? "approver" : "general"
+  if (isApprovalDecisionRequest(method, path)) return "approver"
+  // Public health is deliberately unauthenticated: never attach a
+  // server credential to it, and never require one for it.
+  if (method.toUpperCase() === "GET" && path === "health") return "none"
+  return "general"
+}
+
+/**
+ * Honest health: an HTTP 200 health body that itself reports a degraded
+ * status or an unconfigured/unavailable database is NOT healthy, even
+ * though the request succeeded. Unknown-but-present healthy variants are
+ * not second-guessed; only explicit degraded markers fail this check.
+ */
+export function backendHealthIsOk(
+  health: { status?: unknown; database?: unknown } | null | undefined,
+): boolean {
+  if (!health || typeof health !== "object") return false
+  const status = typeof health.status === "string" ? health.status.trim().toLowerCase() : ""
+  const database = typeof health.database === "string" ? health.database.trim().toLowerCase() : ""
+  if (["degraded", "unhealthy", "error", "down", "unavailable"].includes(status)) return false
+  if (["not_configured", "degraded", "unavailable", "error", "disconnected"].includes(database)) {
+    return false
+  }
+  return true
 }
 
 /**
@@ -98,6 +121,7 @@ export type BackendFailureKind =
   | "forbidden"
   | "backend-auth"
   | "config"
+  | "backend-config"
   | "contract"
   | "timeout"
   | "unreachable"
@@ -123,24 +147,62 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
     return { kind: "forbidden", message: "You are not authorized for this action." }
   }
   if (status === 502 && text.includes("authentication failed")) {
+    if (text.includes("gritgrid_ai_approver_token") || text.includes("api_principal_tokens")) {
+      return {
+        kind: "backend-auth",
+        message:
+          "The backend rejected the Workbench approver credential. This is a configuration problem, not downtime — check GRITGRID_AI_APPROVER_TOKEN on the Workbench server against the workbench-approver principal in the backend API_PRINCIPAL_TOKENS (names only; never share values).",
+      }
+    }
     return {
       kind: "backend-auth",
       message:
-        "The backend rejected the Workbench service credential. This is a configuration problem, not downtime — check the server-side API token settings.",
-    }
-  }
-  if (status === 503 && text.includes("principal token configuration")) {
-    return {
-      kind: "config",
-      message:
-        "The backend principal-token configuration is invalid (API_PRINCIPAL_TOKENS on the backend). Health checks pass, but protected data fails closed until it is fixed.",
+        "The backend rejected the Workbench service credential. This is a configuration problem, not downtime — check GRITGRID_AI_API_TOKEN on the Workbench server against the backend API_AUTH_TOKEN (names only; never share values).",
     }
   }
   if (status === 503 && (text.includes("not configured") || text.includes("configuration"))) {
+    // Ported from PR #11: a 503 "configuration" detail can come from two
+    // different servers and must not be conflated (2026-12-22 production
+    // incident: every Workbench env name was present, yet the UI blamed
+    // the Workbench server while the backend rejected its own
+    // principal-token configuration). The proxy passes upstream 503
+    // payloads through unchanged, so the detail identifies the side.
+    // Env var NAMES only — values are never echoed.
+    if (text.includes("gritgrid_ai_api_url")) {
+      return {
+        kind: "config",
+        message:
+          "The Workbench server is missing a valid GRITGRID_AI_API_URL (https origin, no credentials or query string). Check the Workbench server environment, not the backend.",
+      }
+    }
+    if (text.includes("gritgrid_ai_approver_token")) {
+      return {
+        kind: "config",
+        message:
+          "Approval decisions are unavailable: GRITGRID_AI_APPROVER_TOKEN is not configured on the Workbench server. Other backend data is unaffected.",
+      }
+    }
+    if (text.includes("gritgrid_ai_api_token")) {
+      return {
+        kind: "config",
+        message:
+          "The Workbench server is missing GRITGRID_AI_API_TOKEN, so protected backend requests fail closed before forwarding. Set it on the Workbench server to match the backend API_AUTH_TOKEN (names only; never share values). Public health is unaffected.",
+      }
+    }
+    if (
+      text.includes("principal token configuration") ||
+      text.includes("api authentication is not configured")
+    ) {
+      return {
+        kind: "backend-config",
+        message:
+          "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN: malformed JSON, a token shared between principals, the approver token equal to the shared token, surrounding whitespace, or a reserved principal name). Workbench environment variables cannot fix this; the backend service configuration must be corrected and redeployed. Health checks can still pass while protected data fails closed.",
+      }
+    }
     return {
       kind: "config",
       message:
-        "The backend connection is not configured on the server. Check the server-side API URL/token settings.",
+        "A server configuration problem is blocking the backend connection. Check the Workbench GRITGRID_AI_API_URL/token settings and the backend authentication configuration.",
     }
   }
   if (status === 504 || text.includes("timed out")) {
@@ -159,4 +221,105 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
     return { kind: "server", message: "The backend encountered an error." }
   }
   return { kind: "unknown", message: "The backend could not complete that request." }
+}
+
+/**
+ * A decoded proxy path segment is safe only as a single segment: empty,
+ * dot, slash/backslash-bearing (e.g. an encoded %2F the framework has
+ * already decoded) or control-character segments are rejected before
+ * the path is re-encoded, so they can never synthesise a different
+ * upstream route such as agents/{name}/run.
+ */
+export function isSafeProxySegment(segment: string): boolean {
+  return (
+    segment.length > 0 &&
+    segment !== "." &&
+    segment !== ".." &&
+    !segment.includes("/") &&
+    !segment.includes("\\") &&
+    !/[\u0000-\u001f\u007f]/.test(segment)
+  )
+}
+
+export const PROXY_BODY_MAX_BYTES = 256 * 1024
+
+/**
+ * CSRF defence for cookie-authenticated mutations: when the browser
+ * sends Origin it must be this origin, and Sec-Fetch-Site, when
+ * present, must be same-origin (or none for browser-initiated
+ * navigations, which cannot carry a JSON body here). Absent headers
+ * (non-browser clients, tests) are not treated as proof either way;
+ * the session/role check still applies.
+ */
+export function mutationOriginAllowed(
+  requestOrigin: string,
+  originHeader: string | null,
+  secFetchSite: string | null,
+): boolean {
+  if (originHeader !== null && originHeader !== requestOrigin) return false
+  if (secFetchSite !== null && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false
+  }
+  return true
+}
+
+/** JSON mutations only; a form-encoded cross-site POST can never ride in. */
+export function mutationContentTypeAllowed(contentType: string | null): boolean {
+  if (contentType === null) return true
+  return /^application\/json(?:\s*;.*)?$/i.test(contentType.trim())
+}
+
+export const READ_UPSTREAM_TIMEOUT_MS = 25_000
+export const MUTATION_UPSTREAM_TIMEOUT_MS = 60_000
+
+/**
+ * Timeout classes (G-W3): reads get a cold-start-tolerant bound;
+ * synchronous mutations (execute/resume/decision/objective runs) get
+ * the long bound, and a timeout there is an unknown outcome, never a
+ * safe-to-retry failure.
+ */
+export function proxyUpstreamTimeoutMs(method: string, path: string): number {
+  void path
+  return method.toUpperCase() === "GET"
+    ? READ_UPSTREAM_TIMEOUT_MS
+    : MUTATION_UPSTREAM_TIMEOUT_MS
+}
+
+export function isMutationMethod(method: string): boolean {
+  return method.toUpperCase() !== "GET"
+}
+
+/** Loopback/private/link-local hostnames must not be a production backend. */
+export function isPrivateBackendHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "")
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
+  if (host === "::1" || host.startsWith("fe80:") || /^[fd][0-9a-f]{2}:/.test(host)) return true
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+  if (!v4) return false
+  const [a, b] = [Number(v4[1]), Number(v4[2])]
+  return (
+    a === 0 || a === 10 || a === 127 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  )
+}
+
+/**
+ * In production the backend base must be HTTPS on a public host; a
+ * deployed localhost/http default is a named config error, never a
+ * silent unauthenticated or plaintext forward. Local development
+ * keeps http://127.0.0.1 working.
+ */
+export function backendBaseUrlAllowedForEnv(
+  normalized: string,
+  nodeEnv: string | undefined,
+): boolean {
+  if (nodeEnv !== "production") return true
+  try {
+    const url = new URL(normalized)
+    return url.protocol === "https:" && !isPrivateBackendHostname(url.hostname)
+  } catch {
+    return false
+  }
 }

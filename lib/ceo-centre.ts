@@ -49,6 +49,45 @@ export function isAllowedAiPath(path: string): boolean {
   return ALLOWED_PATHS.some((pattern) => pattern.test(path))
 }
 
+/**
+ * Method+path allowlist (G-W3): a path being known never authorises every
+ * verb on it. The proxy must reject e.g. POST approvals, PUT tasks/{id}
+ * or DELETE health before auth/upstream, so the server-side backend
+ * credential is only ever attached to the exact contract shapes below.
+ * Techie/catalog/workflow-events shapes stay listed for contract
+ * compatibility, but their dashboard panels are gated off until the
+ * deployed backend exposes those routes (see workforce-dashboard).
+ */
+const ALLOWED_METHOD_PATHS: ReadonlyArray<readonly [readonly string[], RegExp]> = [
+  [["GET"], /^health$/],
+  [["GET"], /^agents(?:\/[^/]+)?$/],
+  [["POST"], /^agents\/ceo\/tasks$/],
+  [["GET"], /^workforce\/status$/],
+  [["GET", "POST"], /^tasks$/],
+  [["GET"], /^tasks\/[^/]+$/],
+  [["POST"], /^tasks\/[^/]+\/(?:execute|cancel)$/],
+  [["POST"], /^orchestrator\/run$/],
+  [["POST"], /^orchestrator\/techie\/run$/],
+  [["GET"], /^orchestrator\/catalog$/],
+  [["POST"], /^orchestrator\/workflows\/[^/]+\/resume$/],
+  [["GET"], /^artifacts(?:\/[^/]+)?$/],
+  [["GET"], /^providers$/],
+  [["GET", "POST"], /^memory$/],
+  [["PUT", "DELETE"], /^memory\/\d+$/],
+  [["GET"], /^approvals$/],
+  [["POST"], /^approvals\/\d+\/(?:approve|reject)$/],
+  [["GET"], /^events$/],
+  [["GET"], /^orchestrator\/workflows\/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\/events(?:\/snapshot)?$/],
+  [["GET"], /^runs$/],
+]
+
+export function isAllowedAiMethodPath(method: string, path: string): boolean {
+  const verb = method.toUpperCase()
+  return ALLOWED_METHOD_PATHS.some(
+    ([methods, pattern]) => methods.includes(verb) && pattern.test(path),
+  )
+}
+
 export type AgentAvailability = "available" | "unavailable" | "unknown"
 
 export function agentAvailability(agent: AgentSummary): AgentAvailability {

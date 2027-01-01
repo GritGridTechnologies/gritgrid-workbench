@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  backendHealthIsOk,
   canDecideApproval,
   canMutate,
   classifyBackendFailure,
@@ -32,6 +33,10 @@ test("mutation and approval-decision roles (B3: OWNER-only decisions)", () => {
 
 test("approver token is selected only for exact decision POST routes", () => {
   assert.equal(selectBackendTokenKind("POST", "approvals/12/approve"), "approver")
+  // Public health carries no credential at all.
+  assert.equal(selectBackendTokenKind("GET", "health"), "none")
+  assert.equal(selectBackendTokenKind("get", "health"), "none")
+  assert.equal(selectBackendTokenKind("GET", "health/extra"), "general")
   assert.equal(selectBackendTokenKind("POST", "approvals/12/reject"), "approver")
   const general: Array<[string, string]> = [
     ["GET", "approvals/12/approve"],
@@ -78,9 +83,41 @@ test("failure classification never labels auth/config/contract as downtime", () 
   // token. Health (public) still passes, so this must classify as a
   // distinct config failure, not downtime or token mismatch.
   const principal = classifyBackendFailure(503, "API principal token configuration is invalid")
-  assert.equal(principal.kind, "config")
+  assert.equal(principal.kind, "backend-config")
   assert.match(principal.message, /API_PRINCIPAL_TOKENS/)
-  assert.equal(classifyBackendFailure(503, "API authentication is not configured").kind, "config")
+  assert.match(principal.message, /API_AUTH_TOKEN/)
+  assert.match(principal.message, /Workbench environment variables cannot fix this/)
+  assert.equal(
+    classifyBackendFailure(503, "API authentication is not configured").kind,
+    "backend-config",
+  )
+  // PR #11 source classification: Workbench-side names blame Workbench.
+  const urlConfig = classifyBackendFailure(503, "GRITGRID_AI_API_URL is not configured or is invalid")
+  assert.equal(urlConfig.kind, "config")
+  assert.match(urlConfig.message, /GRITGRID_AI_API_URL/)
+  assert.match(urlConfig.message, /not the backend/)
+  const approverConfig = classifyBackendFailure(
+    503,
+    "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
+  )
+  assert.equal(approverConfig.kind, "config")
+  assert.match(approverConfig.message, /GRITGRID_AI_APPROVER_TOKEN/)
+  const generalConfig = classifyBackendFailure(
+    503,
+    "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable",
+  )
+  assert.equal(generalConfig.kind, "config")
+  assert.match(generalConfig.message, /GRITGRID_AI_API_TOKEN/)
+  assert.match(generalConfig.message, /API_AUTH_TOKEN/)
+  // Approval-decision upstream 403 diagnostic (proxy 502) classifies as
+  // backend-auth naming both sides, never downtime/session.
+  const decisionAuth = classifyBackendFailure(
+    502,
+    "AI backend authentication failed for approval decision (upstream 403); check GRITGRID_AI_APPROVER_TOKEN matches the workbench-approver principal in backend API_PRINCIPAL_TOKENS",
+  )
+  assert.equal(decisionAuth.kind, "backend-auth")
+  assert.match(decisionAuth.message, /GRITGRID_AI_APPROVER_TOKEN/)
+  assert.match(decisionAuth.message, /API_PRINCIPAL_TOKENS/)
   assert.equal(classifyBackendFailure(404).kind, "contract")
   assert.equal(classifyBackendFailure(504).kind, "timeout")
   assert.equal(classifyBackendFailure(502, "AI Workforce backend is unavailable").kind, "unreachable")
@@ -160,10 +197,9 @@ test("B3 proxy route: OWNER-only decision guard runs before upstream, query reje
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
   assert.match(route, /proxyAuthRoles\(request\.method, path\)/)
   assert.match(route, /await requireRole\(authRoles\)/)
-  // No generic GET rejection; the only method!=="GET" guard is the exact
-  // read-only orchestrator catalog path (405 before auth/upstream).
-  assert.match(route, /path === "orchestrator\/catalog" && request\.method !== "GET"/)
-  assert.equal(route.match(/request\.method !== "GET"/g)?.length, 1)
+  // Method+path allowlist rejects non-contract verbs before auth/upstream.
+  assert.match(route, /isAllowedAiMethodPath\(request\.method, path\)/)
+  assert.ok(route.indexOf("isAllowedAiMethodPath") < route.indexOf("await requireRole"))
   assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
   assert.match(route, /decision && request\.nextUrl\.search/)
   assert.match(route, /selectBackendTokenKind\(request\.method, path\)/)
@@ -190,4 +226,138 @@ test("P1: auth guard runs before upstream proxying in route source", () => {
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
   assert.ok(route.indexOf("proxyAuthRoles") < route.indexOf("proxyAiRequest("))
   assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
+})
+
+test("health honesty: degraded body / unconfigured database is not ok", () => {
+  assert.equal(backendHealthIsOk({ status: "ok", database: "configured" }), true)
+  assert.equal(backendHealthIsOk({ status: "degraded", database: "configured" }), false)
+  assert.equal(backendHealthIsOk({ status: "ok", database: "not_configured" }), false)
+  assert.equal(backendHealthIsOk({ status: " Degraded ", database: "ok" }), false)
+  assert.equal(backendHealthIsOk({ status: "ok", database: "unavailable" }), false)
+  assert.equal(backendHealthIsOk(null), false)
+  assert.equal(backendHealthIsOk(undefined), false)
+  const dashboard = readFileSync(
+    new URL("../components/workbench/workforce-dashboard.tsx", import.meta.url),
+    "utf8",
+  )
+  assert.match(dashboard, /backendHealthIsOk\(healthResult\.value\)/)
+  assert.doesNotMatch(dashboard, /setHealthOk\(healthResult\.status === "fulfilled"\)/)
+})
+
+test("proxy: missing general token fails closed in production, before forwarding", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "http://127.0.0.1:9"
+  delete process.env.GRITGRID_AI_API_TOKEN
+  Object.assign(process.env, { NODE_ENV: "production" })
+  let fetchCalls = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => { fetchCalls += 1; return new Response("{}") }) as typeof fetch
+  try {
+    await assert.rejects(
+      proxyAiRequest("/tasks", {}, "general"),
+      (error: unknown) => error instanceof BackendConfigError
+        && /GRITGRID_AI_API_TOKEN/.test(String((error as Error).message)),
+    )
+    assert.equal(fetchCalls, 0)
+    // Whitespace-only is also missing.
+    process.env.GRITGRID_AI_API_TOKEN = "   "
+    await assert.rejects(proxyAiRequest("/tasks", {}, "general"), BackendConfigError)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("proxy: tokenless local dev and public health (none) still forward, no credential attached", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "http://127.0.0.1:9"
+  delete process.env.GRITGRID_AI_API_TOKEN
+  const seen: Array<string | null> = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    seen.push(new Headers(init?.headers).get("Authorization"))
+    return new Response("{}", { status: 200 })
+  }) as typeof fetch
+  try {
+    Object.assign(process.env, { NODE_ENV: "development" })
+    await proxyAiRequest("/tasks", {}, "general")
+    // Health is exempt even in production, and never carries a token
+    // even when one is configured.
+    Object.assign(process.env, { NODE_ENV: "production" })
+    process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+    process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+    await proxyAiRequest("/health", {}, selectBackendTokenKind("GET", "health"))
+    assert.deepEqual(seen, [null, null])
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+import { isAllowedAiMethodPath } from "../lib/ceo-centre.ts"
+import {
+  backendBaseUrlAllowedForEnv,
+  isSafeProxySegment,
+  mutationContentTypeAllowed,
+  mutationOriginAllowed,
+  proxyUpstreamTimeoutMs,
+} from "../lib/workbench-helpers.ts"
+
+test("G-W3 method+path allowlist: known path never authorises every verb", () => {
+  const allowed: Array<[string, string]> = [
+    ["GET", "health"], ["GET", "agents"], ["GET", "agents/ceo"],
+    ["POST", "agents/ceo/tasks"], ["GET", "workforce/status"],
+    ["GET", "tasks"], ["POST", "tasks"], ["GET", "tasks/1"],
+    ["POST", "tasks/1/execute"], ["POST", "tasks/1/cancel"],
+    ["POST", "orchestrator/run"], ["GET", "artifacts"], ["GET", "providers"],
+    ["GET", "memory"], ["POST", "memory"], ["PUT", "memory/1"],
+    ["DELETE", "memory/1"], ["GET", "approvals"],
+    ["POST", "approvals/1/approve"], ["GET", "events"], ["GET", "runs"],
+  ]
+  for (const [m, path] of allowed) assert.equal(isAllowedAiMethodPath(m, path), true, `${m} ${path}`)
+  const denied: Array<[string, string]> = [
+    ["POST", "health"], ["DELETE", "health"], ["POST", "approvals"],
+    ["PUT", "tasks/1"], ["DELETE", "tasks/1"], ["GET", "tasks/1/execute"],
+    ["GET", "orchestrator/run"], ["PUT", "memory"], ["POST", "memory/1"],
+    ["GET", "approvals/1/approve"], ["POST", "providers"], ["POST", "events"],
+    ["DELETE", "agents/ceo"], ["PUT", "workforce/status"],
+  ]
+  for (const [m, path] of denied) assert.equal(isAllowedAiMethodPath(m, path), false, `${m} ${path}`)
+})
+
+test("G-W3 segment safety, CSRF origin/content-type, timeout classes", () => {
+  for (const ok of ["tasks", "GG-123", "a.b", "ceo"]) assert.equal(isSafeProxySegment(ok), true, ok)
+  for (const bad of ["", ".", "..", "ceo/tasks", "a\\b", "a\nb"]) {
+    assert.equal(isSafeProxySegment(bad), false, JSON.stringify(bad))
+  }
+  assert.equal(mutationOriginAllowed("https://workbench.example", "https://workbench.example", "same-origin"), true)
+  assert.equal(mutationOriginAllowed("https://workbench.example", "https://evil.example", "cross-site"), false)
+  assert.equal(mutationOriginAllowed("https://workbench.example", null, "same-site"), false)
+  assert.equal(mutationOriginAllowed("https://workbench.example", null, null), true)
+  assert.equal(mutationContentTypeAllowed("application/json; charset=utf-8"), true)
+  assert.equal(mutationContentTypeAllowed("application/x-www-form-urlencoded"), false)
+  assert.equal(mutationContentTypeAllowed(null), true)
+  assert.equal(proxyUpstreamTimeoutMs("GET", "tasks"), 25_000)
+  assert.equal(proxyUpstreamTimeoutMs("POST", "tasks/1/execute"), 60_000)
+  assert.equal(proxyUpstreamTimeoutMs("POST", "approvals/1/approve"), 60_000)
+})
+
+test("G-W3 production backend URL must be https public; local dev unaffected", () => {
+  assert.equal(backendBaseUrlAllowedForEnv("https://gritgrid-ai.onrender.com", "production"), true)
+  assert.equal(backendBaseUrlAllowedForEnv("http://127.0.0.1:8000", "production"), false)
+  assert.equal(backendBaseUrlAllowedForEnv("https://localhost", "production"), false)
+  assert.equal(backendBaseUrlAllowedForEnv("https://192.168.1.5", "production"), false)
+  assert.equal(backendBaseUrlAllowedForEnv("http://127.0.0.1:8000", "development"), true)
+})
+
+test("panel gating: Techie/LiveMap panels not mounted against absent routes", () => {
+  const dashboard = readFileSync(
+    new URL("../components/workbench/workforce-dashboard.tsx", import.meta.url),
+    "utf8",
+  )
+  assert.doesNotMatch(dashboard, /<TechieSubmitPanel/)
+  assert.doesNotMatch(dashboard, /<LiveWorkforceMap/)
+  assert.match(dashboard, /Not available on the deployed backend yet/)
+  assert.match(dashboard, /does not submit to or poll endpoints/)
 })

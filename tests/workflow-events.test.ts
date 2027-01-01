@@ -156,12 +156,25 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
   // Ordinary reads unchanged.
   assert.deepEqual(proxyAuthRoles("GET", "tasks"), ["OWNER", "MANAGER", "EMPLOYEE"])
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
-  assert.match(route, /Workflow events are read-only/)
-  assert.ok(route.indexOf("Workflow events are read-only") < route.indexOf("await requireRole"))
+  // Method+path allowlist: workflow events are GET-only, rejected
+  // before auth/upstream like every other non-contract verb.
+  assert.match(route, /isAllowedAiMethodPath\(request\.method, path\)/)
+  assert.ok(route.indexOf("isAllowedAiMethodPath") < route.indexOf("await requireRole"))
   // OWNER session check precedes the upstream call, and no user-supplied
   // auth headers are forwarded (route passes only method/body upstream).
   assert.ok(route.indexOf("await requireRole") < route.indexOf("proxyAiRequest("))
-  assert.doesNotMatch(route, /request\.headers/)
+  // Header trust boundary (GPT 8275149709): the route may read ONLY
+  // Origin / Sec-Fetch-Site / Content-Type, for pre-forward CSRF and
+  // JSON checks. No other caller header is read, and the upstream
+  // init carries only method/body (server credential is attached by
+  // proxyAiRequest itself) — caller Authorization/Cookie/X-* headers
+  // are never copied upstream (route-level proof in
+  // tests/ai-proxy-route.test.ts hostile-header regression).
+  const headerReads = [...route.matchAll(/request\.headers\.get\("([^"]+)"\)/g)]
+    .map((m) => m[1]).sort()
+  assert.deepEqual(headerReads, ["content-type", "origin", "sec-fetch-site"])
+  assert.doesNotMatch(route, /request\.headers(?!\.get\("(?:origin|sec-fetch-site|content-type)"\))/)
+  assert.match(route, /\{ method: request\.method, body: body \|\| undefined \}/)
   // Contract references cite #66 repository playback, never stale #65,
   // and state it is not a live API.
   for (const rel of ["../lib/workflow-events-client.ts", "../lib/ceo-centre.ts",

@@ -92,7 +92,10 @@ test("public pages stay reachable signed out and signed in", () => {
 test("matcher gates dotted segments and api-prefixed pages, skips static/api", () => {
   // Dotted dynamic segments and api* page prefixes must run the gate:
   // an earlier `.*\..*` / `(?!api)` matcher let them render signed out.
-  for (const path of ["/", "/dashboard", "/tasks/a.b", "/tasks/TASK-1.2", "/apiary", "/apis", "/login-help"]) {
+  for (const path of ["/", "/dashboard", "/tasks/a.b", "/tasks/TASK-1.2", "/apiary", "/apis", "/login-help",
+    // Static-suffix lookalikes must not skip the gate (Buchiki/Astra).
+    "/tasks/a.png", "/dashboard.json", "/tasks/report.pdf", "/approvals/list.txt",
+    "/ceo/data.xml", "/nested/logo.svg", "/tasks/styles.css"]) {
     assert.equal(authGateMatcherMatches(path), true, path)
   }
   for (const path of [
@@ -134,6 +137,11 @@ test("session cookie is sent only to the configured origin", () => {
   assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "not a url"), false)
   assert.equal(isTrustedRequestOrigin("http://localhost:3000", undefined), true)
   assert.equal(isTrustedRequestOrigin("http://localhost:3000", ""), true)
+  // Production with missing/empty WORKBENCH_BASE_URL fails closed.
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", undefined, "production"), false)
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "", "production"), false)
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "  ", "production"), false)
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "https://workbench.gritgrid.in", "production"), true)
 })
 
 test("session verification: success, failure, malformed, hang all fail closed", async () => {
@@ -144,23 +152,26 @@ test("session verification: success, failure, malformed, hang all fail closed", 
   }
   let seenUrl = ""
   let seenCookie = ""
+  let seenRedirect = ""
   const ok = await verifySessionCookie({
     ...base,
     fetchFn: async (url, init) => {
       seenUrl = url
       seenCookie = init.headers.cookie
-      return { ok: true, json: async () => ({ user: { id: "u1" } }) }
+      seenRedirect = init.redirect
+      return { ok: true, status: 200, json: async () => ({ user: { id: "u1" } }) }
     },
   })
   assert.equal(ok, true)
   assert.equal(seenUrl, "https://workbench.gritgrid.in/api/auth/session")
   assert.equal(seenCookie, "gg_session=tok123")
+  assert.equal(seenRedirect, "error")
 
   for (const fetchFn of [
-    async () => ({ ok: false, json: async () => ({ user: { id: "u1" } }) }),
-    async () => ({ ok: true, json: async () => ({ user: null }) }),
-    async () => ({ ok: true, json: async () => ({ user: "u1" }) }),
-    async () => ({ ok: true, json: async () => { throw new Error("bad json") } }),
+    async () => ({ ok: false, status: 401, json: async () => ({ user: { id: "u1" } }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ user: null }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ user: "u1" }) }),
+    async () => ({ ok: true, status: 200, json: async () => { throw new Error("bad json") } }),
     async () => { throw new Error("network down") },
   ]) {
     assert.equal(await verifySessionCookie({ ...base, fetchFn }), false)
@@ -184,9 +195,46 @@ test("session verification: success, failure, malformed, hang all fail closed", 
     requestOrigin: "https://evil.example",
     fetchFn: async () => {
       called = true
-      return { ok: true, json: async () => ({ user: { id: "u1" } }) }
+      return { ok: true, status: 200, json: async () => ({ user: { id: "u1" } }) }
     },
   })
   assert.equal(spoofed, false)
+  assert.equal(called, false)
+})
+
+test("session verification: strict user.id, exact 200, prod base-url fail-closed", async () => {
+  const base = {
+    requestOrigin: "https://workbench.gritgrid.in",
+    configuredBaseUrl: "https://workbench.gritgrid.in",
+    sessionCookieValue: "tok123",
+  }
+  const payloads: unknown[] = [
+    { user: [] }, { user: {} }, { user: { id: "" } }, { user: { id: "  " } },
+    { user: { id: 123 } }, { user: { id: null } }, { user: { name: "x" } },
+    null, [], "u1",
+  ]
+  for (const payload of payloads) {
+    assert.equal(await verifySessionCookie({
+      ...base,
+      fetchFn: async () => ({ ok: true, status: 200, json: async () => payload }),
+    }), false, JSON.stringify(payload))
+  }
+  for (const status of [201, 204, 301, 302, 401, 500]) {
+    assert.equal(await verifySessionCookie({
+      ...base,
+      fetchFn: async () => ({ ok: status < 300, status, json: async () => ({ user: { id: "u1" } }) }),
+    }), false, String(status))
+  }
+  let called = false
+  assert.equal(await verifySessionCookie({
+    requestOrigin: "https://workbench.gritgrid.in",
+    configuredBaseUrl: undefined,
+    nodeEnv: "production",
+    sessionCookieValue: "tok123",
+    fetchFn: async () => {
+      called = true
+      return { ok: true, status: 200, json: async () => ({ user: { id: "u1" } }) }
+    },
+  }), false)
   assert.equal(called, false)
 })
