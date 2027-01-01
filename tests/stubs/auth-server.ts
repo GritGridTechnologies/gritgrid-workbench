@@ -61,9 +61,19 @@ export async function decidePendingUser(userId: string, action: "approve" | "rej
 export async function promoteUserToOwner(
   actor: { id: string; role: string },
   userId: string,
+  stepUpPassword?: unknown,
 ) {
   const state = routeTestState()
   state.promotionCalls ??= []
-  state.promotionCalls.push({ actorId: actor.id, actorRole: actor.role, userId })
-  return { status: "Active", role: "OWNER", promoted: true, alreadyOwner: false, emailSent: true }
+  state.promotionCalls.push({
+    actorId: actor.id, actorRole: actor.role, userId,
+    stepUp: typeof stepUpPassword === "string" && stepUpPassword.length > 0,
+  })
+  return { requestId: "REQ-test", kind: "promote", status: "pending", notBefore: null, expiresAt: null, emailRecipients: 2, emailsSent: 2 }
 }
+export async function executeOwnerPromotion() { return { promoted: true, role: "OWNER" } }
+export async function initiateOwnerDemotion() { return { status: "pending", kind: "demote" } }
+export async function executeOwnerDemotion() { return { demoted: true, role: "MANAGER" } }
+export async function countersignOwnerChange() { return { status: "countersigned" } }
+export async function rejectOwnerChange() { return { status: "rejected" } }
+export async function listOwnerGovernance() { return { requests: [], audit: [] } }

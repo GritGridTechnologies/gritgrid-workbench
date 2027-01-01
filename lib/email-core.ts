@@ -21,6 +21,7 @@ export type EmailKind =
   | "login-notification"
   | "password-reset"
   | "signup-otp"
+  | "owner-change"
 
 export type EmailResult = { sent: boolean; reason?: string }
 

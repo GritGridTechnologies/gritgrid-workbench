@@ -1,6 +1,6 @@
 {
-  "version": 3,
-  "migration": "0003_signup_email_verification",
+  "version": 4,
+  "migration": "0004_owner_promotion_audit",
   "migrations": [
     {
       "version": 1,
@@ -13,6 +13,10 @@
     {
       "version": 3,
       "name": "0003_signup_email_verification"
+    },
+    {
+      "version": 4,
+      "name": "0004_owner_promotion_audit"
     }
   ],
   "requiredTables": [
@@ -22,7 +26,9 @@
     "workbench_password_resets",
     "workbench_approval_tokens",
     "workbench_login_otps",
-    "workbench_rate_limits"
+    "workbench_rate_limits",
+    "workbench_owner_change_requests",
+    "workbench_owner_audit"
   ],
   "requiredColumns": {
     "workbench_users": [
@@ -58,6 +64,24 @@
       "key_hash",
       "window_start",
       "count"
+    ],
+    "workbench_owner_change_requests": [
+      "id",
+      "kind",
+      "initiator_id",
+      "target_id",
+      "countersigner_id",
+      "status",
+      "not_before",
+      "expires_at"
+    ],
+    "workbench_owner_audit": [
+      "id",
+      "request_id",
+      "actor_id",
+      "target_id",
+      "action",
+      "created_at"
     ]
   }
 }

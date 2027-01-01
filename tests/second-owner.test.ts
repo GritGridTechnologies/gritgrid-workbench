@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { register } from "node:module"
 import test from "node:test"
 import {
-  OWNER_PROMOTION_SQL, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
+  OWNER_PROMOTION_SQL, OWNER_CHANGE_INITIATE_SQL, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
   FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_MINT_SQL, DECISION_APPLY_SQL,
   ownerPromotionDecision,
@@ -31,13 +31,14 @@ const target = (over: Partial<{ id: string; role: string; status: string; mustCh
   ...over,
 })
 
-test("promotion decision: pending and active non-owner are promotable", () => {
+test("promotion decision: active non-owner promotable; pending is active-account-first denied", () => {
   assert.deepEqual(ownerPromotionDecision(OWNER, target()), {
-    kind: "promote", fromRole: "EMPLOYEE", fromStatus: "Pending",
+    kind: "denied", reason: "target-ineligible",
   })
   assert.equal(ownerPromotionDecision(OWNER, target({ status: "Active", role: "MANAGER" })).kind, "promote")
   assert.equal(ownerPromotionDecision(OWNER, target({ status: "Active" })).kind, "promote")
-  assert.equal(ownerPromotionDecision(OWNER, target({ role: "OWNER" })).kind, "promote")
+  assert.equal(ownerPromotionDecision(OWNER, target({ role: "OWNER", status: "Active" })).kind, "already-owner")
+  assert.deepEqual(ownerPromotionDecision(OWNER, target({ status: "Active" }), 2), { kind: "denied", reason: "owner-cap-reached" })
 })
 
 test("promotion decision: already-owner is idempotent, ineligible states fail closed", () => {
@@ -93,6 +94,7 @@ async function promotionDb() {
   await db.exec(read("db/migrations/0001_auth_schema.sql"))
   await db.exec(read("db/migrations/0002_password_reset_purpose.sql"))
   await db.exec(read("db/migrations/0003_signup_email_verification.sql"))
+  await db.exec(read("db/migrations/0004_owner_promotion_audit.sql"))
   const seed = async (id: string, role: string, status: string, mustChange = false) => {
     await db.query(
       "INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password) VALUES ($1,$2,$3,'x',$4,$5,$6)",
@@ -103,8 +105,21 @@ async function promotionDb() {
   return { db, seed }
 }
 
+let reqSeq = 0
+/** Two-phase Option C promotion: initiate, backdate cooling-off in
+ *  the disposable DB (time travel is test-only), execute. A denied
+ *  initiation synthesises the execute-row shape with promoted=false. */
 async function promote(db: any, actorId: string, targetId: string): Promise<OwnerPromotionRow> {
-  const result = await db.query(OWNER_PROMOTION_SQL, [actorId, targetId])
+  reqSeq += 1
+  const reqId = `REQ-${reqSeq}`
+  const init = (await db.query(OWNER_CHANGE_INITIATE_SQL,
+    [reqId, `AUD-i${reqSeq}`, actorId, targetId, "promote"])).rows[0] as any
+  if (!init.initiated) {
+    return { ...init, promoted: false, revoked_sessions: 0,
+      invalidated_approval_tokens: 0, consumed_otps: 0, invalidated_resets: 0 }
+  }
+  await db.query("UPDATE workbench_owner_change_requests SET not_before = NOW() - interval '1 minute' WHERE id = $1", [reqId])
+  const result = await db.query(OWNER_PROMOTION_SQL, [actorId, targetId, reqId, `AUD-e${reqSeq}`])
   return result.rows[0] as OwnerPromotionRow
 }
 
@@ -113,7 +128,7 @@ async function userState(db: any, id: string) {
   return result.rows[0] as { role: string; status: string; must_change_password: boolean }
 }
 
-test("SQL: pending account becomes Active OWNER atomically, stale tokens/sessions revoked", async () => {
+test("SQL: pending denied (active-first); approved Active account becomes OWNER, stale artefacts revoked; cap blocks third", async () => {
   const { db, seed } = await promotionDb()
   try {
     await seed("USR-pending", "EMPLOYEE", "Pending")
@@ -123,6 +138,9 @@ test("SQL: pending account becomes Active OWNER atomically, stale tokens/session
     await db.query("INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES ('O1','USR-pending','ch1','code1','LOGIN', NOW() + interval '10 minutes')")
     await db.query("INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R1','USR-pending','rh1','FORGOT_PASSWORD', NOW() + interval '15 minutes')")
 
+    const denied = await promote(db, "USR-owner1", "USR-pending")
+    assert.equal(denied.promoted, false)
+    await db.query("UPDATE workbench_users SET status = 'Active' WHERE id = 'USR-pending'")
     const row = await promote(db, "USR-owner1", "USR-pending")
     assert.equal(row.promoted, true)
     assert.equal(ownerPromotionOutcome("USR-owner1", row).kind, "promote")
@@ -138,11 +156,13 @@ test("SQL: pending account becomes Active OWNER atomically, stale tokens/session
     // Two owners coexist: no constraint blocks a second OWNER row.
     const owners = await db.query("SELECT COUNT(*)::int AS n FROM workbench_users WHERE role = 'OWNER' AND status = 'Active'")
     assert.equal((owners.rows[0] as any).n, 2)
-    // The second owner can promote a third: authority is the role, not identity.
+    // Cap 2: the promoted (equal) owner cannot chain-mint a third.
     await seed("USR-third", "MANAGER", "Active")
     const bySecond = await promote(db, "USR-pending", "USR-third")
-    assert.equal(bySecond.promoted, true)
-    assert.equal((await userState(db, "USR-third")).role, "OWNER")
+    assert.equal(bySecond.promoted, false)
+    assert.deepEqual(ownerPromotionOutcome("USR-pending", bySecond),
+      { kind: "denied", reason: "owner-cap-reached" })
+    assert.equal((await userState(db, "USR-third")).role, "MANAGER")
   } finally {
     await db.close()
   }
@@ -260,14 +280,14 @@ test("route: promote-owner requires an OWNER session; non-owners never reach pro
   }
   state.sessionRole = "OWNER"
   state.promotionCalls = []
-  const ok = await route.POST(post({ userId: "USR-pending", action: "promote-owner" }))
+  const ok = await route.POST(post({ userId: "USR-pending", action: "promote-owner", stepUpPassword: "step-up-secret" }))
   assert.equal(ok.status, 200)
   assert.deepEqual(state.promotionCalls, [
-    { actorId: "USR-test", actorRole: "OWNER", userId: "USR-pending" },
+    { actorId: "USR-test", actorRole: "OWNER", userId: "USR-pending", stepUp: true },
   ])
   const payload = await ok.json()
-  assert.equal(payload.role, "OWNER")
-  assert.equal(payload.promoted, true)
+  assert.equal(payload.status, "pending")
+  assert.equal(payload.kind, "promote")
 })
 
 test("route: body role/status claims are ignored; approve never promotes", async () => {
@@ -328,7 +348,7 @@ test("Q1: promotion-first aborts stale-role session issue and reset completion",
 // Behavioural, exact production SQL against PGlite: promotion-first
 // stale snapshots must mint/invalidate/delete nothing, fresh
 // post-promotion artefacts must survive, and current-snapshot
-// controls must still succeed. Q2 remains disposition-only.
+// controls must still succeed.
 
 const future = () => new Date(Date.now() + 3600_000)
 
@@ -338,10 +358,10 @@ test("Q1c/Q1e: stale login-OTP mint after promotion mints nothing, fresh OTP pre
     await seed("USR-a", "EMPLOYEE", "Active")
     await promote(db, "USR-owner1", "USR-a")
     const fresh = await db.query(LOGIN_OTP_MINT_SQL,
-      ["O-fresh", "USR-a", "ch-f", "code-f", future(), "OWNER"])
+      ["O-fresh", "USR-a", "ch-f", "code-f", future(), "OWNER", "x"])
     assert.equal(fresh.rows.length, 1)
     const stale = await db.query(LOGIN_OTP_MINT_SQL,
-      ["O-stale", "USR-a", "ch-s", "code-s", future(), "EMPLOYEE"])
+      ["O-stale", "USR-a", "ch-s", "code-s", future(), "EMPLOYEE", "x"])
     assert.equal(stale.rows.length, 0)
     const rows = await db.query(
       "SELECT id, consumed_at FROM workbench_login_otps WHERE user_id = 'USR-a'")
@@ -355,9 +375,9 @@ test("Q1c/Q1e: stale forgot-reset mint after promotion mints nothing, fresh rese
     await seed("USR-b", "EMPLOYEE", "Active")
     await promote(db, "USR-owner1", "USR-b")
     assert.equal((await db.query(FORGOT_RESET_MINT_SQL,
-      ["R-fresh", "USR-b", "rh-f", future(), "OWNER"])).rows.length, 1)
+      ["R-fresh", "USR-b", "rh-f", future(), "OWNER", "x"])).rows.length, 1)
     assert.equal((await db.query(FORGOT_RESET_MINT_SQL,
-      ["R-stale", "USR-b", "rh-s", future(), "EMPLOYEE"])).rows.length, 0)
+      ["R-stale", "USR-b", "rh-s", future(), "EMPLOYEE", "x"])).rows.length, 0)
     const rows = await db.query(
       "SELECT id, used_at FROM workbench_password_resets WHERE user_id = 'USR-b'")
     assert.deepEqual(rows.rows.map((r: any) => [r.id, r.used_at]), [["R-fresh", null]])
@@ -381,12 +401,13 @@ test("Q1c: forced-reset mint requires snapshot role+must-change; signup mint req
   } finally { await db.close() }
 })
 
-test("Q1d: approval-token mint after Pending->OWNER promotion mints nothing", async () => {
+test("Q1d: approval-token mint after approval+promotion mints nothing", async () => {
   const { db, seed } = await promotionDb()
   try {
     await seed("USR-f", "EMPLOYEE", "Pending")
     assert.equal((await db.query(APPROVAL_TOKEN_MINT_SQL,
       ["N-ctl", "USR-f", "approve", future()])).rows.length, 1)
+    await db.query(DECISION_APPLY_SQL, ["USR-f", "Active"])
     await promote(db, "USR-owner1", "USR-f")
     assert.equal((await db.query(APPROVAL_TOKEN_MINT_SQL,
       ["N-stale", "USR-f", "approve", future()])).rows.length, 0)
@@ -400,6 +421,7 @@ test("Q1e: stale decision after promotion invalidates no fresh approval token", 
   const { db, seed } = await promotionDb()
   try {
     await seed("USR-g", "EMPLOYEE", "Pending")
+    await db.query(DECISION_APPLY_SQL, ["USR-g", "Active"])
     await promote(db, "USR-owner1", "USR-g")
     await db.query("INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES ('N-fresh', 'USR-g', 'approve', NOW() + interval '1 day')")
     assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-g", "Active"])).rows.length, 0)

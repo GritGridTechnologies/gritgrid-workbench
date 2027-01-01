@@ -12,6 +12,9 @@ import {
   OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
   validateNewPassword, forgotPasswordEligible, type AccountStatus,
   type PasswordResetPurpose, OWNER_PROMOTION_SQL, ownerPromotionOutcome,
+  OWNER_CHANGE_INITIATE_SQL, OWNER_CHANGE_COUNTERSIGN_SQL,
+  OWNER_CHANGE_REJECT_SQL, OWNER_DEMOTION_SQL, OWNER_AUDIT_QUERY_SQL,
+  type OwnerChangeInitiateRow,
   type OwnerPromotionRow, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
   FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_MINT_SQL, DECISION_APPLY_SQL,
@@ -190,7 +193,7 @@ export async function beginLogin(email: string, password: string) {
   // statement keyed on the snapshot role. If a promotion committed
   // after the password check, this mints and invalidates nothing.
   const minted = (await sql.query(LOGIN_OTP_MINT_SQL,
-    [challengeId, row.id, hashToken(challenge), hashOtp(challengeId, code, secret), expiresAt, row.role])) as unknown[]
+    [challengeId, row.id, hashToken(challenge), hashOtp(challengeId, code, secret), expiresAt, row.role, row.password_hash])) as unknown[]
   if (minted.length === 0) throw new Error("Invalid email or password")
   const msg = emailMessages.otp(code)
   const result = await sendEmail("otp", row.email, msg.subject, msg.text)
@@ -492,81 +495,188 @@ export async function listOwners() {
 }
 
 /**
- * Promote an account to OWNER (second-owner path). The actor must be
- * the session user resolved by requireRole(["OWNER"]) at the route;
- * the SQL additionally re-verifies the actor row (Active OWNER, not in
- * forced password change) in the same statement as the transition, so
- * authority never rests on the in-process object alone. There is no
- * email-token, temporary-password or self-service path to OWNER:
- * decideByToken/applyDecision only flip Pending -> Active/Rejected and
- * never touch role.
+ * Option C equal-owner governance. Either Active OWNER may initiate
+ * under identical rules (parity); every action requires step-up
+ * password re-authentication by the acting owner, verified against
+ * the DB row, and the SQL statements in lib/auth-flow.ts re-verify
+ * actor/target/cap/cooling-off/countersign atomically with the
+ * durable audit insert. No email-token, temporary-password or
+ * self-service path to OWNER exists.
  *
- * One atomic statement (OWNER_PROMOTION_SQL in lib/auth-flow.ts):
- * Pending -> Active+OWNER, or Active MANAGER/EMPLOYEE -> OWNER, with
- * the target's sessions revoked and outstanding approval/OTP/reset
- * tokens invalidated in the same commit (see auth-flow for the
- * session/audit decisions). Already-OWNER is an idempotent no-op that
- * revokes nothing. Rejected/Disabled/Unverified/must-change targets
- * and non-owner actors fail closed with no state change.
- *
- * ownerEmail() stays singular (WORKBENCH_OWNER_EMAIL): sign-up
- * approval-request mail still goes only to that mailbox. Notifying
- * every owner would mean minting per-recipient single-use approval
- * tokens for each owner row — a separate security-reviewed slice, not
- * folded in here; the second owner decides from the pending queue.
+ * Promotion is two-phase: promoteUserToOwner INITIATES (24h
+ * cooling-off, bootstrap has no second owner to countersign --
+ * step-up + cooling-off + notify-both + veto substitute, for GPT
+ * ratification), executeOwnerPromotion executes after cooling-off
+ * with fresh step-up. Demotion: initiateOwnerDemotion ->
+ * countersignOwnerChange (other owner) -> executeOwnerDemotion.
+ * Any owner may rejectOwnerChange (cancel/veto) during cooling-off.
  */
-export async function promoteUserToOwner(actor: AuthUser, userId: string) {
+async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown) {
   if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
     throw new AuthError("You are not authorized for this action", 403)
-  if (typeof userId !== "string" || !userId.trim() || userId.length > 200)
+  if (typeof stepUpPassword !== "string" || !stepUpPassword || stepUpPassword.length > 200)
+    throw new AuthError("Step-up authentication required", 403)
+  const sql = database()
+  const rows = (await sql`SELECT password_hash FROM workbench_users WHERE id = ${actor.id} AND role = 'OWNER' AND status = 'Active' AND must_change_password = FALSE LIMIT 1`) as Array<{ password_hash: string }>
+  const ok = await bcrypt.compare(stepUpPassword, rows[0]?.password_hash ?? DUMMY_PASSWORD_HASH)
+  if (!rows[0] || !ok) throw new AuthError("Step-up authentication required", 403)
+}
+
+function validId(v: unknown): v is string {
+  return typeof v === "string" && v.trim().length > 0 && v.length <= 200
+}
+
+/** Email every Active OWNER plus the target (deduplicated). Mail
+ *  failure is reported, never faked, and never rolls back a
+ *  committed transition (M5). No token/secret in these messages. */
+async function notifyOwnersAndTarget(targetEmail: string | null, subject: string, text: string) {
+  const sql = database()
+  const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC LIMIT 10`) as Array<{ email: string }>
+  const recipients = [...new Set([...owners.map((o) => o.email), ...(targetEmail ? [targetEmail] : [])])]
+  let sent = 0
+  for (const to of recipients) {
+    const result = await sendEmail("owner-change", to, subject, text)
+    if (result.sent) sent += 1
+  }
+  return { recipients: recipients.length, sent }
+}
+
+async function initiateOwnerChange(
+  actor: AuthUser, userId: string, kind: "promote" | "demote", stepUpPassword: unknown,
+) {
+  if (!validId(userId)) throw new Error("This owner change cannot be initiated.")
+  await verifyAuthSchema()
+  await verifyStepUp(actor, stepUpPassword)
+  const sql = database()
+  const requestId = randomUUID()
+  const rows = (await sql.query(OWNER_CHANGE_INITIATE_SQL,
+    [requestId, randomUUID(), actor.id, userId, kind])) as OwnerChangeInitiateRow[]
+  const row = rows[0]
+  if (!row || !row.initiated) {
+    if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
+    throw new Error("This owner change cannot be initiated.")
+  }
+  const verb = kind === "promote" ? "promotion to owner" : "demotion from owner"
+  const mail = await notifyOwnersAndTarget(
+    row.target_email,
+    `Workbench owner ${verb} initiated`,
+    `An owner initiated a ${verb} for ${sanitizeDisplayName(row.target_name ?? "")}. ` +
+      `It cannot take effect for 24 hours${kind === "demote" ? " and requires the other owner to countersign" : ""}. ` +
+      `Any owner may reject it during the cooling-off period. If you did not expect this, sign in and reject it immediately.`,
+  )
+  return {
+    requestId, kind, status: "pending" as const,
+    notBefore: row.not_before ? new Date(row.not_before).toISOString() : null,
+    expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+    emailRecipients: mail.recipients, emailsSent: mail.sent,
+  }
+}
+
+/** Initiate promotion (phase 1). Execution is a separate guarded call. */
+export async function promoteUserToOwner(actor: AuthUser, userId: string, stepUpPassword?: unknown) {
+  return initiateOwnerChange(actor, userId, "promote", stepUpPassword)
+}
+
+export async function initiateOwnerDemotion(actor: AuthUser, userId: string, stepUpPassword?: unknown) {
+  return initiateOwnerChange(actor, userId, "demote", stepUpPassword)
+}
+
+export async function countersignOwnerChange(actor: AuthUser, requestId: string, stepUpPassword?: unknown) {
+  if (!validId(requestId)) throw new Error("This owner change cannot be countersigned.")
+  await verifyAuthSchema()
+  await verifyStepUp(actor, stepUpPassword)
+  const sql = database()
+  const rows = (await sql.query(OWNER_CHANGE_COUNTERSIGN_SQL,
+    [requestId, randomUUID(), actor.id])) as Array<{ actor_is_owner: boolean; countersigned: boolean; target_id: string | null }>
+  const row = rows[0]
+  if (!row?.countersigned) {
+    if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
+    throw new Error("This owner change cannot be countersigned.")
+  }
+  const mail = await notifyOwnersAndTarget(null,
+    "Workbench owner demotion countersigned",
+    "The other owner countersigned a pending owner demotion. It can only execute after the 24-hour cooling-off period, and any owner may still reject it before execution.")
+  return { requestId, status: "countersigned" as const, emailRecipients: mail.recipients, emailsSent: mail.sent }
+}
+
+export async function rejectOwnerChange(actor: AuthUser, requestId: string, stepUpPassword?: unknown) {
+  if (!validId(requestId)) throw new Error("This owner change cannot be rejected.")
+  await verifyAuthSchema()
+  await verifyStepUp(actor, stepUpPassword)
+  const sql = database()
+  const rows = (await sql.query(OWNER_CHANGE_REJECT_SQL,
+    [requestId, randomUUID(), actor.id])) as Array<{ actor_is_owner: boolean; rejected: boolean; target_id: string | null; kind: string | null }>
+  const row = rows[0]
+  if (!row?.rejected) {
+    if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
+    throw new Error("This owner change cannot be rejected.")
+  }
+  const mail = await notifyOwnersAndTarget(null,
+    "Workbench owner change rejected",
+    "A pending owner change was rejected and will not take effect.")
+  return { requestId, status: "rejected" as const, emailRecipients: mail.recipients, emailsSent: mail.sent }
+}
+
+export async function executeOwnerPromotion(
+  actor: AuthUser, userId: string, requestId: string, stepUpPassword?: unknown,
+) {
+  if (!validId(userId) || !validId(requestId))
     throw new Error("This account cannot be promoted to owner.")
   await verifyAuthSchema()
+  await verifyStepUp(actor, stepUpPassword)
   const sql = database()
-  const rows = (await sql.query(OWNER_PROMOTION_SQL, [actor.id, userId])) as OwnerPromotionRow[]
+  const rows = (await sql.query(OWNER_PROMOTION_SQL,
+    [actor.id, userId, requestId, randomUUID()])) as OwnerPromotionRow[]
   const row = rows[0]
-  if (!row) throw new Error("This account cannot be promoted to owner.")
-  const outcome = ownerPromotionOutcome(actor.id, row)
-  // Structured audit event per attempt (ids + transition only, no
-  // email/name). No audit table exists and this slice adds no
-  // migration; durable audit is an explicit residual.
-  console.info(
-    JSON.stringify({
-      event: "workbench-owner-promotion",
-      actorId: actor.id,
-      targetId: row.target_id,
-      fromRole: row.from_role,
-      fromStatus: row.from_status,
-      outcome: outcome.kind,
-      ...(outcome.kind === "denied" ? { reason: outcome.reason } : {}),
-      revokedSessions: row.revoked_sessions,
-      invalidatedApprovalTokens: row.invalidated_approval_tokens,
-      consumedOtps: row.consumed_otps,
-      invalidatedResets: row.invalidated_resets,
-    }),
-  )
-  if (outcome.kind === "denied") {
-    if (outcome.reason === "actor-not-owner")
-      throw new AuthError("You are not authorized for this action", 403)
+  if (!row?.promoted) {
+    if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This account cannot be promoted to owner.")
   }
-  if (outcome.kind === "already-owner")
-    return { status: "Active" as const, role: "OWNER" as const, promoted: false, alreadyOwner: true, emailSent: false }
-  // Promotion stands even if mail fails; report emailSent truthfully
-  // (same M5 rule as applyDecision). No token/link secret in this mail.
-  let emailSent = false
-  if (row.target_email) {
-    const name = sanitizeDisplayName(row.target_name ?? "")
-    const result = await sendEmail(
-      "acceptance",
-      row.target_email,
-      "Your GritGrid Workbench account now has owner access",
-      `Hi ${name}, an owner granted your GritGrid Workbench account owner access. ` +
-        `Sign in again with the email and password you registered; a one-time code will be emailed at sign-in. ` +
-        `If you did not expect this, tell the owner immediately.`,
-    )
-    emailSent = result.sent
+  const mail = await notifyOwnersAndTarget(row.target_email,
+    "Workbench owner promotion executed",
+    `Hi ${sanitizeDisplayName(row.target_name ?? "")}, your Workbench account now has owner access, equal to the other owner. ` +
+      `All previous sessions were revoked; sign in again with your own password and the emailed one-time code. ` +
+      `If you did not expect this, tell the other owner immediately.`)
+  return {
+    status: "Active" as const, role: "OWNER" as const, promoted: true,
+    alreadyOwner: false, emailRecipients: mail.recipients, emailsSent: mail.sent,
+    emailSent: mail.sent > 0,
   }
-  return { status: "Active" as const, role: "OWNER" as const, promoted: true, alreadyOwner: false, emailSent }
+}
+
+export async function executeOwnerDemotion(
+  actor: AuthUser, userId: string, requestId: string, stepUpPassword?: unknown,
+) {
+  if (!validId(userId) || !validId(requestId))
+    throw new Error("This account cannot be demoted from owner.")
+  await verifyAuthSchema()
+  await verifyStepUp(actor, stepUpPassword)
+  const sql = database()
+  const rows = (await sql.query(OWNER_DEMOTION_SQL,
+    [actor.id, userId, requestId, randomUUID()])) as Array<OwnerPromotionRow & { demoted: boolean }>
+  const row = rows[0]
+  if (!row?.demoted) {
+    if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
+    throw new Error("This account cannot be demoted from owner.")
+  }
+  const mail = await notifyOwnersAndTarget(row.target_email,
+    "Workbench owner demotion executed",
+    "An owner account was demoted to manager after countersign and cooling-off. All its sessions were revoked; sign in again with your own password. If you did not expect this, tell the remaining owner immediately.")
+  return {
+    status: "Active" as const, role: "MANAGER" as const, demoted: true,
+    emailRecipients: mail.recipients, emailsSent: mail.sent,
+  }
+}
+
+/** Live owner-change requests + bounded audit, OWNER route only. */
+export async function listOwnerGovernance(actor: AuthUser) {
+  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
+    throw new AuthError("You are not authorized for this action", 403)
+  await verifyAuthSchema()
+  const sql = database()
+  const requests = (await sql`SELECT id, kind, initiator_id, target_id, countersigner_id, status, not_before, expires_at, created_at FROM workbench_owner_change_requests WHERE status IN ('pending', 'countersigned') ORDER BY created_at ASC LIMIT 20`) as unknown[]
+  const audit = (await sql.query(OWNER_AUDIT_QUERY_SQL, [actor.id, 50])) as unknown[]
+  return { requests, audit }
 }
 
 export async function getSession(): Promise<AuthSession | null> {
@@ -707,7 +817,7 @@ export async function requestPasswordReset(email: string) {
   // folding in prior FORGOT_PASSWORD invalidation. A promotion after
   // the eligibility read mints/invalidates nothing; generic return.
   const minted = (await sql.query(FORGOT_RESET_MINT_SQL,
-    [resetId, row.id, hashToken(resetToken), new Date(Date.now() + PASSWORD_RESET_TTL_MS), row.role])) as unknown[]
+    [resetId, row.id, hashToken(resetToken), new Date(Date.now() + PASSWORD_RESET_TTL_MS), row.role, row.password_hash])) as unknown[]
   if (minted.length === 0) return
   const msg = emailMessages.passwordReset(`${origin}/reset-password#token=${resetToken}`)
   const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)

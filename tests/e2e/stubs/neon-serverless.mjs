@@ -22,13 +22,26 @@
 function validateParam(param) {
   if (param === null) return
   if (param instanceof Date) {
+    if (Object.keys(param).length !== 0) {
+      throw new Error("E2E harness: Date parameters with extra properties are not supported by the PGlite stub")
+    }
     if (Number.isNaN(param.getTime())) {
       throw new Error("E2E harness: invalid Date parameter is not supported by the PGlite stub")
     }
     return
   }
   if (Array.isArray(param)) {
-    validateParams(param)
+    // Nested-array parity: sparse slots / extra properties at any
+    // depth are rejected, exactly like the top-level params array.
+    if (Object.keys(param).length !== param.length) {
+      throw new Error("E2E harness: sparse parameter arrays and extra parameter properties are not supported by the PGlite stub")
+    }
+    for (let i = 0; i < param.length; i += 1) {
+      if (!(i in param)) {
+        throw new Error("E2E harness: sparse parameter arrays are not supported by the PGlite stub")
+      }
+      validateParam(param[i])
+    }
     return
   }
   const kind = typeof param
@@ -77,8 +90,6 @@ export function neon(_url) {
   // returns the rows array (used for the shared guarded-completion
   // and owner-promotion SQL constants in lib/auth-flow.ts).
   sql.query = async function query(text, params = [], options) {
-    const db = globalThis.__e2eDb
-    if (!db) throw new Error("E2E harness: disposable Postgres not initialised")
     if (arguments.length > 3) {
       throw new Error("E2E harness: sql.query takes at most (text, params, options)")
     }
@@ -89,6 +100,8 @@ export function neon(_url) {
       throw new Error("E2E harness: sql.query requires (text: string, params: array)")
     }
     validateParams(params)
+    const db = globalThis.__e2eDb
+    if (!db) throw new Error("E2E harness: disposable Postgres not initialised")
     const result = await db.query(text, toValues(params))
     return result.rows
   }
