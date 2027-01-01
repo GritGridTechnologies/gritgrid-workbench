@@ -168,9 +168,10 @@ export const STEP_UP_FAULT_MAX_ATTEMPTS = 5
 /** Owner-notification delivery outcome. `sent < recipients` (or zero
  * recipients) is a delivery failure that must be signalled, never
  * silently discarded (R546-1). */
-export type NotifyDelivery = { recipients: number; sent: number }
+export type NotifyDelivery = { recipients: number; sent: number; incomplete?: boolean }
 export function notifyDeliveryIncomplete(delivery: NotifyDelivery): boolean {
-  return !Number.isInteger(delivery.recipients) || !Number.isInteger(delivery.sent) ||
+  return delivery.incomplete === true ||
+    !Number.isInteger(delivery.recipients) || !Number.isInteger(delivery.sent) ||
     delivery.recipients <= 0 || delivery.sent < delivery.recipients
 }
 
@@ -190,17 +191,29 @@ export async function notifyOwnersAndTargetFlow(
     listOwnerEmails: () => Promise<string[]>
     sendToRecipient: (to: string) => Promise<{ sent: boolean }>
     onFailure?: () => void
+    /** Known addresses (acting owner) used only if the owner query
+     * fails after bounded retries, so durable outbox rows still
+     * exist for retry instead of the notice vanishing (R551C-3). */
+    fallbackEmails?: string[]
   },
   targetEmail: string | null,
 ): Promise<NotifyDelivery> {
-  let recipients: string[]
-  try {
-    const owners = await deps.listOwnerEmails()
+  let recipients: string[] | null = null
+  let incomplete = false
+  for (let attempt = 0; attempt < 3 && recipients === null; attempt++) {
+    try {
+      const owners = await deps.listOwnerEmails()
+      recipients = dedupeRecipients(
+        [...owners, ...(targetEmail ? [targetEmail] : [])])
+    } catch { deps.onFailure?.() }
+  }
+  if (recipients === null) {
+    // Owner list unknowable: deliver durably to every address we do
+    // know (actor + target) and flag incomplete -- the other owner
+    // may be missed, which callers must signal, never hide.
+    incomplete = true
     recipients = dedupeRecipients(
-      [...owners, ...(targetEmail ? [targetEmail] : [])])
-  } catch {
-    deps.onFailure?.()
-    return { recipients: 0, sent: 0 }
+      [...(deps.fallbackEmails ?? []), ...(targetEmail ? [targetEmail] : [])])
   }
   const results = await Promise.all(recipients.map(async (to) => {
     try {
@@ -211,7 +224,9 @@ export async function notifyOwnersAndTargetFlow(
       return false
     }
   }))
-  return { recipients: recipients.length, sent: results.filter(Boolean).length }
+  return { recipients: recipients.length,
+    sent: results.filter(Boolean).length,
+    ...(incomplete ? { incomplete: true } : {}) }
 }
 
 /** Validate a rate-limit reserve RETURNING row (R546-3): an empty or
@@ -229,6 +244,42 @@ export function parseRateLimitReserveRow(
   if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || !windowStart)
     throw new Error("rate-limit reserve returned no valid row")
   return { count, windowStart }
+}
+
+/** State-row parser (R551C-2): count 0 is legitimate state after
+ * releases, unlike a reserve RETURNING row. */
+export function parseRateLimitStateRow(
+  row: { count?: unknown; window_start?: unknown } | null | undefined,
+): { count: number; windowStart: string } {
+  const count = typeof row?.count === "string" ? Number(row.count) : row?.count
+  const windowStart = row?.window_start instanceof Date
+    ? row.window_start.toISOString()
+    : typeof row?.window_start === "string" && row.window_start ? row.window_start : null
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || !windowStart)
+    throw new Error("rate-limit state returned no valid row")
+  return { count, windowStart }
+}
+
+/** Verify a release actually freed the slot (R551C-1): exactly one
+ * RETURNING row in the fenced window proves it. Zero rows is only
+ * acceptable when stored state proves the slot is already gone
+ * (window rolled over/expired, or count already 0); zero rows with
+ * the same live window still holding count means NOT released.
+ * Malformed/mismatched rows throw (fail closed, held). */
+export function verifyRateLimitRelease(
+  rows: Array<{ count?: unknown; window_start?: unknown }>,
+  windowStart: string,
+  state: { count: number; windowStart: string } | null,
+): boolean {
+  if (rows.length === 1) {
+    const row = parseRateLimitStateRow(rows[0])
+    if (row.windowStart !== windowStart)
+      throw new Error("rate-limit release returned mismatched window")
+    return true
+  }
+  if (rows.length !== 0)
+    throw new Error("rate-limit release returned multiple rows")
+  return state === null || state.windowStart !== windowStart || state.count === 0
 }
 
 /** Boundary disposition for a reserved step-up attempt (#83 P2).
@@ -297,7 +348,8 @@ RETURNING count, window_start`
  * windowStart); a rolled-over window is never decremented. */
 export const RATE_LIMIT_RELEASE_SQL = `
 UPDATE workbench_rate_limits SET count = count - 1
-WHERE key_hash = $1 AND window_start = $2 AND count > 0`
+WHERE key_hash = $1 AND window_start = $2 AND count > 0
+RETURNING count, window_start`
 
 /** Current unexpired reservation state (params: keyHash,
  * windowSeconds), for reconciling an ambiguous reserve outcome
@@ -316,7 +368,7 @@ WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
 export type StepUpActor = { id: string; role: string; status: string }
 export type StepUpDeps = {
   reserve: (actorId: string) => Promise<{ count: number; windowStart: string | null }>
-  release: (actorId: string, windowStart: string | null) => Promise<void>
+  release: (actorId: string, windowStart: string | null) => Promise<boolean>
   passwordHash: (actorId: string) => Promise<string | null>
   comparePassword: (password: string, hash: string) => Promise<boolean>
   audit: (actorId: string, action: string, context: string) => Promise<void>
@@ -326,7 +378,7 @@ export type StepUpDeps = {
   notifyThreshold: (actorId: string, context: string) => Promise<NotifyDelivery>
   /** Count one infrastructure fault on the separate fault budget
    * (R546-4); returns the fault count in the current window. */
-  reserveFault: (actorId: string) => Promise<{ count: number; windowStart: string | null }>
+  reserveFault: (actorId: string, mainWindowStart: string | null) => Promise<{ count: number; windowStart: string | null }>
   /** Read current reservation state to reconcile an ambiguous
    * reserve outcome (R546-3); null when no live window exists. */
   reservationState: (actorId: string) =>
@@ -383,8 +435,10 @@ export async function verifyStepUpFlow(
   // Returns whether the release actually succeeded: combined faults
   // (R546-2) must know the reservation is still held.
   const release = async (windowStart: string | null): Promise<boolean> => {
-    try { await deps.release(actor.id, windowStart); return true }
-    catch { logOperational("workbench-stepup-release-failed"); return false }
+    try {
+      if (await deps.release(actor.id, windowStart)) return true
+      logOperational("workbench-stepup-release-failed"); return false
+    } catch { logOperational("workbench-stepup-release-failed"); return false }
   }
   // Threshold notification with delivery-count check (R546-1): a
   // never-throwing adapter returning zero/partial delivery signals
@@ -396,6 +450,12 @@ export async function verifyStepUpFlow(
         logOperational("workbench-stepup-notify-failed")
     } catch { logOperational("workbench-stepup-notify-failed") }
   }
+  // Snapshot pre-reserve state so an ambiguous outcome can be tied
+  // to this window/crossing instead of any instantaneous count 20
+  // (R551C-2). Best-effort: unknown pre-state reconciles at-least-once.
+  let preState: { count: number; windowStart: string | null } | null = null
+  let preKnown = false
+  try { preState = await deps.reservationState(actor.id); preKnown = true } catch { /* unknown */ }
   let reservation: { count: number; windowStart: string | null }
   try {
     reservation = await deps.reserve(actor.id)
@@ -418,8 +478,17 @@ export async function verifyStepUpFlow(
     await audit("step-up-failed", `${context} fault:reserve-ambiguous`.trim())
     try {
       const state = await deps.reservationState(actor.id)
-      if (state && state.count === STEP_UP_MAX_ATTEMPTS)
-        await notifyThreshold()
+      const crossed = state !== null && (
+        !preKnown
+          ? state.count >= STEP_UP_MAX_ATTEMPTS
+          : preState === null || preState.windowStart !== state.windowStart
+            ? state.count >= STEP_UP_MAX_ATTEMPTS
+            : preState.count < STEP_UP_MAX_ATTEMPTS &&
+              state.count >= STEP_UP_MAX_ATTEMPTS - 1)
+      // Same-window pre=19/post=19 can be commit-to-20 then a
+      // concurrent release to 19: notify at-least-once rather than
+      // miss the crossing. Pre already at cap: already notified.
+      if (crossed) await notifyThreshold()
     } catch { logOperational("workbench-stepup-reserve-reconcile-failed") }
     return { ok: false, reason: "required" }
   }
@@ -454,7 +523,7 @@ export async function verifyStepUpFlow(
     let withinBudget = false
     let budgetNote = ""
     try {
-      const fault = await deps.reserveFault(actor.id)
+      const fault = await deps.reserveFault(actor.id, reservation.windowStart)
       if (!Number.isInteger(fault.count) || fault.count < 1)
         throw new Error("fault budget returned no valid row")
       withinBudget = fault.count <= STEP_UP_FAULT_MAX_ATTEMPTS
