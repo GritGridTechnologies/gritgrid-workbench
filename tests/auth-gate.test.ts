@@ -238,3 +238,49 @@ test("session verification: strict user.id, exact 200, prod base-url fail-closed
   }), false)
   assert.equal(called, false)
 })
+
+test("shared base-url validator: email links and middleware fail closed, no default", async () => {
+  const { parseWorkbenchBaseUrl } = await import("../lib/base-url.ts")
+  const { baseUrl, tryBaseUrl, emailMessages } = await import("../lib/email-core.ts")
+  // Valid production origin (trailing slash normalised away).
+  assert.equal(parseWorkbenchBaseUrl("https://workbench.gritgrid.in", "production"), "https://workbench.gritgrid.in")
+  assert.equal(parseWorkbenchBaseUrl("https://workbench.gritgrid.in/", "production"), "https://workbench.gritgrid.in")
+  for (const bad of [
+    undefined, "", "  ", "not a url", "workbench.gritgrid.in",
+    "http://workbench.gritgrid.in", // http in production
+    "https://user:pass@workbench.gritgrid.in", // userinfo
+    "https://workbench.gritgrid.in/app", // path
+    "https://workbench.gritgrid.in/?x=1", "https://workbench.gritgrid.in/#frag",
+    "https://localhost", "https://backend", // loopback / single-label in production
+    "https://workbench.gritgrid.in:8443", // non-default port in production
+    "javascript:alert(1)", "ftp://workbench.gritgrid.in",
+  ]) {
+    assert.equal(parseWorkbenchBaseUrl(bad, "production"), null, String(bad))
+  }
+  // Local development: http loopback only.
+  assert.equal(parseWorkbenchBaseUrl("http://localhost:3000", "development"), "http://localhost:3000")
+  assert.equal(parseWorkbenchBaseUrl("http://127.0.0.1:3000", "development"), "http://127.0.0.1:3000")
+  assert.equal(parseWorkbenchBaseUrl("http://evil.example.com", "development"), null)
+  assert.equal(parseWorkbenchBaseUrl("https://backend", "development"), null)
+  // Middleware trust check uses the same validator.
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "https://user@workbench.gritgrid.in", "production"), false)
+  assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "https://workbench.gritgrid.in/app", "production"), false)
+  assert.equal(isTrustedRequestOrigin("http://workbench.gritgrid.in", "http://workbench.gritgrid.in", "production"), false)
+  // Email baseUrl: no silent canonical default; invalid throws.
+  const saved = { ...process.env }
+  try {
+    process.env.NODE_ENV = "production"
+    delete process.env.WORKBENCH_BASE_URL
+    assert.equal(tryBaseUrl(), null)
+    assert.throws(() => baseUrl(), /WORKBENCH_BASE_URL/)
+    // Acceptance mail omits the link instead of a wrong-host one.
+    assert.doesNotMatch(emailMessages.acceptance("A").text, /https?:\/\//)
+    process.env.WORKBENCH_BASE_URL = "https://evil.example.com@workbench.gritgrid.in"
+    assert.throws(() => baseUrl(), /WORKBENCH_BASE_URL/)
+    process.env.WORKBENCH_BASE_URL = "https://workbench.gritgrid.in/"
+    assert.equal(baseUrl(), "https://workbench.gritgrid.in")
+    assert.match(emailMessages.acceptance("A").text, /https:\/\/workbench\.gritgrid\.in\/login/)
+  } finally {
+    process.env = saved
+  }
+})
