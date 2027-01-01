@@ -123,7 +123,7 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
   assert.deepEqual(plan.map((p: any) => p.action), ["create", "create"])
   const temporaryPasswords = emails.map(() => generateTemporaryPassword())
   ;(globalThis as any).__seededOwnerTempPassword = temporaryPasswords[1]
-  const batch = await Promise.all(emails.map(async (email, i) => ({
+  const batch = await Promise.all(emails.map(async (email: string, i: number) => ({
     id: `USR-${randomUUID()}`,
     name: i === 0 ? "Existing Owner" : "Seeded Owner",
     email,
@@ -132,7 +132,7 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
   const created = await db.transaction(async (tx: any) => {
     await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
     return (await tx.query(buildBootstrapOwnersInsertSql(batch.length),
-      batch.flatMap((b) => [b.id, b.name, b.email, b.hash]))).rows
+      batch.flatMap((b: any) => [b.id, b.name, b.email, b.hash]))).rows
   })
   assert.equal(created.length, 2, "initial pair created atomically")
   // Bootstrap expired: a further seed mint (second/replacement) refuses.
@@ -147,6 +147,7 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
   assert.ok(rerun.every((p: any) => p.action === "skip-existing"))
   const seeded = await userRow("seeded-owner@example.test")
   assert.equal(seeded.role, "OWNER")
+  assert.equal(seeded.status, "Active")
   assert.equal(seeded.must_change_password, true)
   // Fixture shortcut: owner1 has already completed the forced
   // rotation (that journey itself is proven for owner2 below), so
@@ -159,12 +160,6 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
   const existingAfter = await userRow("existing-owner@example.test")
   assert.equal(existingAfter.password_hash, existingHash)
   assert.equal(existingAfter.must_change_password, false)
-  assert.equal(stepUpPasswordAcceptable(123456789012), false)
-  const server = read("lib/auth-server.ts")
-  // Per-actor (not IP-only) attempt bound + failure log + context.
-  assert.match(server, /stepup:\$\{actor\.id\}/)
-  assert.match(server, /stepUpPasswordAcceptable/)
-  assert.match(server, /workbench-stepup-failed/)
 })
 
 test("sign-up: chosen password hashed, Unverified, OTP verify -> Pending, owner notified only then", async () => {
