@@ -11,7 +11,7 @@ export interface RouteTestState {
   upstreamHeaders?: Record<string, string>
   upstreamError?: string
   /** Pending-approvals route recording (second-owner tests). */
-  promotionCalls?: Array<{ actorId: string; actorRole: string; userId: string }>
+  promotionCalls?: Array<{ actorId: string; actorRole: string; userId: string; stepUp?: boolean }>
   decideCalls?: Array<{ userId: string; action: string }>
 }
 
