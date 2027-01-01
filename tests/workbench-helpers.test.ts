@@ -1279,3 +1279,99 @@ test("P3 browser: oversize JSON body read via owned reader is cancelled, read un
     globalThis.fetch = originalFetch
   }
 })
+
+test("browser client: non-abort body stream errors preserve status; mutation ambiguity unchanged", async () => {
+  // Astra R130 (gritgrid-ai #70): readJsonPayload rethrew non-abort
+  // stream errors (and getReader() sat outside try), collapsing a
+  // status-known response to AiApiError status 0 and losing
+  // 401/429+Retry-After/marked-503 semantics. A stream error now
+  // yields a null payload, so the existing status rules decide.
+  const originalFetch = globalThis.fetch
+  const erroringBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"detail":"partial'))
+        c.error(new TypeError("stream reset"))
+      },
+    })
+  const streamError = (status: number, headers: Record<string, string> = {}) => {
+    globalThis.fetch = (async () =>
+      new Response(erroringBody(), {
+        status,
+        headers: { "Content-Type": "application/json", ...headers },
+      })) as typeof fetch
+  }
+  try {
+    // Definite read statuses survive a body stream error.
+    streamError(401)
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 401
+        && e.message === "AI backend returned 401"
+        && classifyBackendFailure(e.status, e.message).kind === "session")
+    streamError(429, { "Retry-After": "30" })
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 429
+        && /retry after 30s/.test(e.message)
+        && classifyBackendFailure(e.status, e.message).kind === "rate-limited")
+    streamError(503)
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 503
+        && e.message === "AI backend returned 503")
+    // Definite mutation 401 is not outcome-unknown.
+    streamError(401)
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 401
+        && !/outcome is unknown/.test(e.message))
+    // Ambiguous post-forward mutation failures stay outcome-unknown
+    // at 504, with no retry-after invitation, stream error or not.
+    for (const status of [429, 503]) {
+      streamError(status, { "Retry-After": "30" })
+      await assert.rejects(aiClient.createTask({ title: "x" } as never),
+        (e: unknown) => e instanceof AiApiError && e.status === 504
+          && /outcome is unknown/.test(e.message) && /do not resubmit/.test(e.message)
+          && !/retry after/i.test(e.message),
+        String(status))
+    }
+    // Explicitly pre-forward (never forwarded) mutation 503 keeps its
+    // original status and never becomes outcome-unknown.
+    streamError(503, { "X-Workbench-Pre-Forward": "backend-config" })
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 503
+        && e.message === "AI backend returned 503"
+        && !/outcome is unknown|do not resubmit/.test(e.message))
+    // Stream error on a 2xx: mutation may be persisted (outcome
+    // unknown), read is unavailable — never a typed success.
+    streamError(201)
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 504
+        && /outcome is unknown/.test(e.message))
+    streamError(200)
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 502)
+    // getReader() itself throwing (locked stream) is inside the try:
+    // same status preservation, not status 0.
+    globalThis.fetch = (async () => {
+      const response = new Response(erroringBody(), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      })
+      response.body!.getReader() // lock it: client getReader() throws
+      return response
+    }) as typeof fetch
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 401)
+    globalThis.fetch = (async () => {
+      const response = new Response(erroringBody(), {
+        status: 201,
+        headers: { "Content-Type": "application/json" },
+      })
+      response.body!.getReader()
+      return response
+    }) as typeof fetch
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 504
+        && /outcome is unknown/.test(e.message))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

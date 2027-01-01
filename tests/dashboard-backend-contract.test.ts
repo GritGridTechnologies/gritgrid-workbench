@@ -53,10 +53,14 @@ const ROLE_LABEL_ROLES: Record<RoleLabel, readonly string[] | null> = {
 }
 
 // A complete contract-table row: all four columns, nothing else on the
-// line. Partial or malformed rows do not parse and therefore fail the
-// completeness check below instead of being silently skipped.
+// line. Partial or malformed rows do not parse as rows; they are
+// reported by malformedContractTableLines below instead of being
+// silently skipped (GPT P3 on gritgrid-workbench #45: an additional
+// malformed row beside all valid rows must fail, not be ignored).
 const ROW_PATTERN =
   /^\| (GET|POST|PUT|DELETE) \| `([^`]+)` \| (public|read|mutate|owner) \| (none|general|approver) \|$/
+const TABLE_HEADER = "| Method | Backend path | Role | Credential |"
+const SEPARATOR_PATTERN = /^\|[\s:|-]+\|$/
 
 function parseContractRows(markdown: string): ContractRow[] {
   const rows: ContractRow[] = []
@@ -76,6 +80,28 @@ function parseContractRows(markdown: string): ContractRow[] {
 }
 
 /**
+ * Every table line in the contract-table section (header through the
+ * next heading) that is neither the separator nor a complete valid
+ * row. Unknown role/credential labels, missing/extra columns, a
+ * repeated header, or any other pipe line in the section is drift,
+ * even when all expected rows are also present and valid.
+ */
+function malformedContractTableLines(markdown: string): string[] {
+  const lines = markdown.split("\n")
+  const headerIndex = lines.findIndex((line) => line.trim() === TABLE_HEADER)
+  if (headerIndex === -1) return [`missing contract table header: ${TABLE_HEADER}`]
+  const malformed: string[] = []
+  for (let i = headerIndex + 1; i < lines.length; i += 1) {
+    const line = lines[i]!.trim()
+    if (/^##\s/.test(line)) break
+    if (!line.startsWith("|")) continue
+    if (SEPARATOR_PATTERN.test(line) || ROW_PATTERN.test(line)) continue
+    malformed.push(`malformed contract table row: ${line}`)
+  }
+  return malformed
+}
+
+/**
  * Every way the documented table can drift from the code, as messages.
  * An empty list means the document and the helpers agree exactly:
  * same row inventory (no missing, extra or duplicate rows), and for
@@ -83,7 +109,7 @@ function parseContractRows(markdown: string): ContractRow[] {
  * proxyAuthRoles / selectBackendTokenKind return for that shape.
  */
 function contractDocErrors(markdown: string): string[] {
-  const errors: string[] = []
+  const errors: string[] = [...malformedContractTableLines(markdown)]
   const rows = parseContractRows(markdown)
   const expectedByKey = new Map(EXPECTED.map(([method, docPath, concrete]) => [`${method} ${docPath}`, concrete]))
   const seen = new Set<string>()
@@ -175,6 +201,45 @@ test("missing, extra, duplicate or malformed rows fail the drift check", () => {
   const malformed = doc.replace("| GET | `runs` | read | general |", "| GET | `runs` | everyone | general |")
   assert.notEqual(malformed, doc)
   assert.ok(contractDocErrors(malformed).some((e) => e.includes("missing row: GET runs")))
+  assert.ok(contractDocErrors(malformed).some((e) => e.includes("malformed contract table row")))
+})
+
+test("an additional malformed table row beside all valid rows fails the drift check", () => {
+  // GPT P3 on gritgrid-workbench #45: every expected row stays present
+  // and valid, so only malformed-row validation can catch these.
+  const insertions = [
+    "| GET | `runs` | everyone | general |", // unknown role label
+    "| GET | `runs` | read | admin |", // unknown credential label
+    "| FETCH | `runs` | read | general |", // unknown method
+    "| GET | `runs` | read |", // missing column
+    "| GET | `runs` | read | general | extra |", // extra column
+    "| GET | runs | read | general |", // unquoted path
+    "| not a contract row |",
+  ]
+  for (const inserted of insertions) {
+    const withExtra = doc.replace(
+      "| GET | `runs` | read | general |",
+      `| GET | \`runs\` | read | general |\n${inserted}`,
+    )
+    assert.notEqual(withExtra, doc, inserted)
+    // All valid rows still parse — the failure must come from the
+    // malformed-row check, not a missing/extra parsed row.
+    assert.equal(parseContractRows(withExtra).length, EXPECTED.length, inserted)
+    assert.ok(
+      contractDocErrors(withExtra).some((e) => e.includes("malformed contract table row")),
+      `${inserted}: ${contractDocErrors(withExtra).join("; ")}`,
+    )
+  }
+  // A malformed row separated from the table by a blank line, still
+  // inside the contract section, is likewise not silently ignored.
+  const detached = doc.replace(
+    "| GET | `runs` | read | general |\n",
+    "| GET | `runs` | read | general |\n\n| GET | `runs` | everyone | general |\n",
+  )
+  assert.notEqual(detached, doc)
+  assert.ok(contractDocErrors(detached).some((e) => e.includes("malformed contract table row")))
+  // Control: the unmodified document has no malformed table lines.
+  assert.deepEqual(malformedContractTableLines(doc), [])
 })
 
 test("backend-absent shapes stay denied and documented as such", () => {
