@@ -27,7 +27,7 @@ import {
 import { useAuth } from "@/lib/auth"
 import { cn } from "@/lib/utils"
 import { AiApiError, aiClient } from "@/lib/ai/client"
-import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, reconcileAfterRefreshDetailed, sharedMutationLatch } from "@/lib/mutation-latch"
+import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch, type MutationIntent } from "@/lib/mutation-latch"
 import { canDecideApproval, classifyBackendFailure } from "@/lib/workbench-helpers"
 import type {
   AgentSummary,
@@ -190,10 +190,26 @@ export function AiWorkforce() {
   // instances hold the same latch, so an outcome-unknown hold
   // survives navigation between surfaces.
   const mutationLatchRef = React.useRef(sharedMutationLatch("workforce-mutations"))
-  const [mutationBlocked, setMutationBlocked] = React.useState(() => mutationLatchRef.current.blocked)
+  const [mutationBlocked, setMutationBlocked] = React.useState(
+    () => mutationLatchSnapshot(mutationLatchRef.current).blocked,
+  )
   const syncMutationBlocked = React.useCallback(() => {
-    setMutationBlocked(mutationLatchRef.current.blocked)
+    setMutationBlocked(mutationLatchSnapshot(mutationLatchRef.current).blocked)
   }, [])
+  // Cross-surface propagation: subscribe to the shared latch so a
+  // dispatch/settle/reconcile on the dashboard (or a sibling
+  // instance) updates this surface's blocked UI synchronously.
+  // Unsubscribe on unmount; no listener leak.
+  React.useEffect(
+    () => subscribeMutationLatch(mutationLatchRef.current, (snapshot) => {
+      setMutationBlocked(snapshot.blocked)
+    }),
+    [],
+  )
+
+  // Last refreshed tasks, for evidence lookup when the shared
+  // latch holds a dashboard task execute/cancel intent.
+  const lastTasksRef = React.useRef<TaskRecord[]>([])
 
   const loadData = React.useCallback(async (quiet = false) => {
     if (quiet) setRefreshing(true)
@@ -211,7 +227,10 @@ export function AiWorkforce() {
     const [statusResult, agentsResult, tasksResult, runsResult, eventsResult, approvalsResult, memoryResult] = results
     if (statusResult.status === "fulfilled") setStatus(statusResult.value)
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
-    if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
+    if (tasksResult.status === "fulfilled") {
+      setTasks(tasksResult.value)
+      lastTasksRef.current = tasksResult.value
+    }
     if (runsResult.status === "fulfilled") setRuns(runsResult.value)
     if (eventsResult.status === "fulfilled") setEvents(eventsResult.value)
     if (approvalsResult.status === "fulfilled") setApprovals(approvalsResult.value)
@@ -251,7 +270,7 @@ export function AiWorkforce() {
     return friendlyError(error)
   }
 
-  const runMutation = React.useCallback(async (action: () => Promise<unknown>, success: string) => {
+  const runMutation = React.useCallback(async (action: () => Promise<unknown>, success: string, intent?: MutationIntent) => {
     if (!user) {
       setNotice("Sign in to the Workbench before changing workforce data.")
       return
@@ -263,6 +282,7 @@ export function AiWorkforce() {
         ui: { syncMutationBlocked: setMutationBlocked },
         action,
         isOutcomeUnknown: latchOutcomeUnknown,
+        intent,
         onSuccess: async () => { setNotice(success); await loadData(true) },
       })
       if (!result.dispatched) {
@@ -274,6 +294,50 @@ export function AiWorkforce() {
       setNotice(mutationErrorNotice(mutationError))
     }
   }, [loadData, user])
+
+  // Refresh reconciliation: an approval decision held outcome-
+  // unknown clears only on exact persisted evidence (the decided
+  // approval record in its expected status list); a generic
+  // successful refresh does not clear it. Operations without an
+  // identifying intent (task/memory create, memory delete,
+  // objective) keep the generic path as an explicit residual.
+  async function handleRefresh() {
+    const latch = mutationLatchRef.current
+    const intent = pendingMutationIntent(latch)
+    const result = intent !== null && intent.id !== undefined
+      ? await reconcileWithEvidenceDetailed(latch, intent, async () => {
+          const refreshed = await loadData(true)
+          const expected = intent.expectedStatuses?.[0]
+          const decided = intent.kind === "approval-decision" &&
+              (expected === "approved" || expected === "rejected")
+            ? await aiClient.getApprovals(expected)
+            : []
+          const record = intent.kind === "approval-decision"
+            ? decided.find((approval) => approval.id === intent.id)
+            : lastTasksRef.current.find((task) => task.task_id === intent.id)
+          return {
+            kind: intent.kind,
+            id: intent.id,
+            status: record?.status,
+            observed: record !== undefined,
+            refreshed: refreshed === true,
+          }
+        }, { timeoutMs: 30_000 })
+      : await reconcileAfterRefreshDetailed(latch, () => loadData(true), { timeoutMs: 30_000 })
+    syncMutationBlocked()
+    if (result.reconciled) return
+    if (!result.refreshRan) {
+      setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change.")
+    } else if (mutationLatchSnapshot(latch).outcomeUnknown) {
+      setNotice(
+        result.reason === "refresh-timeout"
+          ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change."
+          : result.reason === "evidence-mismatch" || result.reason === "evidence-malformed"
+            ? "Refresh completed but did not show the exact previous change in the expected state, so it is still unreconciled and controls stay blocked. Check that record's persisted state before making another change — do not resubmit blindly."
+            : "Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.",
+      )
+    }
+  }
 
   async function runObjective() {
     if (!objective.trim()) return
@@ -376,7 +440,7 @@ export function AiWorkforce() {
         </header>
 
         <div className="workbenchPage">
-          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefreshDetailed(mutationLatchRef.current, () => loadData(true), { timeoutMs: 30_000 }).then((result) => { syncMutationBlocked(); if (result.reconciled) return; if (!result.refreshRan) setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change."); else if (mutationLatchRef.current.outcomeUnknown) setNotice(result.reason === "refresh-timeout" ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change." : "Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
+          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => void handleRefresh()} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
           {notice && <div className="actionNotice"><Sparkles className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
           {error && <div className="errorBanner"><XCircle className="size-4" /><div><strong>AI Workforce backend is unavailable or returned an error.</strong><span>{error}</span></div></div>}
 
@@ -385,7 +449,7 @@ export function AiWorkforce() {
           {section === "Command Center" && <CommandCenter objective={objective} setObjective={setObjective} busy={objectiveBusy || mutationBlocked} result={objectiveResult} onRun={() => void runObjective()} />}
           {section === "Tasks" && <TasksView tasks={visibleTasks} allTasks={tasks} agents={agents} status={taskStatus} setStatus={(value) => { setTaskStatus(value); setTaskPage(1) }} agent={taskAgent} setAgent={(value) => { setTaskAgent(value); setTaskPage(1) }} page={taskPage} pageCount={pageCount} setPage={setTaskPage} loading={loading} open={taskFormOpen} setOpen={setTaskFormOpen} draft={taskDraft} setDraft={setTaskDraft} busy={taskBusy || mutationBlocked} setBusy={setTaskBusy} onCreate={(input) => runMutation(async () => { const created = await aiClient.createTask(input); setTasks((current) => [created, ...current]) }, "Task created in the AI backend.")} />}
           {section === "Runs / Activity" && <ActivityView runs={runs} events={events} loading={loading} />}
-          {section === "Approvals" && <ApprovalsView approvals={approvals} loading={loading} canDecide={canDecideApproval(user?.role) && !mutationBlocked} onDecision={(id, decision) => void runMutation(() => aiClient.decideApproval(id, decision), `Approval ${decision === "approve" ? "approved" : "rejected"}.`)} />}
+          {section === "Approvals" && <ApprovalsView approvals={approvals} loading={loading} canDecide={canDecideApproval(user?.role) && !mutationBlocked} onDecision={(id, decision) => void runMutation(() => aiClient.decideApproval(id, decision), `Approval ${decision === "approve" ? "approved" : "rejected"}.`, { kind: "approval-decision", id, expectedStatuses: [decision === "approve" ? "approved" : "rejected"] })} />}
           {section === "Company Brain" && <MemoryView mutationBlocked={mutationBlocked} memory={memory} query={memoryQuery} setQuery={setMemoryQuery} busy={memoryBusy} open={memoryFormOpen} setOpen={setMemoryFormOpen} draft={memoryDraft} setDraft={setMemoryDraft} loading={loading} onSearch={searchMemory} onSave={(input) => void runMutation(async () => { const created = await aiClient.createMemory(input); setMemory((current) => [created, ...current]) }, "Memory saved to the Company Brain.")} onDelete={(id) => void runMutation(async () => { await aiClient.deleteMemory(id); setMemory((current) => current.filter((item) => item.id !== id)) }, "Memory deleted.")} />}
           {section === "Analytics" && <AnalyticsView status={status} tasks={tasks} runs={runs} events={events} approvals={approvals} loading={loading} />}
           <footer className="workbenchFooter">GritGrid Technologies · AI Workforce Control Center · <span>Server-side API gateway</span></footer>

@@ -8,7 +8,7 @@ import {
   TechieSubmitError,
   type TechieResultDisplay,
 } from "@/lib/techie-client"
-import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchWithLatch, reconcileAfterRefreshDetailed, sharedMutationLatch } from "@/lib/mutation-latch"
+import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchWithLatch, mutationLatchSnapshot, reconcileAfterRefreshDetailed, sharedMutationLatch, subscribeMutationLatch } from "@/lib/mutation-latch"
 import { aiClient } from "@/lib/ai/client"
 
 /**
@@ -34,8 +34,21 @@ export function TechieSubmitPanel({
   // Shared scope so a remounted panel keeps an outcome-unknown
   // hold instead of admitting a blind resubmit.
   const latchRef = React.useRef(sharedMutationLatch("techie-submit"))
-  const [latchBlocked, setLatchBlocked] = React.useState(() => latchRef.current.blocked)
-  const syncLatch = () => setLatchBlocked(latchRef.current.blocked)
+  const [latchBlocked, setLatchBlocked] = React.useState(
+    () => mutationLatchSnapshot(latchRef.current).blocked,
+  )
+  const syncLatch = () => setLatchBlocked(mutationLatchSnapshot(latchRef.current).blocked)
+  // Cross-surface propagation: a sibling Techie panel sharing this
+  // latch updates blocked UI synchronously on acquire/settle/
+  // reconcile. Unsubscribe on unmount; no listener leak. (Techie
+  // reconcile itself stays generic-refresh: a submission has no
+  // identifying id before dispatch — explicit residual.)
+  React.useEffect(
+    () => subscribeMutationLatch(latchRef.current, (snapshot) => {
+      setLatchBlocked(snapshot.blocked)
+    }),
+    [],
+  )
   const [display, setDisplay] = React.useState<TechieResultDisplay | null>(null)
   const [error, setError] = React.useState<string | null>(null)
 
