@@ -4,7 +4,8 @@ import test from "node:test"
 import {
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
-  STEP_UP_AUDIT_SQL, dedupeRecipients, isNotificationOutboxKind,
+  STEP_UP_AUDIT_SQL, STEP_UP_MAX_ATTEMPTS, stepUpAttemptDisposition,
+  dedupeRecipients, isNotificationOutboxKind,
   sanitizeAuditDetail, validId,
 } from "../lib/auth-flow.ts"
 import { sendEmail } from "../lib/email-core.ts"
@@ -129,6 +130,53 @@ test("step-up failure audit is durable, detailed and append-only", async () => {
     await assert.rejects(db.query(
       "UPDATE workbench_owner_audit SET detail='x' WHERE actor_id='USR-owner1'"))
   } finally { await db.close() }
+})
+
+test("step-up boundary: 19/20 evaluated as failed, 21+ blocked rate-limited, both owners", async () => {
+  // Pure disposition at the exact boundary (#83 P2 off-by-one).
+  assert.deepEqual(stepUpAttemptDisposition(STEP_UP_MAX_ATTEMPTS - 1),
+    { blocked: false, auditAction: "step-up-failed", notifyThreshold: false })
+  assert.deepEqual(stepUpAttemptDisposition(STEP_UP_MAX_ATTEMPTS),
+    { blocked: false, auditAction: "step-up-failed", notifyThreshold: true },
+    "20th attempt was evaluated: failed, not rate-limited; notify once")
+  for (const count of [STEP_UP_MAX_ATTEMPTS + 1, STEP_UP_MAX_ATTEMPTS + 5])
+    assert.deepEqual(stepUpAttemptDisposition(count),
+      { blocked: true, auditAction: "step-up-rate-limited", notifyThreshold: false },
+      "blocked attempts audit rate-limited, no repeat notification")
+  // Fixed-window rollover restarts count at 1: evaluated, no notify;
+  // reaching the cap again in the new window notifies once more.
+  assert.deepEqual(stepUpAttemptDisposition(1),
+    { blocked: false, auditAction: "step-up-failed", notifyThreshold: false })
+  // Durable audit rows identical for both owners at each boundary.
+  const { db, seedUser } = await outboxDb()
+  try {
+    await seedUser("USR-owner1")
+    await seedUser("USR-owner2")
+    for (const actor of ["USR-owner1", "USR-owner2"])
+      for (const count of [19, 20, 21, 22]) {
+        const d = stepUpAttemptDisposition(count)
+        const rows = await db.query(STEP_UP_AUDIT_SQL,
+          [`AUD-${actor}-${count}`, actor, d.auditAction, `ctx:${count}`])
+        assert.equal(rows.rows.length, 1, `${actor} count=${count}`)
+      }
+    const audit = await db.query(
+      "SELECT actor_id,action,detail FROM workbench_owner_audit ORDER BY actor_id,detail")
+    assert.deepEqual(audit.rows.map((r: any) => [r.actor_id, r.action, r.detail]), [
+      ["USR-owner1", "step-up-failed", "ctx:19"],
+      ["USR-owner1", "step-up-failed", "ctx:20"],
+      ["USR-owner1", "step-up-rate-limited", "ctx:21"],
+      ["USR-owner1", "step-up-rate-limited", "ctx:22"],
+      ["USR-owner2", "step-up-failed", "ctx:19"],
+      ["USR-owner2", "step-up-failed", "ctx:20"],
+      ["USR-owner2", "step-up-rate-limited", "ctx:21"],
+      ["USR-owner2", "step-up-rate-limited", "ctx:22"],
+    ])
+  } finally { await db.close() }
+  // Source pin: blocked path audits durably, threshold via disposition.
+  const server = read("lib/auth-server.ts")
+  assert.match(server, /stepUpAttemptDisposition\(reservation\.count\)/)
+  assert.match(server, /disposition\.notifyThreshold/)
+  assert.doesNotMatch(server, /reservation\.count >= STEP_UP_MAX_ATTEMPTS/)
 })
 
 test("email send: bounded timeout and stable idempotency key across retry", async () => {
