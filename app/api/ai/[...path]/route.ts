@@ -154,9 +154,12 @@ async function handle(
         headers: { ...noStore, "X-Request-Id": requestId },
       })
     }
-    if (isMutationMethod(request.method) && (response.status >= 500 || response.status === 408)) {
-      // Any post-forward mutation 5xx — and upstream 408, which may
-      // arrive after the backend persisted (Astra 8276089174 P1) —
+    if (isMutationMethod(request.method) && (response.status >= 500 || response.status === 408 || response.status === 429)) {
+      // Any post-forward mutation 5xx — and upstream 408/429, which may
+      // arrive after the backend persisted (Astra 8276089174 P1; 429
+      // Astra review 6582266082 / GPT 8277552335: no proven
+      // pre-side-effect contract, so a rate-limit response cannot prove
+      // the mutation was not applied) —
       // is outcome-unknown regardless of
       // upstream detail (Astra 8275897925 P1): the backend may have
       // persisted before failing, so its detail must never invite a
@@ -255,10 +258,17 @@ async function handle(
         { status: 502, headers: noStore },
       )
     }
+    // Read 429 passes through (mutations were converted above). Forward
+    // a strictly numeric Retry-After (delta-seconds) so the UI can wait;
+    // any other upstream header/value is dropped, never copied verbatim.
+    const retryAfter = response.status === 429 ? response.headers.get("Retry-After") : null
     return new NextResponse(payload, {
       status: response.status,
       headers: {
         ...noStore,
+        ...(retryAfter !== null && /^\d{1,6}$/.test(retryAfter.trim())
+          ? { "Retry-After": retryAfter.trim() }
+          : {}),
         // Deliberately no X-Workbench-Pre-Forward: upstream headers are
         // never copied, so a forwarded response cannot spoof pre-forward.
         "X-Request-Id": requestId,

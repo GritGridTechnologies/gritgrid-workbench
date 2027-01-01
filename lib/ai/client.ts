@@ -118,8 +118,9 @@ async function request<T>(
     }
     const payload = await response.json().catch(() => null)
     if (!response.ok) {
-      // Any post-forward mutation 5xx or upstream 408 (which may
-      // follow persistence; Astra 8276089174) is outcome-unknown
+      // Any post-forward mutation 5xx or upstream 408/429 (which may
+      // follow persistence; Astra 8276089174, 429 review 6582266082 —
+      // no proven pre-side-effect contract) is outcome-unknown
       // regardless of
       // an upstream detail (incl. empty detail): the backend may have
       // persisted before failing (Astra 8275897925 P1). The one
@@ -127,11 +128,11 @@ async function request<T>(
       // 503 etc.), which was never forwarded and keeps its diagnostic.
       const preForward = response.headers.get("X-Workbench-Pre-Forward") !== null
       const detail =
-        mutation && (response.status >= 500 || response.status === 408) && !preForward
+        mutation && (response.status >= 500 || response.status === 408 || response.status === 429) && !preForward
           ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
           : payload && typeof payload === "object" && "detail" in payload && String(payload.detail).trim() !== ""
             ? String(payload.detail)
-            : mutation && (response.status >= 500 || response.status === 408)
+            : mutation && (response.status >= 500 || response.status === 408 || response.status === 429)
               ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
               : `AI backend returned ${response.status}`
       throw new AiApiError(detail, response.status)
