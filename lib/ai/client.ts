@@ -217,8 +217,15 @@ async function readJsonPayload(
       chunks.push(value)
     }
   } catch (error) {
+    // Capture abort state BEFORE awaiting cancellation (Astra P3 on
+    // gritgrid-workbench #46): an abort landing during the bounded
+    // cancel must not retroactively convert a non-abort stream error
+    // (status already known) into a rethrow that collapses to
+    // status 0. Only an abort already in effect when the read failed
+    // follows the timeout path.
+    const abortedAtFailure = signal.aborted
     await cancelBounded(() => reader.cancel())
-    if (signal.aborted) throw error
+    if (abortedAtFailure) throw error
     return null
   } finally {
     try { reader.releaseLock() } catch { /* already released/cancelled */ }
@@ -563,63 +570,105 @@ export async function proxyAiRequest(
     const limit = mutation
       ? PROXY_MUTATION_RESPONSE_MAX_BYTES
       : PROXY_READ_RESPONSE_MAX_BYTES
+    // Status-preserving reconstruction (GPT P2 on gritgrid-workbench
+    // #46, server-leg counterpart of Astra R130): once the upstream
+    // status is known, a body that cannot be read (getReader throws,
+    // stream read error, oversize) must not collapse a definite
+    // 401/409 or a read 429+Retry-After into outcome-unknown /
+    // unreachable. The body is discarded (empty JSON body) and the
+    // route's established malformed-body rules decide from the
+    // preserved status: post-forward mutation 5xx/408/429 and
+    // malformed 2xx stay outcome-unknown, 401 stays the definite
+    // backend-auth diagnostic, read 429 keeps its clamped
+    // Retry-After. Only an actual deadline/caller abort already in
+    // effect when the read failed follows the timeout/ambiguity
+    // path. Upstream headers are never copied beyond content-type
+    // and clamped 429 Retry-After — in particular an upstream
+    // X-Workbench-Pre-Forward marker is dropped, so a forwarded
+    // response cannot spoof pre-forward; genuine pre-forward
+    // markers are route-generated and never pass through here.
+    const preservedResponse = (body: Uint8Array | null): Response => {
+      if (response.status === 204 || response.status === 205 || response.status === 304) {
+        // Null-body statuses: constructing a Response with any body
+        // (even empty) throws, which used to turn a definitive
+        // 204/205 into a mutation outcome-unknown. Preserve status,
+        // drop body.
+        return new Response(null, {
+          status: response.status,
+          headers: {
+            "Content-Type": response.headers.get("Content-Type") ?? "application/json",
+          },
+        })
+      }
+      const retryAfter = response.status === 429
+        ? clampedRetryAfterSeconds(response.headers.get("Retry-After"))
+        : null
+      return new Response(body, {
+        status: response.status,
+        headers: {
+          "Content-Type": body === null
+            ? "application/json"
+            : response.headers.get("Content-Type") ?? "application/json",
+          // Only a clamped numeric Retry-After on 429 survives
+          // reconstruction (Astra 6582378988 P2-1/P2-3); every other
+          // upstream header (Set-Cookie/Location/...) is still dropped.
+          ...(retryAfter !== null ? { "Retry-After": String(retryAfter) } : {}),
+        },
+      })
+    }
     const declared = Number(response.headers.get("content-length") ?? "")
     if (Number.isFinite(declared) && declared > limit) {
+      const abortedAtFailure = controller.signal.aborted
       if (response.body) await cancelBounded(() => response.body!.cancel())
-      throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
+      if (abortedAtFailure) throw new DOMException("aborted", "AbortError")
+      return preservedResponse(null)
     }
     const chunks: Uint8Array[] = []
     let total = 0
     if (response.body) {
-      const reader = response.body.getReader()
-      for (;;) {
-        // Hard body deadline (R89): race the abort event so a stalled
-        // body that ignores the signal cannot hang past timeoutMs, and
-        // actually call cancel (bounded) instead of abandoning it.
-        let chunk: ReadableStreamReadResult<Uint8Array>
-        try {
-          chunk = await raceAbort(reader.read(), controller.signal)
-        } catch (error) {
-          await cancelBounded(() => reader.cancel())
-          throw error
+      let reader: ReadableStreamDefaultReader<Uint8Array>
+      try {
+        reader = response.body.getReader()
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        return preservedResponse(null)
+      }
+      try {
+        for (;;) {
+          // Hard body deadline (R89): race the abort event so a
+          // stalled body that ignores the signal cannot hang past
+          // timeoutMs, and actually call cancel (bounded) instead of
+          // abandoning it.
+          let chunk: ReadableStreamReadResult<Uint8Array>
+          try {
+            chunk = await raceAbort(reader.read(), controller.signal)
+          } catch (error) {
+            // Capture before the bounded cancel await (abort race):
+            // only an abort already in effect at failure rethrows.
+            const abortedAtFailure = controller.signal.aborted
+            await cancelBounded(() => reader.cancel())
+            if (abortedAtFailure) throw error
+            return preservedResponse(null)
+          }
+          const { done, value } = chunk
+          if (done) break
+          total += value.byteLength
+          if (total > limit) {
+            const abortedAtFailure = controller.signal.aborted
+            await cancelBounded(() => reader.cancel())
+            if (abortedAtFailure) throw new DOMException("aborted", "AbortError")
+            return preservedResponse(null)
+          }
+          chunks.push(value)
         }
-        const { done, value } = chunk
-        if (done) break
-        total += value.byteLength
-        if (total > limit) {
-          await cancelBounded(() => reader.cancel())
-          throw mutation ? new BackendOutcomeUnknownError() : new BackendUnreachableError()
-        }
-        chunks.push(value)
+      } finally {
+        try { reader.releaseLock() } catch { /* already released/cancelled */ }
       }
     }
-    if (response.status === 204 || response.status === 205 || response.status === 304) {
-      // Null-body statuses: constructing a Response with any body
-      // (even empty) throws, which used to turn a definitive 204/205
-      // into a mutation outcome-unknown. Preserve status, drop body.
-      return new Response(null, {
-        status: response.status,
-        headers: {
-          "Content-Type": response.headers.get("Content-Type") ?? "application/json",
-        },
-      })
-    }
-    const retryAfter = response.status === 429
-      ? clampedRetryAfterSeconds(response.headers.get("Retry-After"))
-      : null
     const merged = new Uint8Array(total)
     let offset = 0
     for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
-    return new Response(merged, {
-      status: response.status,
-      headers: {
-        "Content-Type": response.headers.get("Content-Type") ?? "application/json",
-        // Only a clamped numeric Retry-After on 429 survives
-        // reconstruction (Astra 6582378988 P2-1/P2-3); every other
-        // upstream header (Set-Cookie/Location/...) is still dropped.
-        ...(retryAfter !== null ? { "Retry-After": String(retryAfter) } : {}),
-      },
-    })
+    return preservedResponse(merged)
   } catch (error) {
     if (error instanceof BackendConfigError) throw error
     if (error instanceof BackendAbortedBeforeForwardError) throw error
