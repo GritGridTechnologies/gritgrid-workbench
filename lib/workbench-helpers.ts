@@ -156,40 +156,43 @@ export interface BackendFailure {
   message: string
 }
 
-const CANONICAL_CONFIG_DETAILS: Record<string, BackendFailure> = {
-  "gritgrid_ai_api_token and gritgrid_ai_approver_token must be distinct; protected backend requests are unavailable": {
+// Map (not a plain object) so prototype keys such as "constructor" or
+// "__proto__" can never resolve to inherited Object.prototype values
+// and yield a failure with kind: undefined (Buchiki 8277160346).
+const CANONICAL_CONFIG_DETAILS: ReadonlyMap<string, BackendFailure> = new Map([
+  ["gritgrid_ai_api_token and gritgrid_ai_approver_token must be distinct; protected backend requests are unavailable", {
     kind: "config",
     message: "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct on the Workbench server; protected backend requests fail closed before forwarding (names only; never share values).",
-  },
-  "gritgrid_ai_api_url is not configured": {
+  }],
+  ["gritgrid_ai_api_url is not configured", {
     kind: "config",
     message: "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
-  },
-  "gritgrid_ai_api_url is not configured or is invalid": {
+  }],
+  ["gritgrid_ai_api_url is not configured or is invalid", {
     kind: "config",
     message: "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
-  },
-  "gritgrid_ai_api_url must be an https public backend origin in production": {
+  }],
+  ["gritgrid_ai_api_url must be an https public backend origin in production", {
     kind: "config",
     message: "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
-  },
-  "gritgrid_ai_approver_token is not configured; approval decisions are unavailable": {
+  }],
+  ["gritgrid_ai_approver_token is not configured; approval decisions are unavailable", {
     kind: "config",
     message: "Approval decisions are unavailable: GRITGRID_AI_APPROVER_TOKEN is not configured on the Workbench server. Other backend data is unaffected.",
-  },
-  "gritgrid_ai_api_token is not configured; protected backend requests are unavailable": {
+  }],
+  ["gritgrid_ai_api_token is not configured; protected backend requests are unavailable", {
     kind: "config",
     message: "The Workbench server is missing GRITGRID_AI_API_TOKEN, so protected backend requests fail closed before forwarding. Set it on the Workbench server to match the backend API_AUTH_TOKEN (names only; never share values). Public health is unaffected.",
-  },
-  "api principal token configuration is invalid": {
+  }],
+  ["api principal token configuration is invalid", {
     kind: "backend-config",
     message: "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN). Workbench environment variables cannot fix this; check the backend service configuration (names only; never share values).",
-  },
-  "api authentication is not configured": {
+  }],
+  ["api authentication is not configured", {
     kind: "backend-config",
     message: "The backend rejected its own authentication configuration (Render API_PRINCIPAL_TOKENS / API_AUTH_TOKEN). Workbench environment variables cannot fix this; check the backend service configuration (names only; never share values).",
-  },
-}
+  }],
+])
 
 /**
  * Classify a failed dashboard/proxy request so auth, configuration and
@@ -246,7 +249,7 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
         "The backend rejected the Workbench service credential. This is a configuration problem, not downtime — check GRITGRID_AI_API_TOKEN on the Workbench server against the backend API_AUTH_TOKEN (names only; never share values).",
     }
   }
-  const configKind = status === 503 ? CANONICAL_CONFIG_DETAILS[text] : undefined
+  const configKind = status === 503 ? CANONICAL_CONFIG_DETAILS.get(text) : undefined
   if (configKind) {
     // Ported from PR #11: a 503 "configuration" detail can come from two
     // different servers and must not be conflated (2026-12-22 production
