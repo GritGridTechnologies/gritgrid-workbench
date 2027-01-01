@@ -27,7 +27,7 @@ import {
 import { useAuth } from "@/lib/auth"
 import { cn } from "@/lib/utils"
 import { AiApiError, aiClient } from "@/lib/ai/client"
-import { MutationLatch, reconcileAfterRefresh } from "@/lib/mutation-latch"
+import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, reconcileAfterRefreshDetailed, sharedMutationLatch } from "@/lib/mutation-latch"
 import { canDecideApproval, classifyBackendFailure } from "@/lib/workbench-helpers"
 import type {
   AgentSummary,
@@ -186,8 +186,11 @@ export function AiWorkforce() {
   // in the same tick cannot dispatch twice; outcome-unknown holds the
   // latch (controls disabled via mutationBlocked) until the operator
   // explicitly refreshes/reconciles. Background refresh never clears it.
-  const mutationLatchRef = React.useRef(new MutationLatch())
-  const [mutationBlocked, setMutationBlocked] = React.useState(false)
+  // Shared scope with workforce-dashboard: remounts/sibling
+  // instances hold the same latch, so an outcome-unknown hold
+  // survives navigation between surfaces.
+  const mutationLatchRef = React.useRef(sharedMutationLatch("workforce-mutations"))
+  const [mutationBlocked, setMutationBlocked] = React.useState(() => mutationLatchRef.current.blocked)
   const syncMutationBlocked = React.useCallback(() => {
     setMutationBlocked(mutationLatchRef.current.blocked)
   }, [])
@@ -228,37 +231,49 @@ export function AiWorkforce() {
     return () => window.clearInterval(interval)
   }, [loadData])
 
+  // All mutations go through dispatchBusyMutation: token-owned
+  // settle, latch held through the success refresh (bounded), and
+  // typed setup/success-refresh errors. The classifier only ever
+  // escalates: a typed definite AiApiError releases, anything else
+  // after dispatch may follow persistence and stays unknown.
+  const latchOutcomeUnknown = (error: unknown) =>
+    !(error instanceof AiApiError) || error.outcomeUnknown
+  const mutationErrorNotice = (error: unknown) => {
+    if (error instanceof BusyMutationOnSuccessTimeoutError) {
+      return "Your change was saved, but refreshing the latest state is taking longer than expected. Refresh and check the persisted state before repeating this change — do not resubmit it."
+    }
+    if (error instanceof BusyMutationOnSuccessError) {
+      return "Your change was saved, but refreshing the latest state failed. Refresh and check the persisted state before repeating this change — do not resubmit it."
+    }
+    if (error instanceof MutationDispatchSetupError) {
+      return "That change was not sent because the interface failed to update. Nothing was submitted; try again."
+    }
+    return friendlyError(error)
+  }
+
   const runMutation = React.useCallback(async (action: () => Promise<unknown>, success: string) => {
     if (!user) {
       setNotice("Sign in to the Workbench before changing workforce data.")
       return
     }
-    const latch = mutationLatchRef.current
-    if (!latch.tryAcquire()) {
-      setNotice(latch.outcomeUnknown
-        ? "A previous change may already be saved. Refresh and check the persisted state before making another change — do not resubmit blindly."
-        : "A change is already being sent. Wait for it to finish before making another.")
-      return
-    }
-    syncMutationBlocked()
     try {
-      await action()
-      latch.settleDefinite()
-      setNotice(success)
-      await loadData(true)
-    } catch (mutationError) {
-      // Only a typed definite AiApiError releases the latch; any
-      // other throw after dispatch may follow persistence.
-      if (mutationError instanceof AiApiError && !mutationError.outcomeUnknown) {
-        latch.settleDefinite()
-      } else {
-        latch.settleOutcomeUnknown()
+      const result = await dispatchBusyMutation({
+        latch: mutationLatchRef.current,
+        id: "ai-workforce-mutation",
+        ui: { syncMutationBlocked: setMutationBlocked },
+        action,
+        isOutcomeUnknown: latchOutcomeUnknown,
+        onSuccess: async () => { setNotice(success); await loadData(true) },
+      })
+      if (!result.dispatched) {
+        setNotice(result.reason === "outcome-unknown"
+          ? "A previous change may already be saved. Refresh and check the persisted state before making another change — do not resubmit blindly."
+          : "A change is already being sent. Wait for it to finish before making another.")
       }
-      setNotice(friendlyError(mutationError))
-    } finally {
-      syncMutationBlocked()
+    } catch (mutationError) {
+      setNotice(mutationErrorNotice(mutationError))
     }
-  }, [loadData, syncMutationBlocked, user])
+  }, [loadData, user])
 
   async function runObjective() {
     if (!objective.trim()) return
@@ -266,32 +281,32 @@ export function AiWorkforce() {
       setNotice("Sign in to the Workbench before sending a CEO objective.")
       return
     }
-    const latch = mutationLatchRef.current
-    if (!latch.tryAcquire()) {
-      setNotice(latch.outcomeUnknown
-        ? "A previous change may already be saved. Refresh and check the persisted state before sending another objective — do not resubmit blindly."
-        : "A change is already being sent. Wait for it to finish before sending another objective.")
-      return
-    }
-    syncMutationBlocked()
-    setObjectiveBusy(true)
-    setObjectiveResult(null)
     try {
-      const result = await aiClient.runObjective(objective.trim())
-      latch.settleDefinite()
-      setObjectiveResult(result)
-      setNotice("Objective submitted to the CEO orchestrator.")
-      await loadData(true)
-    } catch (objectiveError) {
-      if (objectiveError instanceof AiApiError && !objectiveError.outcomeUnknown) {
-        latch.settleDefinite()
-      } else {
-        latch.settleOutcomeUnknown()
+      const result = await dispatchBusyMutation({
+        latch: mutationLatchRef.current,
+        id: "ai-workforce-objective",
+        ui: {
+          setBusyId: (id) => setObjectiveBusy(id !== null),
+          syncMutationBlocked: setMutationBlocked,
+        },
+        action: async () => {
+          setObjectiveResult(null)
+          return aiClient.runObjective(objective.trim())
+        },
+        isOutcomeUnknown: latchOutcomeUnknown,
+        onSuccess: async (value) => {
+          setObjectiveResult(value)
+          setNotice("Objective submitted to the CEO orchestrator.")
+          await loadData(true)
+        },
+      })
+      if (!result.dispatched) {
+        setNotice(result.reason === "outcome-unknown"
+          ? "A previous change may already be saved. Refresh and check the persisted state before sending another objective — do not resubmit blindly."
+          : "A change is already being sent. Wait for it to finish before sending another objective.")
       }
-      setNotice(friendlyError(objectiveError))
-    } finally {
-      setObjectiveBusy(false)
-      syncMutationBlocked()
+    } catch (objectiveError) {
+      setNotice(mutationErrorNotice(objectiveError))
     }
   }
 
@@ -361,7 +376,7 @@ export function AiWorkforce() {
         </header>
 
         <div className="workbenchPage">
-          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefresh(mutationLatchRef.current, () => loadData(true)).then((reconciled) => { syncMutationBlocked(); if (!reconciled && mutationLatchRef.current.outcomeUnknown) setNotice("Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
+          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefreshDetailed(mutationLatchRef.current, () => loadData(true), { timeoutMs: 30_000 }).then((result) => { syncMutationBlocked(); if (result.reconciled) return; if (!result.refreshRan) setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change."); else if (mutationLatchRef.current.outcomeUnknown) setNotice(result.reason === "refresh-timeout" ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change." : "Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
           {notice && <div className="actionNotice"><Sparkles className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
           {error && <div className="errorBanner"><XCircle className="size-4" /><div><strong>AI Workforce backend is unavailable or returned an error.</strong><span>{error}</span></div></div>}
 
