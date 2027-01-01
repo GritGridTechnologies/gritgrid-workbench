@@ -490,6 +490,14 @@ test("route: persisted-then-429 mutation -> 504 outcome-unknown; read 429 + Retr
   })
   assert.equal(garbage.response.status, 429)
   assert.equal(garbage.response.headers.get("retry-after"), null)
+  // Retry-After is clamped to 1-300s, never forwarded unbounded.
+  for (const [upstream, expected] of [["0", "1"], ["999999", "300"]] as const) {
+    const clamped = await call("GET", "tasks", "EMPLOYEE", 429, {
+      upstreamBody: JSON.stringify({ detail: "slow down" }),
+      upstreamHeaders: { "Content-Type": "application/json", "Retry-After": upstream },
+    })
+    assert.equal(clamped.response.headers.get("retry-after"), expected, upstream)
+  }
   // 425 Too Early = not processed: definitive, still passes through.
   const early = await call("POST", "tasks", "OWNER", 425, {
     upstreamBody: JSON.stringify({ detail: "too early" }),

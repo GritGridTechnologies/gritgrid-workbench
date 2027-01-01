@@ -64,6 +64,12 @@ export class AiApiError extends Error {
   }
 }
 
+/** Clamped delta-seconds Retry-After (1-300s), or null if absent/invalid. */
+export function clampedRetryAfterSeconds(value: string | null): number | null {
+  if (value === null || !/^\d{1,6}$/.test(value.trim())) return null
+  return Math.min(300, Math.max(1, Number(value.trim())))
+}
+
 function apiUrl() {
   // Server-only. Normalised so a configured trailing "/api" or slashes do
   // not 404 every root backend route. The configured value is never echoed.
@@ -135,7 +141,18 @@ async function request<T>(
             : mutation && (response.status >= 500 || response.status === 408 || response.status === 429)
               ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
               : `AI backend returned ${response.status}`
-      throw new AiApiError(detail, response.status)
+      const outcomeUnknown =
+        mutation && (response.status >= 500 || response.status === 408 || response.status === 429) && !preForward
+      // Synthesised outcome-unknown carries 504, never the upstream
+      // 429/408: a status-only classifier must not re-read it as a
+      // safe wait-and-retry (Astra review 6582378988 P2-2).
+      const retryAfter = !mutation && response.status === 429
+        ? clampedRetryAfterSeconds(response.headers.get("Retry-After"))
+        : null
+      throw new AiApiError(
+        retryAfter !== null ? `${detail} (retry after ${retryAfter}s)` : detail,
+        outcomeUnknown ? 504 : response.status,
+      )
     }
     if (payload === null || typeof payload !== "object") {
       // Invalid/empty/null/scalar JSON on a 2xx is not a typed
@@ -363,6 +380,9 @@ export async function proxyAiRequest(
         },
       })
     }
+    const retryAfter = response.status === 429
+      ? clampedRetryAfterSeconds(response.headers.get("Retry-After"))
+      : null
     const merged = new Uint8Array(total)
     let offset = 0
     for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
@@ -370,6 +390,10 @@ export async function proxyAiRequest(
       status: response.status,
       headers: {
         "Content-Type": response.headers.get("Content-Type") ?? "application/json",
+        // Only a clamped numeric Retry-After on 429 survives
+        // reconstruction (Astra 6582378988 P2-1/P2-3); every other
+        // upstream header (Set-Cookie/Location/...) is still dropped.
+        ...(retryAfter !== null ? { "Retry-After": String(retryAfter) } : {}),
       },
     })
   } catch (error) {

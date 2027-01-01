@@ -695,7 +695,7 @@ test("browser client: mutation upstream 408 outcome-unknown; pre-forward 408 and
     )) as typeof fetch
     await assert.rejects(
       aiClient.createTask({ title: "x" } as never),
-      (error: unknown) => error instanceof AiApiError
+      (error: unknown) => error instanceof AiApiError && error.status === 504
         && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
         && !/safe to retry/.test(error.message),
     )
@@ -815,7 +815,7 @@ test("browser client: mutation upstream 429 outcome-unknown; pre-forward 429 and
     )) as typeof fetch
     await assert.rejects(
       aiClient.createTask({ title: "x" } as never),
-      (error: unknown) => error instanceof AiApiError
+      (error: unknown) => error instanceof AiApiError && error.status === 504
         && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
         && !/safe to retry/.test(error.message),
     )
@@ -837,7 +837,7 @@ test("browser client: mutation upstream 429 outcome-unknown; pre-forward 429 and
     await assert.rejects(
       aiClient.getTasks(),
       (error: unknown) => error instanceof AiApiError && error.status === 429
-        && /slow down/.test(error.message),
+        && /slow down/.test(error.message) && /retry after 30s/.test(error.message),
     )
     // 425 Too Early = not processed: definitive, detail preserved.
     globalThis.fetch = (async () => new Response(
@@ -905,4 +905,35 @@ test("dashboard: approval lists settle individually, partial failure labelled", 
   assert.match(dashboard, /mergeApprovalLists\(loaded\.map/)
   assert.match(dashboard, /partial=\{approvalsPartial\}/)
   assert.match(dashboard, /Some approval lists could not be loaded/)
+})
+
+
+test("proxy: real proxyAiRequest preserves clamped Retry-After on 429 only", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "http://127.0.0.1:9"
+  delete process.env.GRITGRID_AI_API_TOKEN
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  Object.assign(process.env, { NODE_ENV: "development" })
+  const originalFetch = globalThis.fetch
+  try {
+    for (const [upstream, expected] of [["30", "30"], ["0", "1"], ["999999", "300"], ["soon", null]] as const) {
+      globalThis.fetch = (async () => new Response(
+        JSON.stringify({ detail: "slow down" }),
+        { status: 429, headers: { "Content-Type": "application/json", "Retry-After": upstream, "Set-Cookie": "x=1" } },
+      )) as typeof fetch
+      const response = await proxyAiRequest("/tasks", {}, "general")
+      assert.equal(response.status, 429)
+      assert.equal(response.headers.get("retry-after"), expected, upstream)
+      assert.equal(response.headers.get("set-cookie"), null)
+    }
+    // Non-429 never carries Retry-After through reconstruction.
+    globalThis.fetch = (async () => new Response("{}", {
+      status: 200, headers: { "Content-Type": "application/json", "Retry-After": "30" },
+    })) as typeof fetch
+    const ok = await proxyAiRequest("/tasks", {}, "general")
+    assert.equal(ok.headers.get("retry-after"), null)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
 })
