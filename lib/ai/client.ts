@@ -77,10 +77,22 @@ export class BackendAbortedBeforeForwardError extends Error {
 
 export class AiApiError extends Error {
   readonly status: number
-  constructor(message: string, status: number) {
+  /**
+   * Method-aware ambiguity for classifiers: true only when this was
+   * a mutation whose outcome may already be persisted (post-forward
+   * 5xx/408/429, 304, invalid/scalar 2xx, timeout/abort or network
+   * failure after sending), so a status-only consumer must not
+   * invite a blind retry. Definite responses — 4xx incl. 409/422/
+   * 425, marked pre-forward failures, pre-send aborts — and every
+   * read failure (incl. read 408/429/timeout, which share statuses
+   * with ambiguous mutations) carry false.
+   */
+  readonly outcomeUnknown: boolean
+  constructor(message: string, status: number, outcomeUnknown = false) {
     super(message)
     this.name = "AiApiError"
     this.status = status
+    this.outcomeUnknown = outcomeUnknown
   }
 }
 
@@ -310,6 +322,7 @@ async function request<T>(
           ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
           : "AI Workforce backend is unavailable",
         mutation ? 504 : 502,
+        mutation,
       )
     }
     if (response.status === 204 || response.status === 205) {
@@ -356,6 +369,7 @@ async function request<T>(
       throw new AiApiError(
         retryAfter !== null ? `${detail} (retry after ${retryAfter}s)` : detail,
         outcomeUnknown ? 504 : response.status,
+        outcomeUnknown,
       )
     }
     if (payload === null || typeof payload !== "object") {
@@ -369,6 +383,7 @@ async function request<T>(
           ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
           : "AI Workforce backend is unavailable",
         mutation ? 504 : 502,
+        mutation,
       )
     }
     return payload as T
@@ -381,6 +396,7 @@ async function request<T>(
           ? "AI Workforce backend timed out; the outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
           : "AI Workforce backend timed out",
         504,
+        mutation,
       )
     }
     const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
@@ -389,6 +405,7 @@ async function request<T>(
         ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
         : "AI Workforce backend is unavailable",
       0,
+      mutation,
     )
   }
   } finally {
