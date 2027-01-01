@@ -74,7 +74,11 @@ storage; reset tokens travel in the URL fragment and are single-use,
    first login). Bootstrap expires once any OWNER row or governance
    history exists, so if an owner already exists the second owner
    must instead sign up, be approved, and be promoted through the
-   governance flow (24h cooling-off, audit, notify).
+   governance flow (24h cooling-off, audit, notify). The requested
+   list is decided whole: >2 requested emails, or an existing
+   email mixed with new owners, refuses the entire seed (no
+   partial single-owner seed); a concurrent email claim aborts
+   the whole insert.
 4. Merge/deploy gate: this stack is draft; production deploy needs the
    usual exact-head review + CI + owner approval. Until then the live
    site does not have this gate or the PR #12+ auth flows.
