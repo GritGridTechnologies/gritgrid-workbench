@@ -14,6 +14,9 @@ test("provisioning preserves existing accounts: whole-request decision, never ov
     decideBootstrapSeed(["existing-owner@example.com", "new-a@example.com"],
       ["existing-owner@example.com"]).reason, "existing-plus-new")
   // Rerun after creation: everything exists, safe no-op untouched.
+  // Single-email bootstrap refuses (#81 P2, GPT 8289476548).
+  assert.equal(decideBootstrapSeed(["new-a@example.com"], []).reason,
+    "pair-required")
   const rerun = decideBootstrapSeed(three.slice(0, 2), three.slice(0, 2))
   assert.equal(rerun.action, "noop")
   assert.deepEqual(rerun.createEmails, [])
@@ -64,9 +67,13 @@ test("bootstrap insert: initial pair only, authority then expires (PGlite, exact
       ["USR-o1", "o1@example.test"], ["USR-o2", "o2@example.test"],
     ])).rows.length, 2)
     // Bootstrap expired: no third, no replacement after disablement.
-    assert.equal((await boot([["USR-o3", "o3@example.test"]])).rows.length, 0)
+    assert.equal((await boot([
+      ["USR-o3", "o3@example.test"], ["USR-o4", "o4@example.test"],
+    ])).rows.length, 0)
     await db.query("UPDATE workbench_users SET status='Disabled' WHERE id='USR-o2'")
-    assert.equal((await boot([["USR-o3", "o3@example.test"]])).rows.length, 0,
+    assert.equal((await boot([
+      ["USR-o3", "o3@example.test"], ["USR-o4", "o4@example.test"],
+    ])).rows.length, 0,
       "vacant slot is refilled only via governance, never seed")
     const owners = await db.query(
       "SELECT COUNT(*)::int AS n FROM workbench_users WHERE role='OWNER'")

@@ -86,10 +86,13 @@ test("no DDL outside the canonical migration (runtime, seeds, schema.sql)", () =
   assert.match(read("db/schema.sql"), /db\/migrations\/0001_auth_schema\.sql/)
 })
 
-test("seed and create-owner refuse until the schema version is present", () => {
-  for (const rel of ["scripts/seed-owners.mjs", "scripts/create-owner.mjs"]) {
-    assert.match(read(rel), /requireMigratedSchema\(sql,/, rel)
-  }
+test("seed refuses until schema present; create-owner retired fail-closed", () => {
+  assert.match(read("scripts/seed-owners.mjs"), /requireMigratedSchema\(sql,/)
+  // #81 successor: create-owner mints nothing at all (mandatory
+  // equal-owner pair via seed-owners), so it needs no schema gate.
+  const create = read("scripts/create-owner.mjs")
+  assert.match(create, /create-owner is retired/)
+  assert.doesNotMatch(create, /INSERT INTO workbench_users|neon\(/)
   const lib = read("scripts/migration-lib.mjs")
   assert.match(lib, /process\.exit\(1\)/)
   assert.match(lib, /never creates or alters tables/)
