@@ -1617,14 +1617,14 @@ test("#62 P2: cyclic thenable settles outcome-unknown on both seams", async () =
   const selfResolving = () => {
     const t: Record<string, unknown> = {}
     t.then = (resolve: (v: unknown) => void) => { resolve(t) }
-    return t as Promise<unknown>
+    return t as unknown as Promise<unknown>
   }
   const cycle = () => {
     const a: Record<string, unknown> = {}
     const b: Record<string, unknown> = {}
     a.then = (resolve: (v: unknown) => void) => { resolve(b) }
     b.then = (resolve: (v: unknown) => void) => { resolve(a) }
-    return a as Promise<unknown>
+    return a as unknown as Promise<unknown>
   }
   for (const make of [selfResolving, cycle]) {
     const latch = new MutationLatch()
