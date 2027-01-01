@@ -147,6 +147,7 @@ export type BackendFailureKind =
   | "contract"
   | "timeout"
   | "outcome-unknown"
+  | "rate-limited"
   | "unreachable"
   | "server"
   | "unknown"
@@ -227,6 +228,16 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
   }
   if (status === 403) {
     return { kind: "forbidden", message: "You are not authorized for this action." }
+  }
+  if (status === 429) {
+    // Status only (a detail substring must not spoof this). Reads pass
+    // 429 through: wait, then retry. Mutations never surface a raw 429
+    // here — route/client convert post-forward mutation 429 to the
+    // canonical outcome-unknown detail, which wins above.
+    return {
+      kind: "rate-limited",
+      message: "The backend is rate-limiting requests. Wait a moment before retrying.",
+    }
   }
   // Exact canonical diagnostics only (GPT 8277023149): no prefix or
   // substring search, so an arbitrary detail cannot steer classification
