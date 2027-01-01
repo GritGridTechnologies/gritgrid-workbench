@@ -156,8 +156,10 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
   // Ordinary reads unchanged.
   assert.deepEqual(proxyAuthRoles("GET", "tasks"), ["OWNER", "MANAGER", "EMPLOYEE"])
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
-  assert.match(route, /Workflow events are read-only/)
-  assert.ok(route.indexOf("Workflow events are read-only") < route.indexOf("await requireRole"))
+  // Method+path allowlist: workflow events are GET-only, rejected
+  // before auth/upstream like every other non-contract verb.
+  assert.match(route, /isAllowedAiMethodPath\(request\.method, path\)/)
+  assert.ok(route.indexOf("isAllowedAiMethodPath") < route.indexOf("await requireRole"))
   // OWNER session check precedes the upstream call, and no user-supplied
   // auth headers are forwarded (route passes only method/body upstream).
   assert.ok(route.indexOf("await requireRole") < route.indexOf("proxyAiRequest("))

@@ -19,12 +19,12 @@ import type {
   WorkforceStatus,
 } from "./types"
 
-import { normalizeBackendBaseUrl, type BackendTokenKind } from "../workbench-helpers.ts"
+import { backendBaseUrlAllowedForEnv, normalizeBackendBaseUrl, type BackendTokenKind } from "../workbench-helpers.ts"
 
 // The browser talks only to the same-origin proxy; its timeout must exceed
 // the proxy's upstream timeout so the proxy diagnostic is not lost.
-const REQUEST_TIMEOUT_MS = 20_000
-const UPSTREAM_TIMEOUT_MS = 12_000
+const REQUEST_TIMEOUT_MS = 35_000
+const UPSTREAM_TIMEOUT_MS = 25_000
 // CEO plan/execute can legitimately run longer than a read; a 12s
 // upstream abort left the UI "Submitting goal" then failed a request
 // the backend may still have persisted (duplicate on retry).
@@ -55,6 +55,11 @@ function apiUrl() {
   // not 404 every root backend route. The configured value is never echoed.
   const value = normalizeBackendBaseUrl(process.env.GRITGRID_AI_API_URL)
   if (!value) throw new BackendConfigError("GRITGRID_AI_API_URL is not configured or is invalid")
+  if (!backendBaseUrlAllowedForEnv(value, process.env.NODE_ENV)) {
+    throw new BackendConfigError(
+      "GRITGRID_AI_API_URL must be an HTTPS public backend origin in production",
+    )
+  }
   return value
 }
 
@@ -89,7 +94,13 @@ async function request<T>(
   } catch (error) {
     if (error instanceof AiApiError) throw error
     if (error instanceof Error && error.name === "AbortError") {
-      throw new AiApiError("AI Workforce backend timed out", 504)
+      const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
+      throw new AiApiError(
+        mutation
+          ? "AI Workforce backend timed out; the outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+          : "AI Workforce backend timed out",
+        504,
+      )
     }
     throw new AiApiError("AI Workforce backend is unavailable", 0)
   } finally {
@@ -140,14 +151,14 @@ export const aiClient = {
     request<ArtifactRecord>(`/artifacts/${encodeURIComponent(artifactId)}`),
   getProviders: () => request<ProviderCatalog>("/providers"),
   createTask: (input: TaskCreateInput) =>
-    request<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }),
+    request<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
   getTasks: (status?: string) =>
     request<TaskRecord[]>(status ? `/tasks?status=${encodeURIComponent(status)}` : "/tasks"),
   getTask: (taskId: string | number) => request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}`),
   executeTask: (taskId: string | number) =>
-    request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" }),
+    request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
   cancelTask: (taskId: string | number) =>
-    request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
+    request<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
   getRuns: (limit = 100) => request<RunRecord[]>(`/runs?limit=${limit}`),
   getEvents: (limit = 100) => request<EventRecord[]>(`/events?limit=${limit}`),
   getMemory: (query?: string) =>
@@ -161,7 +172,7 @@ export const aiClient = {
   getApprovals: (status?: "pending" | "approved" | "rejected") =>
     request<ApprovalRecord[]>(status ? `/approvals?status=${status}` : "/approvals"),
   decideApproval: (approvalId: number, decision: "approve" | "reject") =>
-    request<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }),
+    request<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
   // Plan + execute: POST /orchestrator/run {objective}.
   runObjective: (objective: string) =>
     request<ObjectiveResult>(
@@ -174,6 +185,7 @@ export const aiClient = {
     request<CEOTaskResponse>(
       `/orchestrator/workflows/${encodeURIComponent(workflowId)}/resume`,
       { method: "POST" },
+      MUTATION_REQUEST_TIMEOUT_MS,
     ),
   // Plan only: POST /api/agents/ceo/tasks {goal} (proxied as agents/ceo/tasks).
   createCeoTask: (input: CEOTaskRequest) =>
@@ -201,13 +213,26 @@ export async function proxyAiRequest(
   headers.set("Accept", "application/json")
   if (init.body) headers.set("Content-Type", "application/json")
   const token =
-    tokenKind === "approver"
-      ? process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
-      : process.env.GRITGRID_AI_API_TOKEN?.trim()
+    tokenKind === "none"
+      ? undefined
+      : tokenKind === "approver"
+        ? process.env.GRITGRID_AI_APPROVER_TOKEN?.trim()
+        : process.env.GRITGRID_AI_API_TOKEN?.trim()
   if (tokenKind === "approver" && !token) {
     clearTimeout(timeout)
     throw new BackendConfigError(
       "GRITGRID_AI_APPROVER_TOKEN is not configured; approval decisions are unavailable",
+    )
+  }
+  if (tokenKind === "general" && !token && process.env.NODE_ENV === "production") {
+    // Fail closed before forwarding: in production a missing general
+    // token must surface as a named Workbench config error, never as an
+    // unauthenticated upstream request (which misreports as a backend
+    // auth failure). Tokenless local development stays allowed, and
+    // public GET health uses tokenKind "none", so it is exempt.
+    clearTimeout(timeout)
+    throw new BackendConfigError(
+      "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable",
     )
   }
   if (token) headers.set("Authorization", `Bearer ${token}`)

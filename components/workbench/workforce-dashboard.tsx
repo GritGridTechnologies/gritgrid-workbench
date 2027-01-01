@@ -37,9 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
-import { TechieSubmitPanel } from "@/components/workbench/techie-submit"
-import { LiveWorkforceMap } from "@/components/workbench/live-workforce-map"
-import { canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
+import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
   deriveBackendStatus,
@@ -154,7 +152,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     const [healthResult, agentsResult, tasksResult, approvalsResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
     const errorStatusOf = (result: PromiseSettledResult<unknown>) => result.status === "fulfilled" ? null : result.reason instanceof AiApiError ? result.reason.status : 0
     setResourceErrorStatuses({ agents: errorStatusOf(agentsResult), tasks: errorStatusOf(tasksResult), providers: errorStatusOf(providersResult), approvals: errorStatusOf(approvalsResult), artifacts: errorStatusOf(artifactsResult), runs: errorStatusOf(runsResult), events: errorStatusOf(eventsResult), status: errorStatusOf(statusResult) })
-    setHealthOk(healthResult.status === "fulfilled")
+    // A fulfilled health request whose body reports degraded /
+    // database not_configured is not healthy (honest status).
+    setHealthOk(healthResult.status === "fulfilled" && backendHealthIsOk(healthResult.value))
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
     if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
     if (approvalsResult.status === "fulfilled") {
@@ -167,7 +167,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (eventsResult.status === "fulfilled") setEvents(eventsResult.value)
     if (statusResult.status === "fulfilled") setStatus(statusResult.value)
     const resourceResults = results.slice(1)
-    if (healthResult.status === "rejected") {
+    if (healthResult.status === "fulfilled" && !backendHealthIsOk(healthResult.value)) {
+      setError("Backend health is degraded: the health endpoint responded, but its body reports a degraded status or an unconfigured/unavailable database. Protected data may fail until the backend configuration is corrected.")
+    } else if (healthResult.status === "rejected") {
       // Classify precisely: auth/config/contract failures are not downtime.
       setError(errorMessage(healthResult.reason, "Backend unavailable. Check the API connection."))
     } else if (resourceResults.every((result) => result.status === "rejected")) {
@@ -274,8 +276,21 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
         {notice && <div className="actionNotice" role="status"><CheckCircle2 className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
         {error && <div className="errorBanner" role="alert"><XCircle className="size-4" /><div><strong>{bannerTitle}</strong><span>{error}</span></div></div>}
         {(view === "Dashboard" || view === "CEO") && <Dashboard ceoOnly={view === "CEO"} backendStatus={backendStatus} status={status} statusErrorStatus={resourceErrorStatuses.status ?? null} agents={agents} agentsErrorStatus={resourceErrorStatuses.agents ?? null} tasks={tasks} approvals={approvals} approvalsErrorStatus={resourceErrorStatuses.approvals ?? null} artifacts={artifacts} artifactsErrorStatus={resourceErrorStatuses.artifacts ?? null} providers={providers} providersErrorStatus={resourceErrorStatuses.providers ?? null} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo"} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={(nextView) => router.push(routeForView(nextView).path)} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}
-        {(view === "Dashboard" || view === "CEO") && <LiveWorkforceMap role={user?.role} signedIn={Boolean(user)} />}
-        {(view === "Dashboard" || view === "CEO") && <TechieSubmitPanel canAct={canMutate(user?.role)} signedIn={Boolean(user)} onSubmitted={() => loadData(true)} />}
+        {(view === "Dashboard" || view === "CEO") && (
+          <section className="surfacePanel" aria-label="Techie and live map unavailable">
+            <span className="workbenchEyebrow">TECHIE · LIVE WORKFORCE MAP</span>
+            <h3>Not available on the deployed backend yet</h3>
+            <p>
+              The Techie submission and Live Workforce Map panels are gated off:
+              the deployed backend contract does not expose the Techie run,
+              orchestrator catalog, or workflow-events routes, so this
+              dashboard does not submit to or poll endpoints that would only
+              return 404. CEO plan/execute, tasks, approvals, artifacts and
+              providers above use the live backend contract. These panels
+              return only when the backend routes are deployed and verified.
+            </p>
+          </section>
+        )}
         {view === "Agents" && <Agents agents={agents} loading={loading} errorStatus={resourceErrorStatuses.agents ?? null} />}
         {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role)} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
         {view === "Workflows" && <Workflows tasks={tasks} runs={runs} events={events} loading={loading} tasksErrorStatus={resourceErrorStatuses.tasks ?? null} runsErrorStatus={resourceErrorStatuses.runs ?? null} eventsErrorStatus={resourceErrorStatuses.events ?? null} canAct={canMutate(user?.role)} busyId={busyId} onResume={(id) => void resumeWorkflow(id)} onSelectTask={openTask} />}

@@ -1,14 +1,23 @@
 import { NextRequest, NextResponse } from "next/server"
 import {
   BackendConfigError,
-  MUTATION_UPSTREAM_TIMEOUT_MS,
   BackendTimeoutError,
   BackendUnreachableError,
   proxyAiRequest,
 } from "@/lib/ai/client"
 import { AuthError, requireRole } from "@/lib/auth-server"
-import { isApprovalDecisionRequest, isWorkflowEventsRequest, proxyAuthRoles, selectBackendTokenKind } from "@/lib/workbench-helpers"
-import { isAllowedAiPath } from "@/lib/ceo-centre"
+import {
+  isApprovalDecisionRequest,
+  isMutationMethod,
+  isSafeProxySegment,
+  mutationContentTypeAllowed,
+  mutationOriginAllowed,
+  PROXY_BODY_MAX_BYTES,
+  proxyAuthRoles,
+  proxyUpstreamTimeoutMs,
+  selectBackendTokenKind,
+} from "@/lib/workbench-helpers"
+import { isAllowedAiMethodPath, isAllowedAiPath } from "@/lib/ceo-centre"
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0" }
 
@@ -24,20 +33,32 @@ async function handle(
     return NextResponse.json({ detail: "AI endpoint is not available" }, { status: 404, headers: { ...noStore, "X-Workbench-Pre-Forward": "route-not-allowed" } })
   }
 
-  if (path === "orchestrator/techie/run" && request.method !== "POST") {
-    // Techie intake is POST-only. Reject other methods before auth/upstream
-    // so a GET can never ride the read-role policy into the submit route.
-    return NextResponse.json({ detail: "Techie submission requires POST" }, { status: 405, headers: noStore })
+  if (!segments.every(isSafeProxySegment)) {
+    // Decoded slash/backslash/dot segments (e.g. %2F) must never
+    // synthesise a different upstream route.
+    return NextResponse.json({ detail: "AI endpoint is not available" }, { status: 404, headers: { ...noStore, "X-Workbench-Pre-Forward": "unsafe-segment" } })
   }
-
-  if (path === "orchestrator/catalog" && request.method !== "GET") {
-    return NextResponse.json({ detail: "Orchestrator catalog is read-only" }, { status: 405, headers: noStore })
+  if (!isAllowedAiMethodPath(request.method, path)) {
+    // Method+path allowlist (G-W3): a known path never authorises
+    // every verb; reject before auth/upstream so no backend
+    // credential is attached to a non-contract shape.
+    return NextResponse.json(
+      { detail: "Method is not available for this AI endpoint" },
+      { status: 405, headers: { ...noStore, "X-Workbench-Pre-Forward": "method-not-allowed" } },
+    )
   }
-
-  if (/^orchestrator\/workflows\/[^/]+\/events(?:\/snapshot)?$/.test(path) && !isWorkflowEventsRequest(request.method, path)) {
-    // Live Map/Playback events are GET-only; reject other methods before
-    // auth/upstream so they can never ride another role policy.
-    return NextResponse.json({ detail: "Workflow events are read-only" }, { status: 405, headers: noStore })
+  if (isMutationMethod(request.method)) {
+    const originAllowed = mutationOriginAllowed(
+      request.nextUrl.origin,
+      request.headers.get("origin"),
+      request.headers.get("sec-fetch-site"),
+    )
+    if (!originAllowed || !mutationContentTypeAllowed(request.headers.get("content-type"))) {
+      return NextResponse.json(
+        { detail: "Cross-site or non-JSON mutation requests are not accepted" },
+        { status: 403, headers: { ...noStore, "X-Workbench-Pre-Forward": "csrf-rejected" } },
+      )
+    }
   }
 
   const decision = isApprovalDecisionRequest(request.method, path)
@@ -67,14 +88,18 @@ async function handle(
 
   try {
     const body = request.method === "GET" ? undefined : await request.text()
+    if (body !== undefined && new TextEncoder().encode(body).byteLength > PROXY_BODY_MAX_BYTES) {
+      return NextResponse.json(
+        { detail: "Request body is too large" },
+        { status: 413, headers: noStore },
+      )
+    }
     const upstreamPath = path === "agents/ceo/tasks" ? `/api/${path}` : `/${path}`
-    const longRunning =
-      request.method === "POST" && (path === "orchestrator/run" || path === "orchestrator/techie/run" || path === "agents/ceo/tasks")
     const response = await proxyAiRequest(
       `${upstreamPath}${request.nextUrl.search}`,
       { method: request.method, body: body || undefined },
       selectBackendTokenKind(request.method, path),
-      longRunning ? MUTATION_UPSTREAM_TIMEOUT_MS : undefined,
+      proxyUpstreamTimeoutMs(request.method, path),
     )
     // Sanitized per-endpoint diagnostic: path template, status, latency,
     // correlation id. Never headers, tokens, query values, or bodies.
@@ -89,6 +114,21 @@ async function handle(
           detail: decision
             ? "AI backend authentication failed; check GRITGRID_AI_APPROVER_TOKEN"
             : "AI backend authentication failed; check GRITGRID_AI_API_TOKEN",
+        },
+        { status: 502, headers: noStore },
+      )
+    }
+    if (decision && response.status === 403) {
+      // An upstream 403 on an approval decision means the approver
+      // credential was accepted as an identity but not authorised as
+      // the workbench-approver principal (or vice versa). Surface a
+      // backend-auth diagnostic naming both sides (names only, never
+      // values) instead of a bare forbidden that blames the session.
+      // Non-decision 403s pass through unchanged below.
+      return NextResponse.json(
+        {
+          detail:
+            "AI backend authentication failed for approval decision (upstream 403); check GRITGRID_AI_APPROVER_TOKEN matches the workbench-approver principal in backend API_PRINCIPAL_TOKENS",
         },
         { status: 502, headers: noStore },
       )
@@ -110,7 +150,12 @@ async function handle(
       return NextResponse.json({ detail: error.message }, { status: 503, headers: noStore })
     }
     if (error instanceof BackendTimeoutError) {
-      return NextResponse.json({ detail: error.message }, { status: 504, headers: noStore })
+      // A mutation timeout is an unknown outcome (the backend may
+      // have persisted it); never present it as a safe retry.
+      const detail = isMutationMethod(request.method)
+        ? "AI Workforce backend timed out; the outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+        : error.message
+      return NextResponse.json({ detail }, { status: 504, headers: noStore })
     }
     if (error instanceof BackendUnreachableError) {
       return NextResponse.json({ detail: error.message }, { status: 502, headers: noStore })
