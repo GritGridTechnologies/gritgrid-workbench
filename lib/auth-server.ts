@@ -12,7 +12,7 @@ import {
   OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
   validateNewPassword, forgotPasswordEligible, type AccountStatus,
   type PasswordResetPurpose, OWNER_PROMOTION_SQL, ownerPromotionOutcome,
-  type OwnerPromotionRow,
+  type OwnerPromotionRow, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 import {
@@ -144,8 +144,9 @@ async function issueSession(row: UserRow) {
   const token = randomBytes(32).toString("base64url")
   const sessionId = randomUUID()
   const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000)
-  await sql`INSERT INTO workbench_sessions (id, user_id, token_hash, expires_at) VALUES (${sessionId}, ${row.id}, ${hashToken(token)}, ${expiresAt})`
-  await sql`UPDATE workbench_users SET last_login_at = NOW(), updated_at = NOW() WHERE id = ${row.id}`
+  const inserted = (await sql.query(SESSION_ISSUE_SQL, [sessionId, row.id, hashToken(token), expiresAt, row.role])) as unknown[]
+  if (inserted.length === 0) throw new Error("Invalid or expired code. Sign in again.")
+  await sql`UPDATE workbench_users SET last_login_at = NOW(), updated_at = NOW() WHERE id = ${row.id} AND role = ${row.role}`
   const cookieStore = await cookies()
   cookieStore.set(SESSION_COOKIE, token, cookieOptions())
   return { user: toUser(row), expiresAt: expiresAt.toISOString() } satisfies AuthSession
@@ -618,11 +619,11 @@ export async function changePasswordWithResetToken(
   if (policyError) throw new Error(policyError)
   await verifyAuthSchema()
   const sql = database()
-  const rows = (await sql`SELECT r.id, r.user_id, r.purpose, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status
+  const rows = (await sql`SELECT r.id, r.user_id, r.purpose, r.expires_at, r.used_at, u.password_hash, u.must_change_password, u.status, u.role
     FROM workbench_password_resets r JOIN workbench_users u ON u.id = r.user_id
     WHERE r.token_hash = ${hashToken(resetToken)} LIMIT 1`) as Array<{
     id: string; user_id: string; purpose: string; expires_at: string; used_at: string | null
-    password_hash: string; must_change_password: boolean; status: AccountStatus
+    password_hash: string; must_change_password: boolean; status: AccountStatus; role: Role
   }>
   const row = rows[0]
   if (!row) throw new Error("This password-change step expired. Sign in again.")
@@ -643,9 +644,7 @@ export async function changePasswordWithResetToken(
   // Atomic account-state re-check: if the state flipped after the
   // read above (forced flag set/cleared, account disabled), this
   // update matches nothing and the reset fails closed.
-  const updated = (await sql`UPDATE workbench_users SET password_hash = ${passwordHash}, must_change_password = FALSE, updated_at = NOW()
-    WHERE id = ${row.user_id} AND status = 'Active'
-      AND must_change_password = ${expectedPurpose === "FORCED_FIRST_LOGIN"} RETURNING id`) as unknown[]
+  const updated = (await sql.query(PASSWORD_RESET_COMPLETION_SQL, [passwordHash, row.user_id, row.must_change_password, row.role])) as unknown[]
   if (updated.length === 0) throw new Error("Password change is not available for this account. Sign in again.")
   await sql`DELETE FROM workbench_sessions WHERE user_id = ${row.user_id}`
   await sql`UPDATE workbench_login_otps SET consumed_at = NOW() WHERE user_id = ${row.user_id} AND consumed_at IS NULL`

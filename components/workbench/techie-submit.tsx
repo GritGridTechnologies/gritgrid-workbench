@@ -27,7 +27,7 @@ export function TechieSubmitPanel({
   signedIn: boolean
   /** Authenticated user id; binds an outcome-unknown hold so
    * only that principal can reconcile it. */
-  principalId?: string
+  principalId: string
   onSubmitted?: () => void | Promise<void>
 }) {
   const [objective, setObjective] = React.useState("")
