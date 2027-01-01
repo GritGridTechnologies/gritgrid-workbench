@@ -56,6 +56,7 @@ async function call(
     upstreamBody?: string
     upstreamHeaders?: Record<string, string>
     upstreamError?: string
+    signal?: AbortSignal
   } = {},
 ) {
   const state = routeTestState()
@@ -76,6 +77,7 @@ async function call(
     headers,
     nextUrl: new URL(`http://workbench.test/api/ai/${path}`),
     body: options.bodyStream ?? null,
+    signal: options.signal,
     text: async () =>
       method === "GET" ? "" : (options.body ?? JSON.stringify({ title: "test" })),
   }
@@ -260,11 +262,11 @@ test("route: hostile caller headers never reach upstream init", async () => {
     headers: { ...hostile, origin: "http://workbench.test", "sec-fetch-site": "same-origin" },
   })
   assert.equal(post.response.status, 200)
-  assert.deepEqual(post.inits, [{ keys: ["body", "method"], headers: undefined }])
+  assert.deepEqual(post.inits, [{ keys: ["body", "method", "signal"], headers: undefined }])
   assert.doesNotMatch(JSON.stringify(post.inits), /caller-secret|caller-session|caller-value/)
   const get = await call("GET", "tasks", "EMPLOYEE", 200, { headers: hostile })
   assert.equal(get.response.status, 200)
-  assert.deepEqual(get.inits, [{ keys: ["body", "method"], headers: undefined }])
+  assert.deepEqual(get.inits, [{ keys: ["body", "method", "signal"], headers: undefined }])
 })
 
 test("route: mutation outcome-unknown stays 504 explicit, never generic 502", async () => {
@@ -505,4 +507,27 @@ test("route: persisted-then-429 mutation -> 504 outcome-unknown; read 429 + Retr
     upstreamBody: JSON.stringify({ detail: "too early" }),
   })
   assert.equal(early.response.status, 425)
+})
+
+test("route R89: already-aborted client signal -> 408 pre-forward, upstream never called", async () => {
+  const controller = new AbortController()
+  controller.abort()
+  const { response, upstream } = await call("POST", "tasks", "OWNER", 200, { signal: controller.signal })
+  assert.equal(response.status, 408)
+  assert.equal(response.headers.get("x-workbench-pre-forward"), "aborted-before-forward")
+  assert.match((await response.json() as { detail: string }).detail, /aborted before forwarding/)
+  assert.equal(upstream.length, 0)
+  // Login-first preserved: logged-out + aborted is still 401, not 408.
+  const anon = await call("POST", "tasks", null, 200, { signal: controller.signal })
+  assert.equal(anon.response.status, 401)
+  assert.equal(anon.upstream.length, 0)
+})
+
+test("route R89: proxy aborted-before-forward -> 408 marked pre-forward, never outcome-unknown", async () => {
+  const { response } = await call("POST", "tasks", "OWNER", 200, { upstreamError: "aborted-before-forward" })
+  assert.equal(response.status, 408)
+  assert.equal(response.headers.get("x-workbench-pre-forward"), "aborted-before-forward")
+  const body = await response.json() as { detail: string }
+  assert.match(body.detail, /aborted before forwarding/)
+  assert.doesNotMatch(body.detail, /outcome is unknown|do not resubmit/)
 })
