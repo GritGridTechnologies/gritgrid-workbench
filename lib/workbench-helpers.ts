@@ -54,14 +54,30 @@ export function selectBackendTokenKind(method: string, path: string): BackendTok
  * not second-guessed; only explicit degraded markers fail this check.
  */
 export function backendHealthIsOk(
-  health: { status?: unknown; database?: unknown } | null | undefined,
+  health: { api?: unknown; status?: unknown; database?: unknown } | null | undefined,
 ): boolean {
-  if (!health || typeof health !== "object") return false
-  const status = typeof health.status === "string" ? health.status.trim().toLowerCase() : ""
-  const database = typeof health.database === "string" ? health.database.trim().toLowerCase() : ""
-  if (["degraded", "unhealthy", "error", "down", "unavailable"].includes(status)) return false
-  if (["not_configured", "degraded", "unavailable", "error", "disconnected"].includes(database)) {
-    return false
+  // Positive shape only (GPT 8275483839): the deployed contract is
+  // {api:"healthy", status:"healthy", database:"healthy"}. Anything
+  // else — ok/configured, missing fields, degraded markers — is not
+  // proof of health.
+  if (!health || typeof health !== "object" || Array.isArray(health)) return false
+  const field = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : "")
+  return field(health.status) === "healthy"
+    && field(health.database) === "healthy"
+    && (health.api === undefined || field(health.api) === "healthy")
+}
+
+/** Positive workforce/status shape before the dashboard shows it online. */
+export function workforceStatusIsValid(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false
+  const record = body as Record<string, unknown>
+  if (typeof record.status !== "string" || record.status.trim() === "") return false
+  for (const key of [
+    "total_agents", "active_agents", "pending_tasks", "running_tasks",
+    "completed_tasks", "failed_tasks", "pending_approvals", "artifact_count",
+  ]) {
+    const value = record[key]
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return false
   }
   return true
 }
@@ -124,6 +140,7 @@ export type BackendFailureKind =
   | "backend-config"
   | "contract"
   | "timeout"
+  | "outcome-unknown"
   | "unreachable"
   | "server"
   | "unknown"
@@ -205,6 +222,15 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
         "A server configuration problem is blocking the backend connection. Check the Workbench GRITGRID_AI_API_URL/token settings and the backend authentication configuration.",
     }
   }
+  if (text.includes("outcome is unknown") || text.includes("outcome unknown")) {
+    // A post-forward ambiguous mutation failure must never be
+    // reclassified as a generic retryable timeout/unavailable.
+    return {
+      kind: "outcome-unknown",
+      message:
+        "The outcome is unknown — the backend may already have applied this change. Check the persisted state before retrying; do not resubmit blindly.",
+    }
+  }
   if (status === 504 || text.includes("timed out")) {
     return { kind: "timeout", message: "The backend did not respond in time. It may be starting up or overloaded." }
   }
@@ -242,6 +268,15 @@ export function isSafeProxySegment(segment: string): boolean {
 }
 
 export const PROXY_BODY_MAX_BYTES = 256 * 1024
+export const PROXY_READ_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+export const PROXY_MUTATION_RESPONSE_MAX_BYTES = 1024 * 1024
+
+/** Content-Length precheck: a declared oversize body is rejected pre-read. */
+export function proxyContentLengthTooLarge(header: string | null): boolean {
+  if (header === null) return false
+  const value = Number(header.trim())
+  return !Number.isFinite(value) || value < 0 || value > PROXY_BODY_MAX_BYTES
+}
 
 /**
  * CSRF defence for cookie-authenticated mutations: when the browser
@@ -289,20 +324,44 @@ export function isMutationMethod(method: string): boolean {
   return method.toUpperCase() !== "GET"
 }
 
-/** Loopback/private/link-local hostnames must not be a production backend. */
+/** Loopback/private/link-local/internal hostnames must not be a production backend. */
 export function isPrivateBackendHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "")
-  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
-  if (host === "::1" || host.startsWith("fe80:") || /^[fd][0-9a-f]{2}:/.test(host)) return true
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "")
+  if (
+    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
+    || host.endsWith(".internal") || host.endsWith(".lan") || host.endsWith(".home")
+    || host.endsWith(".corp") || host.endsWith(".intranet") || host.endsWith(".home.arpa")
+  ) return true
+  const v4Private = (a: number, b: number, c: number) =>
+    a === 0 || a === 10 || a === 127
+    || (a === 169 && b === 254)
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 100 && b >= 64 && b <= 127) // CGNAT
+    || (a === 192 && b === 0 && c === 0)
+    || (a === 192 && b === 0 && c === 2) // TEST-NET-1
+    || (a === 198 && (b === 18 || b === 19)) // benchmarking
+    || (a === 198 && b === 51 && c === 100) // TEST-NET-2
+    || (a === 203 && b === 0 && c === 113) // TEST-NET-3
+    || a >= 224 // multicast + reserved
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-  if (!v4) return false
-  const [a, b] = [Number(v4[1]), Number(v4[2])]
-  return (
-    a === 0 || a === 10 || a === 127 ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  )
+  if (v4) return v4Private(Number(v4[1]), Number(v4[2]), Number(v4[3]))
+  if (host.includes(":")) {
+    if (host === "::" || host === "::1") return true
+    if (/^fe[89ab][0-9a-f]:/.test(host)) return true // fe80::/10 link-local
+    if (/^f[cd][0-9a-f]{2}:/.test(host)) return true // fc00::/7 ULA
+    if (/^ff[0-9a-f]{2}:/.test(host)) return true // multicast
+    if (host.startsWith("2001:db8:") || host === "2001:db8::") return true
+    const mapped = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
+    if (mapped) return v4Private(Number(mapped[1]), Number(mapped[2]), Number(mapped[3]))
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host)
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16)
+      const lo = parseInt(mappedHex[2], 16)
+      return v4Private(hi >> 8, hi & 0xff, lo >> 8)
+    }
+  }
+  return false
 }
 
 /**
@@ -319,6 +378,7 @@ export function backendBaseUrlAllowedForEnv(
   try {
     const url = new URL(normalized)
     return url.protocol === "https:" && !isPrivateBackendHostname(url.hostname)
+      && (url.pathname === "/" || url.pathname === "")
   } catch {
     return false
   }
