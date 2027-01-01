@@ -587,7 +587,12 @@ export async function proxyAiRequest(
     // X-Workbench-Pre-Forward marker is dropped, so a forwarded
     // response cannot spoof pre-forward; genuine pre-forward
     // markers are route-generated and never pass through here.
-    const preservedResponse = (body: Uint8Array | null): Response => {
+    // Body is Uint8Array<ArrayBuffer> (the only non-null caller passes
+    // the freshly allocated `merged` below): the wider
+    // Uint8Array<ArrayBufferLike> is not a BodyInit (TS2345, GPT
+    // review of gritgrid-workbench #47), since a SharedArrayBuffer-
+    // backed view cannot be a fetch body.
+    const preservedResponse = (body: Uint8Array<ArrayBuffer> | null): Response => {
       if (response.status === 204 || response.status === 205 || response.status === 304) {
         // Null-body statuses: constructing a Response with any body
         // (even empty) throws, which used to turn a definitive
