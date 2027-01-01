@@ -311,7 +311,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
       const result = await dispatchBusyMutation({
         latch: mutationLatchRef.current, id,
         ui: { setBusyId, syncMutationBlocked: setMutationBlocked },
-        action, isOutcomeUnknown: latchOutcomeUnknown, intent,
+        action, isOutcomeUnknown: latchOutcomeUnknown, intent, principalId: user.id,
         onSuccess: async () => { setNotice(message); await loadData(true) },
       })
       if (!result.dispatched) {
@@ -345,15 +345,17 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
             observed: record !== undefined,
             refreshed: refreshed === true,
           }
-        }, { timeoutMs: 30_000 })
-      : await reconcileAfterRefreshDetailed(latch, () => loadData(true), { timeoutMs: 30_000 })
+        }, { timeoutMs: 30_000, principalId: user?.id })
+      : await reconcileAfterRefreshDetailed(latch, () => loadData(true), { timeoutMs: 30_000, principalId: user?.id })
     syncMutationBlocked()
     if (result.reconciled) return
     if (!result.refreshRan) {
       setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change.")
     } else if (mutationLatchSnapshot(latch).outcomeUnknown) {
       setNotice(
-        result.reason === "refresh-timeout"
+        result.reason === "principal-mismatch"
+          ? "A previous change by a different signed-in user is still unreconciled. That user must sign in and reconcile it before another change — do not resubmit blindly."
+          : result.reason === "refresh-timeout"
           ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change."
           : result.reason === "evidence-mismatch" || result.reason === "evidence-malformed"
             ? "Refresh completed but did not show the exact previous change in the expected state, so it is still unreconciled and controls stay blocked. Check that record's persisted state before making another change — do not resubmit blindly."
@@ -376,7 +378,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
           submission.path === "/agents/ceo/tasks"
             ? await aiClient.createCeoTask(submission.body as { goal: string })
             : await aiClient.runObjective((submission.body as { objective: string }).objective),
-        isOutcomeUnknown: latchOutcomeUnknown,
+        isOutcomeUnknown: latchOutcomeUnknown, principalId: user.id,
         onSuccess: async (result) => {
           setCeoResult(result); setGoal("")
           setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : `CEO objective submitted; backend status: ${result.status ?? "not reported"}.`)
@@ -400,7 +402,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
         latch: mutationLatchRef.current, id: `resume:${workflowId}`,
         ui: { setBusyId, syncMutationBlocked: setMutationBlocked },
         action: () => aiClient.resumeWorkflow(workflowId),
-        isOutcomeUnknown: latchOutcomeUnknown,
+        isOutcomeUnknown: latchOutcomeUnknown, principalId: user.id,
         onSuccess: async (value) => { setCeoResult(value); setNotice(`Workflow ${workflowId} resume requested.`); await loadData(true) },
       })
       if (!dispatched.dispatched) {
