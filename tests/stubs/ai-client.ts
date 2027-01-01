@@ -34,7 +34,7 @@ export async function proxyAiRequest(
   state.upstreamBodies.push(typeof init.body === "string" ? init.body : undefined)
   if (state.upstreamError === "outcome-unknown") throw new BackendOutcomeUnknownError()
   if (state.upstreamError === "config") throw new BackendConfigError("GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable")
-  if (state.upstreamStatus === 204 || state.upstreamStatus === 205) {
+  if (state.upstreamStatus === 204 || state.upstreamStatus === 205 || state.upstreamStatus === 304) {
     return new Response(null, { status: state.upstreamStatus, headers: state.upstreamHeaders ?? {} })
   }
   return new Response(state.upstreamBody ?? JSON.stringify({ ok: state.upstreamStatus < 400 }), {
