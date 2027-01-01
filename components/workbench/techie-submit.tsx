@@ -20,10 +20,14 @@ import { aiClient } from "@/lib/ai/client"
 export function TechieSubmitPanel({
   canAct,
   signedIn,
+  principalId,
   onSubmitted,
 }: {
   canAct: boolean
   signedIn: boolean
+  /** Authenticated user id; binds an outcome-unknown hold so
+   * only that principal can reconcile it. */
+  principalId?: string
   onSubmitted?: () => void | Promise<void>
 }) {
   const [objective, setObjective] = React.useState("")
@@ -67,6 +71,7 @@ export function TechieSubmitPanel({
           || err.kind === "unavailable"
           || (err.kind === "backend" && (err.status >= 500 || err.status === 408 || err.status === 429)),
         {
+          principalId,
           // Latch held through the post-submit refresh (bounded),
           // so a second submission cannot dispatch mid-refresh.
           onSuccess: async (result) => {
@@ -107,13 +112,15 @@ export function TechieSubmitPanel({
         aiClient.getApprovals(),
       ])
       return tasks.status === "fulfilled" && approvals.status === "fulfilled"
-    }, { timeoutMs: 30_000 })
+    }, { timeoutMs: 30_000, principalId })
     syncLatch()
     setError(result.reconciled
       ? null
       : !result.refreshRan
         ? "A submission is still being sent, so reconciliation was not run. Wait for it to finish, then reconcile before submitting again."
-        : result.reason === "refresh-timeout"
+        : result.reason === "principal-mismatch"
+          ? "A previous submission by a different signed-in user is still unreconciled. That user must sign in and reconcile it before submitting again."
+          : result.reason === "refresh-timeout"
           ? "Reconciliation refresh timed out, so the previous submission is still unreconciled. Check Tasks/Approvals and try again before submitting."
           : "Reconciliation refresh did not fully succeed, so the previous submission is still unreconciled. Check Tasks/Approvals and try again before submitting.")
     if (result.reconciled) await onSubmitted?.()

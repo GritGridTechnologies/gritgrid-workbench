@@ -129,6 +129,11 @@ interface LatchState {
   activeIntent: MutationIntent | null
   /** Intent retained by an outcome-unknown settle until reconcile. */
   pendingIntent: MutationIntent | null
+  /** Authenticated principal that dispatched the in-flight op. */
+  activePrincipalId: string | null
+  /** Principal retained with an outcome-unknown hold: only that
+   * same principal may reconcile it (principal-switch barrier). */
+  pendingPrincipalId: string | null
   listeners: Set<{ listener: MutationLatchListener; active: boolean }>
   /** >0 while listeners are being notified; dispatch from inside a
    * listener is refused so notification cannot nest a dispatch. */
@@ -240,6 +245,7 @@ function tryStateOf(latch: unknown): LatchState | null {
 function acquireInternal(
   state: LatchState,
   intent: MutationIntent | null = null,
+  principalId: string | null = null,
 ): MutationLatchToken | null {
   // Refused while held, and reentrantly from inside a dispatch seam
   // (cleanup/refusal sync) or a listener notification: a nested
@@ -253,6 +259,7 @@ function acquireInternal(
   const token: MutationLatchToken = Object.freeze({ generation: state.generation })
   state.activeToken = token
   state.activeIntent = intent
+  state.activePrincipalId = principalId
   notifyListeners(state)
   return token
 }
@@ -274,7 +281,10 @@ function settleInternal(
   state.activeToken = null
   state.phase = outcome === "definite" ? "idle" : "outcome-unknown"
   state.pendingIntent = outcome === "outcome-unknown" ? state.activeIntent : null
+  state.pendingPrincipalId =
+    outcome === "outcome-unknown" ? state.activePrincipalId : null
   state.activeIntent = null
+  state.activePrincipalId = null
   state.generation += 1
   notifyListeners(state)
   return true
@@ -288,6 +298,8 @@ export class MutationLatch {
       activeToken: null,
       activeIntent: null,
       pendingIntent: null,
+      activePrincipalId: null,
+      pendingPrincipalId: null,
       listeners: new Set(),
       notifyDepth: 0,
       seamDepth: 0,
@@ -432,6 +444,15 @@ export function pendingMutationIntent(latch: MutationLatch): MutationIntent | nu
   return state.phase === "outcome-unknown" ? state.pendingIntent : null
 }
 
+/** Principal bound to the held outcome-unknown operation, if the
+ * dispatch recorded one. Surfaces must reconcile as that same
+ * principal; a different signed-in principal is refused. */
+export function pendingMutationPrincipalId(latch: MutationLatch): string | null {
+  const state = tryStateOf(latch)
+  if (!state) throw new TypeError("Expected a MutationLatch created by this module.")
+  return state.phase === "outcome-unknown" ? state.pendingPrincipalId : null
+}
+
 const sharedLatches = new Map<string, MutationLatch>()
 
 /**
@@ -533,6 +554,30 @@ export const DEFAULT_ON_SUCCESS_TIMEOUT_MS = 30_000
  */
 export const DEFAULT_RECONCILE_TIMEOUT_MS = 30_000
 
+/**
+ * Default finite bound on the action itself. Longer than the
+ * proxy mutation budget (60s upstream / 75s client) so a
+ * well-behaved action settles first; a never-settling action
+ * settles outcome-unknown at this deadline instead of wedging
+ * the latch in-flight forever. Late completion is inert.
+ */
+export const DEFAULT_ACTION_TIMEOUT_MS = 90_000
+
+/** The action did not settle within its deadline: outcome is
+ * unconfirmed (it may have been forwarded/persisted), so the
+ * latch settles outcome-unknown and blind retry is refused. */
+export class MutationActionTimeoutError extends Error {
+  readonly outcomeUnknown = true as const
+  readonly timeoutMs: number
+  constructor(timeoutMs: number) {
+    super(
+      `Mutation action did not settle within ${timeoutMs}ms; its outcome is unconfirmed.`,
+    )
+    this.name = "MutationActionTimeoutError"
+    this.timeoutMs = timeoutMs
+  }
+}
+
 const MAX_TIMEOUT_MS = 2_147_483_647
 
 function timeoutMsValid(timeoutMs: unknown): timeoutMs is number {
@@ -618,6 +663,7 @@ export type ReconcileResult =
         | "still-blocked"
         | "evidence-mismatch"
         | "evidence-malformed"
+        | "principal-mismatch"
       refreshRan: boolean
     }
 
@@ -704,7 +750,7 @@ function evidenceFault(
 async function reconcileCore(
   latch: MutationLatch,
   fetchEvidence: () => Promise<unknown>,
-  options: { timeoutMs?: number } | undefined,
+  options: { timeoutMs?: number; principalId?: string } | undefined,
   intent: MutationIntent | null,
 ): Promise<ReconcileResult> {
   const state = tryStateOf(latch)
@@ -726,10 +772,26 @@ async function reconcileCore(
   state.seamDepth += 1
   try {
     const requestedTimeoutMs = options?.timeoutMs
+    const requestedPrincipalId = options?.principalId
     if (requestedTimeoutMs !== undefined && !timeoutMsValid(requestedTimeoutMs)) {
       throw new TypeError("reconcileAfterRefresh timeoutMs must be a finite positive number.")
     }
+    if (requestedPrincipalId !== undefined &&
+        (typeof requestedPrincipalId !== "string" ||
+         requestedPrincipalId.trim() === "" || requestedPrincipalId.length > 256)) {
+      throw new TypeError("reconcile principalId must be a non-empty string.")
+    }
     const timeoutMs = requestedTimeoutMs ?? DEFAULT_RECONCILE_TIMEOUT_MS
+    // Principal-switch barrier: a hold recorded by one principal
+    // can only be reconciled by that same principal. A different
+    // (or absent) principal is refused before the refresh runs,
+    // so signing in as someone else can neither clear nor vouch
+    // for the previous principal's unconfirmed operation.
+    if (state.phase === "outcome-unknown" &&
+        state.pendingPrincipalId !== null &&
+        requestedPrincipalId !== state.pendingPrincipalId) {
+      return { reconciled: false, reason: "principal-mismatch", refreshRan: false }
+    }
     if (state.phase === "in-flight") {
       return { reconciled: false, reason: "in-flight", refreshRan: false }
     }
@@ -783,6 +845,7 @@ async function reconcileCore(
       if (state.phase === "outcome-unknown" && state.generation === capturedGeneration) {
         state.phase = "idle"
         state.pendingIntent = null
+        state.pendingPrincipalId = null
         state.generation += 1
         notifyListeners(state)
         return { reconciled: true, reason: "reconciled", refreshRan: true }
@@ -821,7 +884,7 @@ async function reconcileCore(
 export async function reconcileAfterRefreshDetailed(
   latch: MutationLatch,
   refresh: () => Promise<boolean>,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; principalId?: string },
 ): Promise<ReconcileResult> {
   return reconcileCore(latch, refresh, options, null)
 }
@@ -844,7 +907,7 @@ export async function reconcileWithEvidenceDetailed(
   latch: MutationLatch,
   intent: MutationIntent,
   fetchEvidence: () => Promise<MutationEvidence>,
-  options?: { timeoutMs?: number },
+  options?: { timeoutMs?: number; principalId?: string },
 ): Promise<ReconcileResult> {
   const state = tryStateOf(latch)
   if (!state) throw new TypeError("Expected a MutationLatch created by this module.")
@@ -1091,10 +1154,33 @@ type ActionOutcome<T> =
   | { ok: true; value: T }
   | { ok: false; error: unknown; hostileThenable: boolean }
 
-async function assimilateActionResult<T>(raw: unknown): Promise<ActionOutcome<T>> {
+const MAX_THENABLE_ASSIMILATION_DEPTH = 100
+
+async function assimilateActionResult<T>(
+  raw: unknown,
+  seen: Set<object> = new Set(),
+  depth = 0,
+): Promise<ActionOutcome<T>> {
   if (raw === null || (typeof raw !== "object" && typeof raw !== "function")) {
     return { ok: true, value: raw as T }
   }
+  // Cycle/self-resolution detection (Promise resolution
+  // semantics): a thenable resolving to itself, or A -> B -> A,
+  // would otherwise re-enter assimilation in unbounded microtask
+  // recursion and wedge dispatch in-flight forever. Reject with
+  // a stable TypeError, hostile (outcome-unknown, classifier
+  // cannot de-escalate). A fresh-thenable chain is depth-bounded
+  // for the same reason.
+  if (seen.has(raw as object) || depth > MAX_THENABLE_ASSIMILATION_DEPTH) {
+    return {
+      ok: false,
+      error: new TypeError(
+        "Mutation action thenable resolved cyclically; its outcome is unconfirmed.",
+      ),
+      hostileThenable: true,
+    }
+  }
+  seen.add(raw as object)
   let then: unknown
   try {
     then = (raw as { then?: unknown }).then
@@ -1110,7 +1196,7 @@ async function assimilateActionResult<T>(raw: unknown): Promise<ActionOutcome<T>
       // A thenable resolving to another thenable is assimilated
       // recursively; a hostile nested thenable is likewise
       // unprovable, never a definite success.
-      void assimilateActionResult<T>(value).then(resolve, (error: unknown) =>
+      void assimilateActionResult<T>(value, seen, depth + 1).then(resolve, (error: unknown) =>
         resolve({ ok: false, error, hostileThenable: true }),
       )
     }
@@ -1131,14 +1217,35 @@ async function assimilateActionResult<T>(raw: unknown): Promise<ActionOutcome<T>
   })
 }
 
-async function runAction<T>(action: () => Promise<T>): Promise<ActionOutcome<T>> {
+async function runAction<T>(
+  action: () => Promise<T>,
+  actionTimeoutMs: number,
+): Promise<ActionOutcome<T>> {
   let raw: unknown
   try {
     raw = action()
   } catch (error) {
     return { ok: false, error, hostileThenable: false }
   }
-  return assimilateActionResult<T>(raw)
+  // Finite action deadline: a never-settling action (or cyclic/
+  // hung thenable assimilation) settles outcome-unknown instead
+  // of holding the latch in-flight indefinitely. The late
+  // completion is inert — the race has resolved, onSuccess never
+  // runs for it, and it performs no settle/UI cleanup that could
+  // clear or clobber a newer operation; its rejection is
+  // observed by raceDeadline.
+  const outcome = await raceDeadline(
+    () => assimilateActionResult<T>(raw),
+    actionTimeoutMs,
+  )
+  if (outcome.timedOut) {
+    return {
+      ok: false,
+      error: new MutationActionTimeoutError(actionTimeoutMs),
+      hostileThenable: true,
+    }
+  }
+  return outcome.value
 }
 
 export interface DispatchOptions<T> {
@@ -1151,6 +1258,12 @@ export interface DispatchOptions<T> {
    * `DEFAULT_ON_SUCCESS_TIMEOUT_MS`. Invalid values fail setup
    * before dispatch (definite not-sent), never silently unbounded. */
   onSuccessTimeoutMs?: number
+  /** Finite bound on the action; defaults to
+   * `DEFAULT_ACTION_TIMEOUT_MS`. Expiry settles outcome-unknown. */
+  actionTimeoutMs?: number
+  /** Authenticated principal dispatching; retained with an
+   * outcome-unknown hold so only that principal can reconcile. */
+  principalId?: string
 }
 
 function validateDispatchOptions<T>(
@@ -1158,10 +1271,14 @@ function validateDispatchOptions<T>(
 ): {
   onSuccess?: (value: T) => Promise<void> | void
   onSuccessTimeoutMs: number
+  actionTimeoutMs: number
+  principalId: string | null
   intent: MutationIntent | null
 } {
   const onSuccess = options?.onSuccess
   const onSuccessTimeoutMs = options?.onSuccessTimeoutMs ?? DEFAULT_ON_SUCCESS_TIMEOUT_MS
+  const actionTimeoutMs = options?.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS
+  const principalId = options?.principalId ?? null
   let intent: MutationIntent | null
   try {
     intent = normalizeIntent(options?.intent)
@@ -1192,7 +1309,19 @@ function validateDispatchOptions<T>(
       new TypeError("onSuccessTimeoutMs must be a finite positive number."),
     )
   }
-  return { onSuccess, onSuccessTimeoutMs, intent }
+  if (!timeoutMsValid(actionTimeoutMs)) {
+    throw new MutationDispatchSetupError(
+      new TypeError("actionTimeoutMs must be a finite positive number."),
+    )
+  }
+  if (principalId !== null &&
+      (typeof principalId !== "string" || principalId.trim() === "" ||
+       principalId.length > 256)) {
+    throw new MutationDispatchSetupError(
+      new TypeError("principalId must be a non-empty string."),
+    )
+  }
+  return { onSuccess, onSuccessTimeoutMs, actionTimeoutMs, principalId, intent }
 }
 
 /** Run the success handler under the latch with a deadline; throws
@@ -1249,14 +1378,14 @@ export async function dispatchWithLatch<T>(
   } finally {
     state.seamDepth -= 1
   }
-  const { onSuccess, onSuccessTimeoutMs, intent } = validated
-  const token = acquireInternal(state, intent)
+  const { onSuccess, onSuccessTimeoutMs, actionTimeoutMs, principalId, intent } = validated
+  const token = acquireInternal(state, intent, principalId)
   if (!token) {
     return { dispatched: false, reason: refusalReason(state) }
   }
   state.seamDepth += 1
   try {
-    const outcome = await runAction(action)
+    const outcome = await runAction(action, actionTimeoutMs)
     if (!outcome.ok) {
       settleInternal(
         state,
@@ -1430,6 +1559,8 @@ export async function dispatchBusyMutation<T, Id>(options: {
   intent?: MutationIntent
   onSuccess?: (value: T) => Promise<void> | void
   onSuccessTimeoutMs?: number
+  actionTimeoutMs?: number
+  principalId?: string
   onUiSyncError?: (error: unknown, phase: UiSyncPhase) => void
 }): Promise<LatchDispatchResult<T>> {
   // Snapshot every option exactly once before validating/acting, so
@@ -1455,6 +1586,8 @@ export async function dispatchBusyMutation<T, Id>(options: {
     syncMutationBlocked?: (blocked: boolean) => void
     onSuccess?: (value: T) => Promise<void> | void
     onSuccessTimeoutMs: number
+    actionTimeoutMs: number
+    principalId: string | null
     intent: MutationIntent | null
   }
   try {
@@ -1465,6 +1598,8 @@ export async function dispatchBusyMutation<T, Id>(options: {
     const onUiSyncError = options?.onUiSyncError
     const onSuccessOption = options?.onSuccess
     const onSuccessTimeoutOption = options?.onSuccessTimeoutMs
+    const actionTimeoutOption = options?.actionTimeoutMs
+    const principalOption = options?.principalId
     const intentOption = options?.intent
     const setBusyId = ui?.setBusyId
     const syncMutationBlocked = ui?.syncMutationBlocked
@@ -1490,23 +1625,28 @@ export async function dispatchBusyMutation<T, Id>(options: {
     if (onUiSyncError !== undefined && typeof onUiSyncError !== "function") {
       throw new MutationDispatchSetupError(new TypeError("onUiSyncError must be a function."))
     }
-    const { onSuccess, onSuccessTimeoutMs, intent } = validateDispatchOptions({
-      onSuccess: onSuccessOption,
-      onSuccessTimeoutMs: onSuccessTimeoutOption,
-      intent: intentOption,
-    })
+    const { onSuccess, onSuccessTimeoutMs, actionTimeoutMs, principalId, intent } =
+      validateDispatchOptions({
+        onSuccess: onSuccessOption,
+        onSuccessTimeoutMs: onSuccessTimeoutOption,
+        actionTimeoutMs: actionTimeoutOption,
+        principalId: principalOption,
+        intent: intentOption,
+      })
     snapshot = {
       id, action, isOutcomeUnknown, onUiSyncError,
-      setBusyId, syncMutationBlocked, onSuccess, onSuccessTimeoutMs, intent,
+      setBusyId, syncMutationBlocked, onSuccess, onSuccessTimeoutMs,
+      actionTimeoutMs, principalId, intent,
     }
   } finally {
     state.seamDepth -= 1
   }
   const {
     id, action, isOutcomeUnknown, onUiSyncError,
-    setBusyId, syncMutationBlocked, onSuccess, onSuccessTimeoutMs, intent,
+    setBusyId, syncMutationBlocked, onSuccess, onSuccessTimeoutMs,
+    actionTimeoutMs, principalId, intent,
   } = snapshot
-  const token = acquireInternal(state, intent)
+  const token = acquireInternal(state, intent, principalId)
   if (!token) {
     state.seamDepth += 1
     try {
@@ -1543,7 +1683,7 @@ export async function dispatchBusyMutation<T, Id>(options: {
       settleInternal(state, token, "definite")
       throw new MutationDispatchSetupError(setupFault)
     }
-    const outcome = await runAction(action)
+    const outcome = await runAction(action, actionTimeoutMs)
     if (!outcome.ok) {
       settleInternal(
         state,

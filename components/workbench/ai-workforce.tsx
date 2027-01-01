@@ -282,7 +282,7 @@ export function AiWorkforce() {
         ui: { syncMutationBlocked: setMutationBlocked },
         action,
         isOutcomeUnknown: latchOutcomeUnknown,
-        intent,
+        intent, principalId: user.id,
         onSuccess: async () => { setNotice(success); await loadData(true) },
       })
       if (!result.dispatched) {
@@ -322,15 +322,17 @@ export function AiWorkforce() {
             observed: record !== undefined,
             refreshed: refreshed === true,
           }
-        }, { timeoutMs: 30_000 })
-      : await reconcileAfterRefreshDetailed(latch, () => loadData(true), { timeoutMs: 30_000 })
+        }, { timeoutMs: 30_000, principalId: user?.id })
+      : await reconcileAfterRefreshDetailed(latch, () => loadData(true), { timeoutMs: 30_000, principalId: user?.id })
     syncMutationBlocked()
     if (result.reconciled) return
     if (!result.refreshRan) {
       setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change.")
     } else if (mutationLatchSnapshot(latch).outcomeUnknown) {
       setNotice(
-        result.reason === "refresh-timeout"
+        result.reason === "principal-mismatch"
+          ? "A previous change by a different signed-in user is still unreconciled. That user must sign in and reconcile it before another change — do not resubmit blindly."
+          : result.reason === "refresh-timeout"
           ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change."
           : result.reason === "evidence-mismatch" || result.reason === "evidence-malformed"
             ? "Refresh completed but did not show the exact previous change in the expected state, so it is still unreconciled and controls stay blocked. Check that record's persisted state before making another change — do not resubmit blindly."
@@ -357,7 +359,7 @@ export function AiWorkforce() {
           setObjectiveResult(null)
           return aiClient.runObjective(objective.trim())
         },
-        isOutcomeUnknown: latchOutcomeUnknown,
+        isOutcomeUnknown: latchOutcomeUnknown, principalId: user.id,
         onSuccess: async (value) => {
           setObjectiveResult(value)
           setNotice("Objective submitted to the CEO orchestrator.")
