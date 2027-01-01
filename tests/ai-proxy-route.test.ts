@@ -547,7 +547,7 @@ test("route query: allowlisted parameters pass through canonically rebuilt", asy
     ["approvals?status=pending", ["approvals"], "/approvals?status=pending"],
     ["events?limit=100", ["events"], "/events?limit=100"],
     ["runs?limit=1", ["runs"], "/runs?limit=1"],
-    ["runs?limit=1000", ["runs"], "/runs?limit=1000"],
+    ["runs?limit=100", ["runs"], "/runs?limit=100"],
     ["memory?query=hello%20world", ["memory"], "/memory?query=hello%20world"],
     // Encoded separators stay inside the value and are re-encoded.
     ["memory?query=a%26b%3Dc", ["memory"], "/memory?query=a%26b%3Dc"],
@@ -577,6 +577,8 @@ test("route query: unknown/speculative/duplicate/oversized params fail closed pr
     ["tasks?status=running&", ["tasks"]], // empty segment
     ["tasks?status=a=b", ["tasks"]], // raw second =
     ["events?limit=0", ["events"]],
+    ["events?limit=101", ["events"]], // GPT ceiling 100 (#50)
+    ["runs?limit=1000", ["runs"]],
     ["events?limit=1001", ["events"]],
     ["events?limit=01", ["events"]],
     ["events?limit=-1", ["events"]],
