@@ -204,6 +204,96 @@ INSERT INTO workbench_owner_audit (id, request_id, actor_id, target_id, action, 
 SELECT $1, NULL, u.id, u.id, $3, $4 FROM workbench_users u
 WHERE u.id = $2 AND u.role = 'OWNER'
 RETURNING id`
+/** Atomic fixed-window rate-limit reservation (params: keyHash,
+ * windowSeconds). Returns the reserved count + window identity so a
+ * success can release exactly its own reservation; an expired window
+ * restarts at 1 in the same statement (real rollover, #84 P2). */
+export const RATE_LIMIT_RESERVE_SQL = `
+INSERT INTO workbench_rate_limits (key_hash, window_start, count)
+VALUES ($1, NOW(), 1)
+ON CONFLICT (key_hash) DO UPDATE SET
+  count = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => $2)
+               THEN 1 ELSE workbench_rate_limits.count + 1 END,
+  window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => $2)
+               THEN NOW() ELSE workbench_rate_limits.window_start END
+RETURNING count, window_start`
+
+/** Release one reservation in its own window only (params: keyHash,
+ * windowStart); a rolled-over window is never decremented. */
+export const RATE_LIMIT_RELEASE_SQL = `
+UPDATE workbench_rate_limits SET count = count - 1
+WHERE key_hash = $1 AND window_start = $2 AND count > 0`
+
+/** Step-up password hash for an Active OWNER not in forced rotation. */
+export const STEP_UP_PASSWORD_HASH_SQL = `
+SELECT password_hash FROM workbench_users
+WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
+  AND must_change_password = FALSE LIMIT 1`
+
+export type StepUpActor = { id: string; role: string; status: string }
+export type StepUpDeps = {
+  reserve: (actorId: string) => Promise<{ count: number; windowStart: string | null }>
+  release: (actorId: string, windowStart: string | null) => Promise<void>
+  passwordHash: (actorId: string) => Promise<string | null>
+  comparePassword: (password: string, hash: string) => Promise<boolean>
+  audit: (actorId: string, action: string, context: string) => Promise<void>
+  notifyThreshold: (actorId: string, context: string) => Promise<void>
+  dummyHash: string
+  logFailure?: (actorId: string, context: string, reason: string) => void
+}
+export type StepUpResult =
+  | { ok: true }
+  | { ok: false; reason: "unauthorized" | "required" }
+
+/**
+ * The actual step-up flow (#84 P2 seam): production auth-server wires
+ * DB/bcrypt/outbox deps; integration tests wire the same production
+ * SQL against a disposable DB. Failure-only cap: reserve atomically
+ * (parallel guesses cannot exceed the cap), release on success and
+ * on blocked attempts, fixed window never extended, blocked (21+)
+ * never reach password comparison, threshold notification exactly
+ * once per window, every failure/block durably audited. Identical
+ * for both owners. Audit/notify failures never turn a failure into
+ * a success (fail closed).
+ */
+export async function verifyStepUpFlow(
+  actor: StepUpActor | null | undefined,
+  stepUpPassword: unknown,
+  rawContext: string,
+  deps: StepUpDeps,
+): Promise<StepUpResult> {
+  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
+    return { ok: false, reason: "unauthorized" }
+  if (!stepUpPasswordAcceptable(stepUpPassword))
+    return { ok: false, reason: "required" }
+  const context = sanitizeAuditDetail(rawContext)
+  const reservation = await deps.reserve(actor.id)
+  const disposition = stepUpAttemptDisposition(reservation.count)
+  if (disposition.blocked) {
+    await deps.release(actor.id, reservation.windowStart).catch(() => undefined)
+    deps.logFailure?.(actor.id, context, "rate-limited")
+    await deps.audit(actor.id, disposition.auditAction, context).catch(() => undefined)
+    return { ok: false, reason: "required" }
+  }
+  const hash = await deps.passwordHash(actor.id)
+  let ok = false
+  try {
+    ok = await deps.comparePassword(stepUpPassword, hash ?? deps.dummyHash)
+  } catch {
+    await deps.release(actor.id, reservation.windowStart).catch(() => undefined)
+    return { ok: false, reason: "required" }
+  }
+  if (hash && ok) {
+    await deps.release(actor.id, reservation.windowStart).catch(() => undefined)
+    return { ok: true }
+  }
+  deps.logFailure?.(actor.id, context, "mismatch")
+  await deps.audit(actor.id, disposition.auditAction, context).catch(() => undefined)
+  if (disposition.notifyThreshold)
+    await deps.notifyThreshold(actor.id, context).catch(() => undefined)
+  return { ok: false, reason: "required" }
+}
+
 
 /**
  * Persisted purpose discriminator for workbench_password_resets rows

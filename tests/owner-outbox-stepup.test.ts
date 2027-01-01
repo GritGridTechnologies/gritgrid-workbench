@@ -4,7 +4,9 @@ import test from "node:test"
 import {
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
-  STEP_UP_AUDIT_SQL, STEP_UP_MAX_ATTEMPTS, stepUpAttemptDisposition,
+  STEP_UP_AUDIT_SQL, STEP_UP_MAX_ATTEMPTS, STEP_UP_WINDOW_SECONDS,
+  RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL, STEP_UP_PASSWORD_HASH_SQL,
+  stepUpAttemptDisposition, verifyStepUpFlow,
   dedupeRecipients, isNotificationOutboxKind,
   sanitizeAuditDetail, validId,
 } from "../lib/auth-flow.ts"
@@ -174,8 +176,9 @@ test("step-up boundary: 19/20 evaluated as failed, 21+ blocked rate-limited, bot
   } finally { await db.close() }
   // Source pin: blocked path audits durably, threshold via disposition.
   const server = read("lib/auth-server.ts")
-  assert.match(server, /stepUpAttemptDisposition\(reservation\.count\)/)
-  assert.match(server, /disposition\.notifyThreshold/)
+  assert.match(server, /verifyStepUpFlow\(actor, stepUpPassword, rawContext/)
+  assert.match(read("lib/auth-flow.ts"), /stepUpAttemptDisposition\(reservation\.count\)/)
+  assert.match(read("lib/auth-flow.ts"), /disposition\.notifyThreshold/)
   assert.doesNotMatch(server, /reservation\.count >= STEP_UP_MAX_ATTEMPTS/)
 })
 
@@ -219,4 +222,149 @@ test("source pins: failure-only step-up, no retry on governance read, actor name
   // Seed count refusal precedes any DB connection (GPT 8289710697).
   const seed = read("scripts/seed-owners.mjs")
   assert.ok(seed.indexOf("emails.length !== OWNER_CAP") < seed.indexOf("neon(databaseUrl)"))
+})
+
+/**
+ * #84 P2 integration: exercise the ACTUAL verifyStepUpFlow (the same
+ * function auth-server wires to Neon/bcrypt/outbox) against PGlite
+ * using the exact production reserve/release/lookup/audit SQL.
+ * Password comparison and threshold notification are counting stubs;
+ * everything else (counts, window, audit rows) is persisted state.
+ * PGlite is single-connection: concurrent calls serialise at the DB,
+ * so true two-connection concurrency remains NOT proven.
+ */
+async function stepUpHarness() {
+  const { db, seedUser } = await outboxDb()
+  const { createHash, randomUUID } = await import("node:crypto")
+  await seedUser("USR-owner1")
+  await seedUser("USR-owner2")
+  await db.query("UPDATE workbench_users SET password_hash='hash-'||id")
+  const compares = new Map<string, number>()
+  const notifications: Array<[string, string]> = []
+  const keyHash = (actorId: string) =>
+    createHash("sha256").update(`ratelimit:stepup:${actorId}`).digest("hex")
+  const deps = {
+    reserve: async (actorId: string) => {
+      const r = await db.query(RATE_LIMIT_RESERVE_SQL,
+        [keyHash(actorId), STEP_UP_WINDOW_SECONDS])
+      const row = r.rows[0] as any
+      return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
+    },
+    release: async (actorId: string, windowStart: string | null) => {
+      if (windowStart) await db.query(RATE_LIMIT_RELEASE_SQL, [keyHash(actorId), windowStart])
+    },
+    passwordHash: async (actorId: string) => {
+      const r = await db.query(STEP_UP_PASSWORD_HASH_SQL, [actorId])
+      return (r.rows[0] as any)?.password_hash ?? null
+    },
+    comparePassword: async (password: string, hash: string) => {
+      compares.set(hash, (compares.get(hash) ?? 0) + 1)
+      return password === "correct-password" && hash.startsWith("hash-USR-")
+    },
+    audit: async (actorId: string, action: string, context: string) => {
+      await db.query(STEP_UP_AUDIT_SQL, [randomUUID(), actorId, action, context])
+    },
+    notifyThreshold: async (actorId: string, context: string) => {
+      notifications.push([actorId, context])
+    },
+    dummyHash: "dummy",
+  }
+  const actor = (id: string) => ({ id, role: "OWNER", status: "Active" })
+  const attempt = (id: string, password: string, ctx = "request-reject:REQ-1") =>
+    verifyStepUpFlow(actor(id), password, ctx, deps)
+  const storedCount = async (id: string) => {
+    const r = await db.query(
+      "SELECT count FROM workbench_rate_limits WHERE key_hash=$1", [keyHash(id)])
+    return (r.rows[0] as any)?.count ?? 0
+  }
+  const auditRows = async (id: string) => {
+    const r = await db.query(
+      `SELECT action,detail FROM workbench_owner_audit
+       WHERE actor_id=$1 ORDER BY created_at, detail`, [id])
+    return r.rows as Array<{ action: string; detail: string }>
+  }
+  return { db, attempt, storedCount, auditRows, compares, notifications, keyHash }
+}
+
+test("step-up integration: 19/20/21+ end-to-end both owners, notify once, blocked never compared", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      for (let i = 1; i <= 22; i++) {
+        const ctx = i === 20 ? "promote-execute:REQ-9\r\nForged: yes" : `ctx:${i}`
+        const r = await h.attempt(id, "wrong-password", ctx)
+        assert.deepEqual(r, { ok: false, reason: "required" }, `${id} attempt ${i}`)
+        if (i === 19) {
+          assert.equal(await h.storedCount(id), 19)
+          assert.equal(h.notifications.filter(([a]) => a === id).length, 0)
+        }
+        if (i === 20) {
+          assert.equal(await h.storedCount(id), 20, "20th evaluated failure persists")
+          assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+            "threshold notification exactly once at 20")
+        }
+        if (i > 20) {
+          assert.equal(await h.storedCount(id), 20, "blocked attempts release, count not inflated")
+          assert.equal(h.notifications.filter(([a]) => a === id).length, 1, "no repeat notify")
+        }
+      }
+      assert.equal(h.compares.get(`hash-${id}`), 20,
+        "password compared only for evaluated attempts 1..20, never 21+")
+      const rows = await h.auditRows(id)
+      assert.equal(rows.length, 22, "every attempt durably audited")
+      assert.deepEqual(rows.slice(0, 20).map((r) => r.action),
+        Array(20).fill("step-up-failed"), "19 and 20 are failed, not rate-limited")
+      assert.deepEqual(rows.slice(20).map((r) => r.action),
+        ["step-up-rate-limited", "step-up-rate-limited"])
+      assert.ok(rows.every((r) => !/[\r\n]/.test(r.detail)), "context sanitised in audit")
+      assert.ok(rows.some((r) => r.detail.includes("promote-execute:REQ-9")),
+        "sanitised action context persisted")
+    }
+  } finally { await h.db.close() }
+})
+
+test("step-up integration: success releases reservation; concurrent guesses capped at 20 evaluated", async () => {
+  const h = await stepUpHarness()
+  try {
+    // Successes never count: repeated correct step-ups leave count 0.
+    for (let i = 0; i < 5; i++)
+      assert.deepEqual(await h.attempt("USR-owner1", "correct-password"), { ok: true })
+    assert.equal(await h.storedCount("USR-owner1"), 0, "successful reservation released")
+    assert.equal((await h.auditRows("USR-owner1")).length, 0, "success writes no failure audit")
+    // 25 concurrent wrong guesses: exactly 20 evaluated, 5 blocked.
+    const results = await Promise.all(
+      Array.from({ length: 25 }, () => h.attempt("USR-owner2", "wrong-password")))
+    assert.ok(results.every((r) => !r.ok))
+    assert.equal(h.compares.get("hash-USR-owner2"), 20,
+      "concurrent reservations do not let evaluated failures exceed cap")
+    assert.equal(await h.storedCount("USR-owner2"), 20)
+    assert.equal(h.notifications.filter(([a]) => a === "USR-owner2").length, 1)
+    const rows = await h.auditRows("USR-owner2")
+    assert.equal(rows.filter((r) => r.action === "step-up-failed").length, 20)
+    assert.equal(rows.filter((r) => r.action === "step-up-rate-limited").length, 5)
+  } finally { await h.db.close() }
+})
+
+test("step-up integration: real fixed-window rollover resets count and re-arms one notification", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (let i = 0; i < 21; i++) await h.attempt("USR-owner1", "wrong-password")
+    assert.equal(await h.storedCount("USR-owner1"), 20)
+    assert.equal(h.notifications.length, 1)
+    // Expire the stored window; the next reserve must roll over in SQL.
+    await h.db.query(
+      "UPDATE workbench_rate_limits SET window_start = NOW() - make_interval(secs => $2) WHERE key_hash=$1",
+      [h.keyHash("USR-owner1"), STEP_UP_WINDOW_SECONDS + 1])
+    const comparesBefore = h.compares.get("hash-USR-owner1") ?? 0
+    await h.attempt("USR-owner1", "wrong-password")
+    assert.equal(await h.storedCount("USR-owner1"), 1, "rollover restarts stored count at 1")
+    assert.equal((h.compares.get("hash-USR-owner1") ?? 0) - comparesBefore, 1,
+      "first attempt in new window is evaluated again")
+    assert.equal(h.notifications.length, 1, "no notification at count 1 of new window")
+    for (let i = 0; i < 19; i++) await h.attempt("USR-owner1", "wrong-password")
+    assert.equal(await h.storedCount("USR-owner1"), 20)
+    assert.equal(h.notifications.length, 2, "exactly one new threshold notification in new window")
+    await h.attempt("USR-owner1", "wrong-password")
+    assert.equal(h.notifications.length, 2, "blocked in new window does not re-notify")
+  } finally { await h.db.close() }
 })
