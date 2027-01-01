@@ -43,10 +43,16 @@ register(`data:text/javascript,${encodeURIComponent(loaderSource)}`, {
 
 const route = await import("../app/api/ai/[...path]/route.ts")
 
-async function call(method: "GET" | "POST", path: string, role: WorkbenchRole | null) {
+async function call(
+  method: "GET" | "POST",
+  path: string,
+  role: WorkbenchRole | null,
+  upstreamStatus = 200,
+) {
   const state = routeTestState()
   state.sessionRole = role
   state.upstreamCalls = []
+  state.upstreamStatus = upstreamStatus
   const request = {
     method,
     nextUrl: new URL(`http://workbench.test/api/ai/${path}`),
@@ -108,7 +114,7 @@ test("route: OWNER approval decision -> allowed, approver token kind", async () 
 test("route: GET /health remains intentionally public (logged out)", async () => {
   const { response, upstream } = await call("GET", "health", null)
   assert.equal(response.status, 200)
-  assert.deepEqual(upstream, [{ path: "/health", method: "GET", tokenKind: "general" }])
+  assert.deepEqual(upstream, [{ path: "/health", method: "GET", tokenKind: "none" }])
 })
 
 test("route: logged-out GET orchestrator/catalog -> 401, upstream not called", async () => {
@@ -125,4 +131,29 @@ test("route: POST orchestrator/catalog -> 405 before auth/upstream, even OWNER",
     const { response, upstream } = await call("POST", "orchestrator/catalog", role)
     assert.equal(response.status, 405); assert.equal(upstream.length, 0)
   }
+})
+
+test("route: OWNER approval decision upstream 403 -> 502 backend-auth diagnostic, names only", async () => {
+  const { response, upstream } = await call("POST", "approvals/1/approve", "OWNER", 403)
+  assert.equal(response.status, 502)
+  const body = await response.json() as { detail: string }
+  assert.match(body.detail, /authentication failed/)
+  assert.match(body.detail, /GRITGRID_AI_APPROVER_TOKEN/)
+  assert.match(body.detail, /API_PRINCIPAL_TOKENS/)
+  assert.match(body.detail, /workbench-approver/)
+  assert.deepEqual(upstream, [{ path: "/approvals/1/approve", method: "POST", tokenKind: "approver" }])
+})
+
+test("route: non-decision upstream 403 passes through unchanged (no approver diagnostic)", async () => {
+  const { response } = await call("GET", "tasks", "EMPLOYEE", 403)
+  assert.equal(response.status, 403)
+  const body = await response.json() as { detail?: string }
+  assert.doesNotMatch(String(body.detail ?? ""), /GRITGRID_AI_APPROVER_TOKEN/)
+})
+
+test("route: OWNER approval decision upstream 401 -> 502 approver diagnostic (unchanged)", async () => {
+  const { response } = await call("POST", "approvals/1/reject", "OWNER", 401)
+  assert.equal(response.status, 502)
+  const body = await response.json() as { detail: string }
+  assert.match(body.detail, /GRITGRID_AI_APPROVER_TOKEN/)
 })

@@ -93,6 +93,21 @@ async function handle(
         { status: 502, headers: noStore },
       )
     }
+    if (decision && response.status === 403) {
+      // An upstream 403 on an approval decision means the approver
+      // credential was accepted as an identity but not authorised as
+      // the workbench-approver principal (or vice versa). Surface a
+      // backend-auth diagnostic naming both sides (names only, never
+      // values) instead of a bare forbidden that blames the session.
+      // Non-decision 403s pass through unchanged below.
+      return NextResponse.json(
+        {
+          detail:
+            "AI backend authentication failed for approval decision (upstream 403); check GRITGRID_AI_APPROVER_TOKEN matches the workbench-approver principal in backend API_PRINCIPAL_TOKENS",
+        },
+        { status: 502, headers: noStore },
+      )
+    }
     return new NextResponse(payload, {
       status: response.status,
       headers: {

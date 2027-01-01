@@ -39,7 +39,7 @@ import type {
 import { cn } from "@/lib/utils"
 import { TechieSubmitPanel } from "@/components/workbench/techie-submit"
 import { LiveWorkforceMap } from "@/components/workbench/live-workforce-map"
-import { canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
+import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
   deriveBackendStatus,
@@ -154,7 +154,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     const [healthResult, agentsResult, tasksResult, approvalsResult, artifactsResult, providersResult, statusResult, runsResult, eventsResult] = results
     const errorStatusOf = (result: PromiseSettledResult<unknown>) => result.status === "fulfilled" ? null : result.reason instanceof AiApiError ? result.reason.status : 0
     setResourceErrorStatuses({ agents: errorStatusOf(agentsResult), tasks: errorStatusOf(tasksResult), providers: errorStatusOf(providersResult), approvals: errorStatusOf(approvalsResult), artifacts: errorStatusOf(artifactsResult), runs: errorStatusOf(runsResult), events: errorStatusOf(eventsResult), status: errorStatusOf(statusResult) })
-    setHealthOk(healthResult.status === "fulfilled")
+    // A fulfilled health request whose body reports degraded /
+    // database not_configured is not healthy (honest status).
+    setHealthOk(healthResult.status === "fulfilled" && backendHealthIsOk(healthResult.value))
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
     if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
     if (approvalsResult.status === "fulfilled") {
@@ -167,7 +169,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (eventsResult.status === "fulfilled") setEvents(eventsResult.value)
     if (statusResult.status === "fulfilled") setStatus(statusResult.value)
     const resourceResults = results.slice(1)
-    if (healthResult.status === "rejected") {
+    if (healthResult.status === "fulfilled" && !backendHealthIsOk(healthResult.value)) {
+      setError("Backend health is degraded: the health endpoint responded, but its body reports a degraded status or an unconfigured/unavailable database. Protected data may fail until the backend configuration is corrected.")
+    } else if (healthResult.status === "rejected") {
       // Classify precisely: auth/config/contract failures are not downtime.
       setError(errorMessage(healthResult.reason, "Backend unavailable. Check the API connection."))
     } else if (resourceResults.every((result) => result.status === "rejected")) {

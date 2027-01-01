@@ -21,9 +21,10 @@ export async function proxyAiRequest(
   init: RequestInit = {},
   tokenKind = "general",
 ): Promise<Response> {
-  routeTestState().upstreamCalls.push({ path, method: init.method ?? "GET", tokenKind })
-  return new Response(JSON.stringify({ ok: true }), {
-    status: 200,
+  const state = routeTestState()
+  state.upstreamCalls.push({ path, method: init.method ?? "GET", tokenKind })
+  return new Response(JSON.stringify({ ok: state.upstreamStatus < 400 }), {
+    status: state.upstreamStatus,
     headers: { "Content-Type": "application/json" },
   })
 }
