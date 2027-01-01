@@ -3,8 +3,10 @@ export const dynamic = "force-dynamic"
 export const revalidate = 0
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0" }
 import {
-  AuthError, dbRateLimited, decidePendingUser, listOwners, listPendingUsers,
-  listPromotableUsers, promoteUserToOwner, requireRole,
+  AuthError, countersignOwnerChange, dbRateLimited, decidePendingUser,
+  executeOwnerDemotion, executeOwnerPromotion, initiateOwnerDemotion,
+  listOwnerGovernance, listOwners, listPendingUsers,
+  listPromotableUsers, promoteUserToOwner, rejectOwnerChange, requireRole,
 } from "@/lib/auth-server"
 import { clientIp, originAllowed } from "@/lib/auth-flow"
 
@@ -19,13 +21,14 @@ import { clientIp, originAllowed } from "@/lib/auth-flow"
  */
 export async function GET() {
   try {
-    await requireRole(["OWNER"])
-    const [pending, promotable, owners] = await Promise.all([
+    const session = await requireRole(["OWNER"])
+    const [pending, promotable, owners, governance] = await Promise.all([
       listPendingUsers(),
       listPromotableUsers(),
       listOwners(),
+      listOwnerGovernance(session.user),
     ])
-    return NextResponse.json({ pending, promotable, owners }, { headers: noStoreHeaders })
+    return NextResponse.json({ pending, promotable, owners, governance }, { headers: noStoreHeaders })
   } catch (error) {
     const status = error instanceof AuthError ? error.status : 503
     return NextResponse.json({ detail: "Not available" }, { status, headers: noStoreHeaders })
@@ -46,17 +49,27 @@ export async function POST(request: Request) {
   }
   const body = await request.json().catch(() => ({}))
   const userId = typeof body.userId === "string" ? body.userId : ""
-  const action =
-    body.action === "approve" || body.action === "reject" || body.action === "promote-owner"
-      ? body.action
-      : null
-  if (!userId || userId.length > 200 || !action)
+  const OWNER_ACTIONS = [
+    "approve", "reject", "promote-owner", "execute-promotion",
+    "demote-owner", "execute-demotion", "countersign-owner-change",
+    "reject-owner-change",
+  ] as const
+  const action = (OWNER_ACTIONS as readonly string[]).includes(body.action) ? body.action : null
+  const requestId = typeof body.requestId === "string" ? body.requestId : ""
+  // Step-up password is forwarded only to the server verifier; it is
+  // never logged, stored, or echoed. Body role/status claims ignored.
+  const stepUpPassword = typeof body.stepUpPassword === "string" ? body.stepUpPassword : undefined
+  if (!action || (userId.length > 200) || (requestId.length > 200))
     return NextResponse.json({ detail: "userId and action are required" }, { status: 400, headers: noStoreHeaders })
   try {
     const result =
-      action === "promote-owner"
-        ? await promoteUserToOwner(session.user, userId)
-        : await decidePendingUser(userId, action)
+      action === "promote-owner" ? await promoteUserToOwner(session.user, userId, stepUpPassword)
+      : action === "execute-promotion" ? await executeOwnerPromotion(session.user, userId, requestId, stepUpPassword)
+      : action === "demote-owner" ? await initiateOwnerDemotion(session.user, userId, stepUpPassword)
+      : action === "execute-demotion" ? await executeOwnerDemotion(session.user, userId, requestId, stepUpPassword)
+      : action === "countersign-owner-change" ? await countersignOwnerChange(session.user, requestId, stepUpPassword)
+      : action === "reject-owner-change" ? await rejectOwnerChange(session.user, requestId, stepUpPassword)
+      : await decidePendingUser(userId, action)
     return NextResponse.json(result, { headers: noStoreHeaders })
   } catch (error) {
     if (error instanceof AuthError)

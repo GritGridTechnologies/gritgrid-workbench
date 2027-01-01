@@ -239,43 +239,52 @@ export const FORGOT_PASSWORD_GENERIC_MESSAGE =
   "If an active account exists for that email, a password-reset link has been sent. It expires in 15 minutes."
 
 /**
- * Second-owner promotion (pure decision + the single SQL statement that
- * executes it; lib/auth-server.ts runs the statement, tests run the exact
- * same statement against PGlite with the real migrations).
+ * Option C equal-owner governance (owner-confirmed 2027-01-01: both
+ * owners have the same permission; a promoted owner is NOT lesser.
+ * GPT ratification G-Q2-1..9 still owed -- this is a draft for
+ * review, not a claim of ratification).
  *
- * Authority model: promotion is NEVER self-service, NEVER email-token
- * based, and never mints a temporary password. The only caller is the
- * OWNER-session-gated pending-approvals route, and the SQL re-verifies
- * the actor row in the database (Active OWNER, not in forced password
- * change) inside the same statement, so a stale or forged in-process
- * actor object cannot promote anyone.
+ * Parity: authority keys off role='OWNER' alone everywhere
+ * (lib/permissions.ts, requireRole, this module). No owner row is
+ * distinguished as original vs promoted; either owner may initiate
+ * every guarded action below under identical rules.
  *
- * Eligible targets, decided atomically in one UPDATE:
- *   - Pending (email-verified, awaiting approval) -> Active + OWNER
- *   - Active MANAGER/EMPLOYEE -> OWNER (status unchanged)
- *   - Active OWNER -> idempotent no-op success (already-owner)
- * Everything else fails closed: Rejected, Disabled, Unverified,
- * unknown role/status, a missing target, a non-owner actor, and any
- * target still in forced first-login password change (they must set
- * their own password before receiving owner authority; promotion never
- * clears must_change_password).
- *
- * Session decision: getSession() reads the role fresh from the DB on
- * every request, so a promoted account's existing sessions would gain
- * OWNER instantly. That is deliberately NOT left to happen silently:
- * the same statement revokes the target's sessions and invalidates
- * outstanding approval tokens, login/signup OTPs and password-reset
- * tokens, so the new owner signs in again (password + emailed OTP)
- * and no pre-activation session row can become valid on activation.
- * The idempotent already-owner path revokes nothing.
- *
- * Audit decision: there is no audit table in the auth schema and this
- * slice adds no migration, so auth-server emits one structured log
- * event per attempt (actor id, target id, from-role/from-status,
- * outcome, revocation counts; no email/name). A durable, queryable
- * audit record needs a schema migration and is a separate,
- * owner-approved slice — log-only audit is an explicit residual.
+ * Guards, symmetric for both owners:
+ *   - Cap: at most OWNER_CAP (2) Active OWNERs, re-checked inside
+ *     every transition statement under an advisory transaction lock
+ *     that serialises owner-governance statements, so concurrent
+ *     promotions cannot both pass the cap check. No onward chain
+ *     minting past the cap.
+ *   - Active-account-first: only an Active MANAGER/EMPLOYEE (not in
+ *     forced password change) may be promoted. Pending accounts are
+ *     approved to Active first through the normal queue.
+ *   - Two-phase + cooling-off: initiation (step-up password re-auth
+ *     in lib/auth-server.ts) creates a request executable only after
+ *     24h and within 7 days; execution needs fresh step-up again.
+ *   - Countersign: demotion requires the OTHER owner to countersign
+ *     (self-demotion: the remaining owner; demoting the other: that
+ *     owner consents). Promotion bootstrap has exactly one owner by
+ *     construction (cap 2, target not yet owner), so no second owner
+ *     exists to countersign; step-up + cooling-off + notify-both +
+ *     veto-by-rejection substitute, documented for GPT ratification.
+ *     After promotion both owners are equal, including initiating a
+ *     demotion/promotion under these same rules.
+ *   - Demotion guard: never below 1 owner (demotion requires >=2),
+ *     demoted role is MANAGER, target sessions/approval tokens/
+ *     OTPs/reset tokens are revoked in the same statement (session
+ *     rotation; password itself is never set by another person).
+ *   - Durable audit: every initiation/countersign/rejection/
+ *     execution inserts an append-only workbench_owner_audit row in
+ *     the same statement as the transition (migration 0004, draft,
+ *     not applied by this PR). Log-only audit is superseded.
+ *   - Notification: lib/auth-server.ts emails both owners (and the
+ *     target) via the existing fail-closed Resend path; mail failure
+ *     never rolls back or fakes a transition.
  */
+export const OWNER_CAP = 2
+export const OWNER_COOLING_OFF_MS = 24 * 60 * 60 * 1000
+export const OWNER_CHANGE_REQUEST_TTL_MS = 7 * 24 * 60 * 60 * 1000
+
 export type OwnerPromotionActor = { id: string; role: string; status: string }
 export type OwnerPromotionTarget = {
   id: string
@@ -293,13 +302,13 @@ export type OwnerPromotionDecision =
         | "target-not-found"
         | "target-ineligible"
         | "target-must-change-password"
+        | "owner-cap-reached"
     }
-
-const PROMOTABLE_ROLES: ReadonlySet<string> = new Set(["OWNER", "MANAGER", "EMPLOYEE"])
 
 export function ownerPromotionDecision(
   actor: OwnerPromotionActor,
   target: OwnerPromotionTarget | null | undefined,
+  ownerCount: number = 1,
 ): OwnerPromotionDecision {
   if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
     return { kind: "denied", reason: "actor-not-owner" }
@@ -307,27 +316,176 @@ export function ownerPromotionDecision(
   if (target.status === "Active" && target.role === "OWNER") return { kind: "already-owner" }
   if (target.mustChangePassword)
     return { kind: "denied", reason: "target-must-change-password" }
-  const eligible =
-    PROMOTABLE_ROLES.has(target.role) &&
-    (target.status === "Pending" ||
-      (target.status === "Active" && target.role !== "OWNER"))
-  if (!eligible) return { kind: "denied", reason: "target-ineligible" }
-  // An Active OWNER actor can only be their own target in the
-  // already-owner case above; anything else claiming the actor's id is
-  // an inconsistent snapshot and fails closed.
   if (target.id === actor.id) return { kind: "denied", reason: "target-ineligible" }
+  // Active-account-first: Pending/Rejected/Disabled/Unverified and
+  // unknown roles fail closed.
+  const eligible =
+    target.status === "Active" && (target.role === "MANAGER" || target.role === "EMPLOYEE")
+  if (!eligible) return { kind: "denied", reason: "target-ineligible" }
+  if (!Number.isInteger(ownerCount) || ownerCount < 1 || ownerCount >= OWNER_CAP)
+    return { kind: "denied", reason: "owner-cap-reached" }
   return { kind: "promote", fromRole: target.role, fromStatus: target.status }
 }
 
+export type OwnerDemotionDecision =
+  | { kind: "demote" }
+  | { kind: "denied"; reason: "actor-not-owner" | "target-not-owner" | "last-owner" }
+
+export function ownerDemotionDecision(
+  actor: OwnerPromotionActor,
+  target: OwnerPromotionTarget | null | undefined,
+  ownerCount: number,
+): OwnerDemotionDecision {
+  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
+    return { kind: "denied", reason: "actor-not-owner" }
+  if (!target || target.status !== "Active" || target.role !== "OWNER")
+    return { kind: "denied", reason: "target-not-owner" }
+  if (!Number.isInteger(ownerCount) || ownerCount < 2)
+    return { kind: "denied", reason: "last-owner" }
+  return { kind: "demote" }
+}
+
+const OWNER_GOVERNANCE_LOCK = `SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))`
+
 /**
- * One statement, parameters $1 = actor user id, $2 = target user id.
- * Actor authority, target eligibility, the role/status transition and
- * session/token revocation all commit or fail together. The target row
- * is locked (FOR UPDATE) so a concurrent approve/reject/promote of the
- * same account serializes instead of interleaving.
+ * Initiate a promote/demote request. Params:
+ * $1 requestId, $2 auditId, $3 actorId, $4 targetId, $5 kind.
+ * One statement: lock, actor/target/cap eligibility, request insert
+ * (not_before = NOW()+24h cooling-off, expires +7d) and audit insert
+ * commit or fail together. Step-up re-auth is verified by the caller
+ * immediately before; authority is re-verified here from the DB row.
+ */
+export const OWNER_CHANGE_INITIATE_SQL = `
+WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
+actor AS (
+  SELECT id FROM workbench_users
+  WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
+    AND must_change_password = FALSE
+),
+target AS (
+  SELECT id, name, email, role AS from_role, status AS from_status,
+         must_change_password
+  FROM workbench_users WHERE id = $4 FOR UPDATE
+),
+counts AS (
+  SELECT
+    (SELECT COUNT(*)::int FROM workbench_users
+      WHERE role = 'OWNER' AND status = 'Active') AS owner_count,
+    (SELECT COUNT(*)::int FROM workbench_owner_change_requests
+      WHERE kind = 'promote' AND status IN ('pending', 'countersigned')
+        AND expires_at > NOW()) AS live_promotes
+),
+eligible AS (
+  SELECT t.id FROM target t, actor a, counts c, gov_lock
+  WHERE t.must_change_password = FALSE
+    AND (($5 = 'promote' AND t.id <> a.id AND t.from_status = 'Active'
+          AND t.from_role IN ('MANAGER', 'EMPLOYEE')
+          AND c.owner_count < ${OWNER_CAP}
+          AND c.owner_count + c.live_promotes < ${OWNER_CAP})
+      OR ($5 = 'demote' AND t.from_status = 'Active'
+          AND t.from_role = 'OWNER' AND c.owner_count >= 2))
+),
+ins AS (
+  INSERT INTO workbench_owner_change_requests
+    (id, kind, initiator_id, target_id, status, not_before, expires_at)
+  SELECT $1, $5, $3, eligible.id, 'pending',
+         NOW() + interval '24 hours', NOW() + interval '7 days'
+  FROM eligible RETURNING id, not_before, expires_at
+),
+audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $2, ins.id, $3, t.id,
+         CASE WHEN $5 = 'promote' THEN 'promote-initiated' ELSE 'demote-initiated' END,
+         t.from_role, CASE WHEN $5 = 'promote' THEN 'OWNER' ELSE 'MANAGER' END,
+         t.from_status, 'Active'
+  FROM ins, target t RETURNING id
+)
+SELECT
+  EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
+  t.id AS target_id, t.name AS target_name, t.email AS target_email,
+  t.from_role, t.from_status, t.must_change_password,
+  (SELECT owner_count FROM counts) AS owner_count,
+  EXISTS (SELECT 1 FROM ins) AS initiated,
+  (SELECT not_before FROM ins) AS not_before,
+  (SELECT expires_at FROM ins) AS expires_at
+FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
+
+/**
+ * Countersign a demotion. Params: $1 requestId, $2 auditId, $3 actorId.
+ * Only the owner who did not initiate may countersign (for
+ * demote-other that is the target owner consenting; for self-demote
+ * the remaining owner). Promotion requests cannot be countersigned
+ * (bootstrap has no second owner; see header).
+ */
+export const OWNER_CHANGE_COUNTERSIGN_SQL = `
+WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
+actor AS (
+  SELECT id FROM workbench_users
+  WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
+    AND must_change_password = FALSE
+),
+req AS (
+  SELECT r.id, r.initiator_id, r.target_id FROM workbench_owner_change_requests r, actor a, gov_lock
+  WHERE r.id = $1 AND r.kind = 'demote' AND r.status = 'pending'
+    AND r.initiator_id <> a.id AND r.expires_at > NOW()
+  FOR UPDATE OF r
+),
+upd AS (
+  UPDATE workbench_owner_change_requests r
+  SET status = 'countersigned', countersigner_id = $3
+  FROM req WHERE r.id = req.id RETURNING r.id, r.target_id
+),
+audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role)
+  SELECT $2, upd.id, $3, upd.target_id, 'demote-countersigned', 'OWNER', 'MANAGER'
+  FROM upd RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
+       EXISTS (SELECT 1 FROM upd) AS countersigned,
+       (SELECT target_id FROM upd) AS target_id`
+
+/**
+ * Reject/cancel a live request. Params: $1 requestId, $2 auditId,
+ * $3 actorId. Any Active OWNER may reject (initiator cancels, the
+ * other owner vetoes during cooling-off) -- symmetric by design.
+ */
+export const OWNER_CHANGE_REJECT_SQL = `
+WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
+actor AS (
+  SELECT id FROM workbench_users
+  WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
+    AND must_change_password = FALSE
+),
+req AS (
+  SELECT r.id, r.target_id, r.kind FROM workbench_owner_change_requests r, actor a, gov_lock
+  WHERE r.id = $1 AND r.status IN ('pending', 'countersigned')
+  FOR UPDATE OF r
+),
+upd AS (
+  UPDATE workbench_owner_change_requests r SET status = 'rejected'
+  FROM req WHERE r.id = req.id RETURNING r.id, r.target_id, r.kind
+),
+audit AS (
+  INSERT INTO workbench_owner_audit (id, request_id, actor_id, target_id, action)
+  SELECT $2, upd.id, $3, upd.target_id, 'request-rejected' FROM upd RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
+       EXISTS (SELECT 1 FROM upd) AS rejected,
+       (SELECT target_id FROM upd) AS target_id,
+       (SELECT kind FROM upd) AS kind`
+
+/**
+ * Execute a cooled-off promotion. Params:
+ * $1 actorId (must be initiator), $2 targetId, $3 requestId, $4 auditId.
+ * Cap, eligibility, cooling-off and expiry are re-checked under the
+ * governance lock in the same statement as the role transition,
+ * session/token rotation, request completion and audit insert.
  */
 export const OWNER_PROMOTION_SQL = `
-WITH actor AS (
+WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
+actor AS (
   SELECT id FROM workbench_users
   WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
     AND must_change_password = FALSE
@@ -337,16 +495,34 @@ target AS (
          must_change_password
   FROM workbench_users WHERE id = $2 FOR UPDATE
 ),
+req AS (
+  SELECT r.id FROM workbench_owner_change_requests r, gov_lock
+  WHERE r.id = $3 AND r.kind = 'promote' AND r.status = 'pending'
+    AND r.initiator_id = $1 AND r.target_id = $2
+    AND r.not_before <= NOW() AND r.expires_at > NOW()
+  FOR UPDATE OF r
+),
 promoted AS (
   UPDATE workbench_users u
   SET role = 'OWNER', status = 'Active', updated_at = NOW()
-  FROM target t, actor a
+  FROM target t, actor a, req
   WHERE u.id = t.id AND t.id <> a.id
-    AND t.must_change_password = FALSE
-    AND t.from_role IN ('OWNER', 'MANAGER', 'EMPLOYEE')
-    AND (t.from_status = 'Pending'
-         OR (t.from_status = 'Active' AND t.from_role <> 'OWNER'))
+    AND t.must_change_password = FALSE AND t.from_status = 'Active'
+    AND t.from_role IN ('MANAGER', 'EMPLOYEE')
+    AND (SELECT COUNT(*) FROM workbench_users
+          WHERE role = 'OWNER' AND status = 'Active') < ${OWNER_CAP}
   RETURNING u.id
+),
+req_done AS (
+  UPDATE workbench_owner_change_requests r
+  SET status = 'executed', executed_at = NOW()
+  FROM promoted WHERE r.id = $3 RETURNING r.id
+),
+audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $4, $3, $1, t.id, 'promote-executed', t.from_role, 'OWNER', t.from_status, 'Active'
+  FROM promoted, target t RETURNING id
 ),
 revoked_sessions AS (
   DELETE FROM workbench_sessions
@@ -371,12 +547,115 @@ SELECT
   EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
   t.id AS target_id, t.name AS target_name, t.email AS target_email,
   t.from_role, t.from_status, t.must_change_password,
+  (SELECT COUNT(*)::int FROM workbench_users
+    WHERE role = 'OWNER' AND status = 'Active')
+    + CASE WHEN EXISTS (SELECT 1 FROM promoted) THEN 1 ELSE 0 END AS owner_count,
   EXISTS (SELECT 1 FROM promoted) AS promoted,
   (SELECT COUNT(*)::int FROM revoked_sessions) AS revoked_sessions,
   (SELECT COUNT(*)::int FROM invalidated_approval_tokens) AS invalidated_approval_tokens,
   (SELECT COUNT(*)::int FROM consumed_otps) AS consumed_otps,
   (SELECT COUNT(*)::int FROM invalidated_resets) AS invalidated_resets
 FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
+
+/**
+ * Execute a countersigned, cooled-off demotion to MANAGER. Params:
+ * $1 actorId (initiator), $2 targetId, $3 requestId, $4 auditId.
+ * Never demotes the last owner; rotation + audit are atomic.
+ */
+export const OWNER_DEMOTION_SQL = `
+WITH gov_lock AS (${OWNER_GOVERNANCE_LOCK}),
+actor AS (
+  SELECT id FROM workbench_users
+  WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
+    AND must_change_password = FALSE
+),
+target AS (
+  SELECT id, name, email, role AS from_role, status AS from_status,
+         must_change_password
+  FROM workbench_users WHERE id = $2 FOR UPDATE
+),
+req AS (
+  SELECT r.id FROM workbench_owner_change_requests r, gov_lock
+  WHERE r.id = $3 AND r.kind = 'demote' AND r.status = 'countersigned'
+    AND r.initiator_id = $1 AND r.target_id = $2
+    AND r.countersigner_id IS NOT NULL AND r.countersigner_id <> $1
+    AND r.not_before <= NOW() AND r.expires_at > NOW()
+  FOR UPDATE OF r
+),
+demoted AS (
+  UPDATE workbench_users u
+  SET role = 'MANAGER', updated_at = NOW()
+  FROM target t, actor a, req
+  WHERE u.id = t.id AND t.from_status = 'Active' AND t.from_role = 'OWNER'
+    AND (SELECT COUNT(*) FROM workbench_users
+          WHERE role = 'OWNER' AND status = 'Active') >= 2
+  RETURNING u.id
+),
+req_done AS (
+  UPDATE workbench_owner_change_requests r
+  SET status = 'executed', executed_at = NOW()
+  FROM demoted WHERE r.id = $3 RETURNING r.id
+),
+audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $4, $3, $1, t.id, 'demote-executed', 'OWNER', 'MANAGER', t.from_status, 'Active'
+  FROM demoted, target t RETURNING id
+),
+revoked_sessions AS (
+  DELETE FROM workbench_sessions
+  WHERE user_id IN (SELECT id FROM demoted) RETURNING id
+),
+invalidated_approval_tokens AS (
+  UPDATE workbench_approval_tokens SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM demoted) AND used_at IS NULL RETURNING nonce
+),
+consumed_otps AS (
+  UPDATE workbench_login_otps SET consumed_at = NOW()
+  WHERE user_id IN (SELECT id FROM demoted) AND consumed_at IS NULL RETURNING id
+),
+invalidated_resets AS (
+  UPDATE workbench_password_resets SET used_at = NOW()
+  WHERE user_id IN (SELECT id FROM demoted) AND used_at IS NULL RETURNING id
+)
+SELECT
+  EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
+  t.id AS target_id, t.name AS target_name, t.email AS target_email,
+  t.from_role, t.from_status, t.must_change_password,
+  (SELECT COUNT(*)::int FROM workbench_users
+    WHERE role = 'OWNER' AND status = 'Active')
+    - CASE WHEN EXISTS (SELECT 1 FROM demoted) THEN 1 ELSE 0 END AS owner_count,
+  EXISTS (SELECT 1 FROM demoted) AS demoted,
+  (SELECT COUNT(*)::int FROM revoked_sessions) AS revoked_sessions,
+  (SELECT COUNT(*)::int FROM invalidated_approval_tokens) AS invalidated_approval_tokens,
+  (SELECT COUNT(*)::int FROM consumed_otps) AS consumed_otps,
+  (SELECT COUNT(*)::int FROM invalidated_resets) AS invalidated_resets
+FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
+
+/** OWNER-only bounded audit read. Params: $1 actorId, $2 limit. */
+export const OWNER_AUDIT_QUERY_SQL = `
+SELECT a.id, a.request_id, a.actor_id, a.target_id, a.action,
+       a.from_role, a.to_role, a.from_status, a.to_status, a.created_at
+FROM workbench_owner_audit a
+WHERE EXISTS (SELECT 1 FROM workbench_users u
+  WHERE u.id = $1 AND u.role = 'OWNER' AND u.status = 'Active'
+    AND u.must_change_password = FALSE)
+ORDER BY a.created_at DESC, a.id DESC
+LIMIT $2`
+
+export type OwnerChangeInitiateRow = {
+  actor_is_owner: boolean
+  target_id: string | null
+  target_name: string | null
+  target_email: string | null
+  from_role: string | null
+  from_status: string | null
+  must_change_password: boolean | null
+  owner_count: number
+  initiated: boolean
+  not_before: string | null
+  expires_at: string | null
+}
 
 /** Q1 guarded completions: snapshot role must still match at
  * completion, under FOR SHARE conflicting with promotion FOR UPDATE.
@@ -420,6 +699,7 @@ SELECT id FROM updated`
 
 export type OwnerPromotionRow = {
   actor_is_owner: boolean
+  owner_count?: number
   target_id: string | null
   target_name: string | null
   target_email: string | null
@@ -452,6 +732,7 @@ export function ownerPromotionOutcome(
           mustChangePassword: row.must_change_password === true,
         }
       : null,
+    typeof row.owner_count === "number" ? row.owner_count : 1,
   )
 }
 
@@ -475,16 +756,15 @@ export function ownerPromotionOutcome(
  *   runs inside the guarded completion statement gated on the
  *   updated row, so a stale completion deletes nothing; there is no
  *   unconditional by-user_id cleanup after the guarded UPDATE.
- * Q2 is NOT changed here: full-OWNER equality, chain minting,
- * log-only audit and no demotion/step-up remain disposition-only,
- * pending GPT/owner ratification. No migration.
+ * Q2 Option C (equal owners) is implemented by the governance
+ * statements above; GPT ratification G-Q2-1..9 still owed.
  */
 
-/** Params: id,userId,challengeHash,codeHash,expiresAt,snapshotRole. */
+/** Params: id,userId,challengeHash,codeHash,expiresAt,snapshotRole,snapshotPasswordHash. */
 export const LOGIN_OTP_MINT_SQL = `
 WITH guard AS (
   SELECT id FROM workbench_users
-  WHERE id = $2 AND role = $6 AND status = 'Active'
+  WHERE id = $2 AND role = $6 AND status = 'Active' AND password_hash = $7
   FOR SHARE
 ),
 invalidated AS (
@@ -514,12 +794,12 @@ INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpos
 SELECT $1, guard.id, $3, $4, 'SIGNUP_VERIFY', $5 FROM guard
 RETURNING id`
 
-/** Params: id,userId,tokenHash,expiresAt,snapshotRole. */
+/** Params: id,userId,tokenHash,expiresAt,snapshotRole,snapshotPasswordHash. */
 export const FORGOT_RESET_MINT_SQL = `
 WITH guard AS (
   SELECT id FROM workbench_users
   WHERE id = $2 AND role = $5 AND status = 'Active'
-    AND must_change_password = FALSE
+    AND must_change_password = FALSE AND password_hash = $6
   FOR SHARE
 ),
 invalidated AS (
