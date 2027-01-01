@@ -2,9 +2,7 @@ import { NextResponse, type NextRequest } from "next/server"
 import {
   authGateDecision,
   isPublicAuthPath,
-  isTrustedRequestOrigin,
-  sessionCookieHeader,
-  SESSION_VERIFY_TIMEOUT_MS,
+  verifySessionCookie,
 } from "@/lib/auth-gate"
 
 /**
@@ -33,40 +31,12 @@ async function sessionIsValid(
   request: NextRequest,
   sessionCookieValue: string,
 ): Promise<boolean> {
-  // Never send the session cookie to an origin other than the
-  // configured Workbench origin (spoofed-Host defence); fail closed.
-  if (
-    !isTrustedRequestOrigin(
-      request.nextUrl.origin,
-      process.env.WORKBENCH_BASE_URL,
-    )
-  ) {
-    return false
-  }
-  const controller = new AbortController()
-  const timer = setTimeout(
-    () => controller.abort(),
-    SESSION_VERIFY_TIMEOUT_MS,
-  )
-  try {
-    const response = await fetch(new URL("/api/auth/session", request.url), {
-      // Forward only the session cookie, never the whole Cookie header.
-      headers: { cookie: sessionCookieHeader(sessionCookieValue) },
-      cache: "no-store",
-      signal: controller.signal,
-    })
-    if (!response.ok) return false
-    const payload = (await response.json().catch(() => null)) as
-      | { user?: unknown }
-      | null
-    return (
-      typeof payload?.user === "object" && payload.user !== null
-    )
-  } catch {
-    return false
-  } finally {
-    clearTimeout(timer)
-  }
+  return verifySessionCookie({
+    requestOrigin: request.nextUrl.origin,
+    configuredBaseUrl: process.env.WORKBENCH_BASE_URL,
+    sessionCookieValue,
+    fetchFn: (url, init) => fetch(url, init),
+  })
 }
 
 export async function middleware(request: NextRequest) {

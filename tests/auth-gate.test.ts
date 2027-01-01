@@ -11,6 +11,7 @@ import {
   PUBLIC_AUTH_PATHS,
   sessionCookieHeader,
   SESSION_VERIFY_TIMEOUT_MS,
+  verifySessionCookie,
 } from "../lib/auth-gate.ts"
 
 const PROTECTED = [
@@ -133,4 +134,59 @@ test("session cookie is sent only to the configured origin", () => {
   assert.equal(isTrustedRequestOrigin("https://workbench.gritgrid.in", "not a url"), false)
   assert.equal(isTrustedRequestOrigin("http://localhost:3000", undefined), true)
   assert.equal(isTrustedRequestOrigin("http://localhost:3000", ""), true)
+})
+
+test("session verification: success, failure, malformed, hang all fail closed", async () => {
+  const base = {
+    requestOrigin: "https://workbench.gritgrid.in",
+    configuredBaseUrl: "https://workbench.gritgrid.in",
+    sessionCookieValue: "tok123",
+  }
+  let seenUrl = ""
+  let seenCookie = ""
+  const ok = await verifySessionCookie({
+    ...base,
+    fetchFn: async (url, init) => {
+      seenUrl = url
+      seenCookie = init.headers.cookie
+      return { ok: true, json: async () => ({ user: { id: "u1" } }) }
+    },
+  })
+  assert.equal(ok, true)
+  assert.equal(seenUrl, "https://workbench.gritgrid.in/api/auth/session")
+  assert.equal(seenCookie, "gg_session=tok123")
+
+  for (const fetchFn of [
+    async () => ({ ok: false, json: async () => ({ user: { id: "u1" } }) }),
+    async () => ({ ok: true, json: async () => ({ user: null }) }),
+    async () => ({ ok: true, json: async () => ({ user: "u1" }) }),
+    async () => ({ ok: true, json: async () => { throw new Error("bad json") } }),
+    async () => { throw new Error("network down") },
+  ]) {
+    assert.equal(await verifySessionCookie({ ...base, fetchFn }), false)
+  }
+
+  // Hung auth endpoint: abort timeout fails closed, does not hang.
+  const hung = await verifySessionCookie({
+    ...base,
+    timeoutMs: 20,
+    fetchFn: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")))
+      }),
+  })
+  assert.equal(hung, false)
+
+  // Untrusted origin: cookie is never sent (fetch not called).
+  let called = false
+  const spoofed = await verifySessionCookie({
+    ...base,
+    requestOrigin: "https://evil.example",
+    fetchFn: async () => {
+      called = true
+      return { ok: true, json: async () => ({ user: { id: "u1" } }) }
+    },
+  })
+  assert.equal(spoofed, false)
+  assert.equal(called, false)
 })

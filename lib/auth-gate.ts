@@ -127,3 +127,55 @@ export function isTrustedRequestOrigin(
     return false
   }
 }
+
+export type SessionVerifyFetch = (
+  url: string,
+  init: {
+    headers: { cookie: string }
+    cache: "no-store"
+    signal: AbortSignal
+  },
+) => Promise<{ ok: boolean; json: () => Promise<unknown> }>
+
+/**
+ * Verify a presented session cookie against GET /api/auth/session.
+ * Fail closed on every path: untrusted origin (cookie never sent),
+ * non-OK response, malformed payload, non-object user, network
+ * error, or timeout abort. Fetch is injected so middleware
+ * behaviour is unit-testable without a Next.js server.
+ */
+export async function verifySessionCookie(input: {
+  requestOrigin: string
+  configuredBaseUrl: string | undefined
+  sessionCookieValue: string
+  fetchFn: SessionVerifyFetch
+  timeoutMs?: number
+}): Promise<boolean> {
+  if (!isTrustedRequestOrigin(input.requestOrigin, input.configuredBaseUrl)) {
+    return false
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(
+    () => controller.abort(),
+    input.timeoutMs ?? SESSION_VERIFY_TIMEOUT_MS,
+  )
+  try {
+    const response = await input.fetchFn(
+      `${input.requestOrigin}/api/auth/session`,
+      {
+        headers: { cookie: sessionCookieHeader(input.sessionCookieValue) },
+        cache: "no-store",
+        signal: controller.signal,
+      },
+    )
+    if (!response.ok) return false
+    const payload = (await response.json().catch(() => null)) as
+      | { user?: unknown }
+      | null
+    return typeof payload?.user === "object" && payload.user !== null
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
