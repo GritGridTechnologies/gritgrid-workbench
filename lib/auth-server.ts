@@ -24,7 +24,8 @@ import {
   STEP_UP_WINDOW_SECONDS,
   STEP_UP_AUDIT_SQL, RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL,
   STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow, stepUpPasswordAcceptable,
-  RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, notifyOwnersAndTargetFlow,
+  RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, parseRateLimitStateRow,
+  verifyRateLimitRelease, notifyOwnersAndTargetFlow, notifyDeliveryIncomplete,
   validId, dedupeRecipients,
   isNotificationOutboxKind,
 } from "./auth-flow"
@@ -162,13 +163,20 @@ async function dbRateLimitState(key: string, windowSeconds: number) {
   const rows = (await sql.query(RATE_LIMIT_STATE_SQL,
     [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number; window_start: string }>
   if (rows.length === 0) return null
-  return parseRateLimitReserveRow(rows[0])
+  return parseRateLimitStateRow(rows[0])
 }
 
-async function dbRateLimitRelease(key: string, windowStart: string | null) {
-  if (!windowStart) return
+async function dbRateLimitRelease(
+  key: string, windowStart: string | null,
+): Promise<boolean> {
+  if (!windowStart) return false
   const sql = database()
-  await sql.query(RATE_LIMIT_RELEASE_SQL, [hashToken(`ratelimit:${key}`), windowStart])
+  const rows = (await sql.query(RATE_LIMIT_RELEASE_SQL,
+    [hashToken(`ratelimit:${key}`), windowStart])) as Array<{ count: number; window_start: string }>
+  if (rows.length === 1) return verifyRateLimitRelease(rows, windowStart, null)
+  // Zero-row: only already-gone state counts as released (R551C-1).
+  const state = await dbRateLimitState(key, STEP_UP_WINDOW_SECONDS)
+  return verifyRateLimitRelease(rows, windowStart, state)
 }
 
 function cookieOptions() {
@@ -619,8 +627,13 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
         `Step-up authentication for an owner account was blocked after repeated failed attempts (${context}). ` +
         "If this was not you, sign in and review owner governance immediately.")
     },
-    reserveFault: (actorId) =>
-      dbRateLimitReserve(`stepup-fault:${actorId}`, STEP_UP_WINDOW_SECONDS),
+    // Fault budget keyed to the MAIN window identity (R551C-4):
+    // a fresh main window gets a fresh budget, and faults inside
+    // one main window share one budget however they straddle time.
+    reserveFault: (actorId, mainWindowStart) =>
+      dbRateLimitReserve(
+        `stepup-fault:${actorId}:${mainWindowStart ?? "unknown"}`,
+        STEP_UP_WINDOW_SECONDS),
     reservationState: (actorId) =>
       dbRateLimitState(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS),
     dummyHash: DUMMY_PASSWORD_HASH,
@@ -689,6 +702,7 @@ async function notifyOwnersAndTarget(
       const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
       return owners.map((o) => o.email)
     },
+    fallbackEmails: actor ? [actor.email] : [],
     sendToRecipient: (to) => sendViaOutbox("owner-change", to, subject, body),
     onFailure: () => console.error(JSON.stringify(
       { event: "workbench-notify-failed", kind: "owner-change" })),
@@ -759,18 +773,31 @@ async function initiateOwnerChange(
     throw new Error("This owner change cannot be initiated.")
   }
   const verb = kind === "promote" ? "promotion to owner" : "demotion from owner"
-  const mail = await notifyOwnersAndTarget(actor, row.target_email,
+  const mail = signalGovernanceNotify(await notifyOwnersAndTarget(actor, row.target_email,
     `Workbench owner ${verb} initiated`,
     `An owner initiated a ${verb} for ${sanitizeDisplayName(row.target_name ?? "")}. ` +
       `It cannot take effect for 24 hours${kind === "demote" ? " and requires the other owner to countersign" : ""}. ` +
       `Any owner may reject it during the cooling-off period. If you did not expect this, sign in and reject it immediately.`,
-  )
+  ), "owner-governance")
   return {
     requestId, kind, status: "pending" as const,
     notBefore: row.not_before ? new Date(row.not_before).toISOString() : null,
     expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
     emailRecipients: mail.recipients, emailsSent: mail.sent,
+    emailIncomplete: notifyDeliveryIncomplete(mail),
   }
+}
+
+/** Signal incomplete governance delivery at every caller
+ * (R551C-3); committed transition is never misreported as failed. */
+function signalGovernanceNotify(
+  mail: { recipients: number; sent: number; incomplete?: boolean }, context: string,
+) {
+  if (notifyDeliveryIncomplete(mail))
+    console.error(JSON.stringify({
+      event: "workbench-governance-notify-incomplete", context,
+      recipients: mail.recipients, sent: mail.sent }))
+  return mail
 }
 
 /** Initiate promotion (phase 1). Execution is a separate guarded call. */
@@ -794,11 +821,11 @@ export async function countersignOwnerChange(actor: AuthUser, requestId: string,
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This owner change cannot be countersigned.")
   }
-  const mail = await notifyOwnersAndTarget(actor, row.target_email,
+  const mail = signalGovernanceNotify(await notifyOwnersAndTarget(actor, row.target_email,
     "Workbench owner demotion countersigned",
     `The other owner countersigned a pending owner demotion of ${sanitizeDisplayName(row.target_name ?? "")} (request ${requestId}). ` +
-    "It can only execute after the 24-hour cooling-off period, and any owner may still reject it before execution.")
-  return { requestId, status: "countersigned" as const, emailRecipients: mail.recipients, emailsSent: mail.sent }
+    "It can only execute after the 24-hour cooling-off period, and any owner may still reject it before execution."), "owner-governance")
+  return { requestId, status: "countersigned" as const, emailRecipients: mail.recipients, emailsSent: mail.sent, emailIncomplete: notifyDeliveryIncomplete(mail) }
 }
 
 export async function rejectOwnerChange(actor: AuthUser, requestId: string, stepUpPassword?: unknown) {
@@ -813,10 +840,10 @@ export async function rejectOwnerChange(actor: AuthUser, requestId: string, step
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This owner change cannot be rejected.")
   }
-  const mail = await notifyOwnersAndTarget(actor, row.target_email,
+  const mail = signalGovernanceNotify(await notifyOwnersAndTarget(actor, row.target_email,
     "Workbench owner change rejected",
-    `A pending owner ${row.kind === "demote" ? "demotion" : "promotion"} of ${sanitizeDisplayName(row.target_name ?? "")} (request ${requestId}) was rejected and will not take effect.`)
-  return { requestId, status: "rejected" as const, emailRecipients: mail.recipients, emailsSent: mail.sent }
+    `A pending owner ${row.kind === "demote" ? "demotion" : "promotion"} of ${sanitizeDisplayName(row.target_name ?? "")} (request ${requestId}) was rejected and will not take effect.`), "owner-governance")
+  return { requestId, status: "rejected" as const, emailRecipients: mail.recipients, emailsSent: mail.sent, emailIncomplete: notifyDeliveryIncomplete(mail) }
 }
 
 export async function executeOwnerPromotion(
@@ -834,15 +861,16 @@ export async function executeOwnerPromotion(
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This account cannot be promoted to owner.")
   }
-  const mail = await notifyOwnersAndTarget(actor, row.target_email,
+  const mail = signalGovernanceNotify(await notifyOwnersAndTarget(actor, row.target_email,
     "Workbench owner promotion executed",
     `Hi ${sanitizeDisplayName(row.target_name ?? "")}, your Workbench account now has owner access, equal to the other owner. ` +
       `All previous sessions were revoked. Sign in with your previous password and the emailed one-time code; ` +
     `you must set a new password before any owner access is granted. ` +
-      `If you did not expect this, tell the other owner immediately.`)
+      `If you did not expect this, tell the other owner immediately.`), "owner-governance")
   return {
     status: "Active" as const, role: "OWNER" as const, promoted: true,
     alreadyOwner: false, emailRecipients: mail.recipients, emailsSent: mail.sent,
+    emailIncomplete: notifyDeliveryIncomplete(mail),
     emailSent: mail.sent > 0,
   }
 }
@@ -862,12 +890,13 @@ export async function executeOwnerDemotion(
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This account cannot be demoted from owner.")
   }
-  const mail = await notifyOwnersAndTarget(actor, row.target_email,
+  const mail = signalGovernanceNotify(await notifyOwnersAndTarget(actor, row.target_email,
     "Workbench owner demotion executed",
-    "An owner account was demoted to manager after countersign and cooling-off. All its sessions were revoked; sign in again with your own password. If you did not expect this, tell the remaining owner immediately.")
+    "An owner account was demoted to manager after countersign and cooling-off. All its sessions were revoked; sign in again with your own password. If you did not expect this, tell the remaining owner immediately."), "owner-governance")
   return {
     status: "Active" as const, role: "MANAGER" as const, demoted: true,
     emailRecipients: mail.recipients, emailsSent: mail.sent,
+    emailIncomplete: notifyDeliveryIncomplete(mail),
   }
 }
 
