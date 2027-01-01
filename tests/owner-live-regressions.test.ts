@@ -1,9 +1,9 @@
-import test from "node:test"
+import test, { mock } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { resourceCopy, dashboardMetric, deriveBackendStatus } from "../lib/workbench-ui-state.ts"
 import { forgotPasswordEligible, passwordResetRejection, PASSWORD_MIN_LENGTH } from "../lib/auth-flow.ts"
-import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, MutationResolvedOutcomeUnknownError, dispatchBusyMutation, dispatchWithLatch, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefresh, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch } from "../lib/mutation-latch.ts"
+import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, MutationResolvedOutcomeUnknownError, DEFAULT_RECONCILE_TIMEOUT_MS, dispatchBusyMutation, dispatchWithLatch, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefresh, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch } from "../lib/mutation-latch.ts"
 
 // Owner live test 2026-12-22: 38 tasks loaded, refresh failed, retry loaded.
 test("tasks: 38-row success -> failed refresh preserves -> retry clears stale", () => {
@@ -1128,16 +1128,23 @@ test("reconcile evidence bypasses: generic/evidence paths enforce pending intent
   assert.equal(fetches, 0)
   assert.equal(idle.blocked, false)
 
-  // (d) Intent without expectedStatuses: dispatch records it, but
-  // evidence reconcile refuses (pending or omitted status proves
-  // nothing), fetch not run, latch stays held.
+  // (d) Id-bearing intent without expectedStatuses is rejected
+  // at dispatch setup (definite not-sent, action never invoked,
+  // latch untouched) instead of recording an unreconcilable
+  // trap; evidence reconcile with such an intent likewise
+  // refuses without running the fetch. (Stronger semantics than
+  // the #60 recording behaviour — Astra 6584200062 P2-1.)
   const weakIntent = { kind: "approval-decision", id: 7 }
   const weak = new MutationLatch()
+  let weakActionCalls = 0
   await assert.rejects(dispatchBusyMutation({
     latch: weak, id: 7, ui: fakeDashboardUi(), intent: weakIntent,
-    action: async () => { throw new Error("lost") },
+    action: async () => { weakActionCalls += 1; throw new Error("lost") },
     isOutcomeUnknown: () => true,
-  }), /lost/)
+  }), (error: unknown) => error instanceof MutationDispatchSetupError)
+  assert.equal(weakActionCalls, 0)
+  assert.equal(weak.blocked, false)
+  assert.equal(pendingMutationIntent(weak), null)
   for (const evidence of [
     { kind: "approval-decision", id: 7, status: "pending", observed: true, refreshed: true },
     { kind: "approval-decision", id: 7, observed: true, refreshed: true },
@@ -1146,14 +1153,8 @@ test("reconcile evidence bypasses: generic/evidence paths enforce pending intent
     assert.deepEqual(await reconcileWithEvidenceDetailed(weak, weakIntent,
       async () => evidence as never),
       { reconciled: false, reason: "evidence-mismatch", refreshRan: false })
-    assert.equal(weak.outcomeUnknown, true)
+    assert.equal(weak.blocked, false)
   }
-  // A stronger caller intent differing from the recorded weak one
-  // is likewise refused: evidence answers for the recorded intent.
-  assert.deepEqual(await reconcileWithEvidenceDetailed(weak, intent,
-    async () => ({ kind: "approval-decision", id: 7, status: "approved", observed: true, refreshed: true })),
-    { reconciled: false, reason: "evidence-mismatch", refreshRan: false })
-  assert.equal(weak.outcomeUnknown, true)
 })
 
 // Astra 6583985016 N1: the refresh callback itself cannot
@@ -1341,4 +1342,273 @@ test("latch P3: duplicate listener, intent getter, hostile thenable", async () =
   assert.equal(latch3.inFlight, false)
   assert.equal(latch3.outcomeUnknown, true)
   assert.equal(await reconcileAfterRefresh(latch3, async () => true), true)
+})
+
+// Astra formal 6584200062 / GPT 8284174778 on gritgrid-workbench
+// #60 (CHANGES REQUIRED P2): weak id-bearing intent trap and
+// hostile action thenable, plus the fix-or-carry rows (options
+// getter, hung refresh default deadline, cleanup generation-
+// skip signal, residual verdict shapes). Every test below fails
+// against the verbatim #60 latch and passes on this successor.
+test("#60 P2-1: weak id-bearing intent rejected at setup on both seams", async () => {
+  for (const weakIntent of [
+    { kind: "approval-decision", id: 7 },
+    { kind: "task-cancel", id: "task-9", expectedStatuses: [] as string[] },
+  ]) {
+    const latch = new MutationLatch()
+    let calls = 0
+    await assert.rejects(dispatchWithLatch(latch, async () => {
+      calls += 1
+      return "sent"
+    }, () => true, { intent: weakIntent as never }),
+    (error: unknown) => error instanceof MutationDispatchSetupError)
+    assert.equal(calls, 0)
+    assert.equal(latch.blocked, false)
+    // The latch is untouched: a well-formed dispatch still works
+    // and its unknown outcome is evidence-reconcilable.
+    const strong = { ...weakIntent, expectedStatuses: ["approved"] }
+    await assert.rejects(dispatchWithLatch(latch, async () => {
+      throw new Error("lost")
+    }, () => true, { intent: strong }))
+    assert.equal(latch.outcomeUnknown, true)
+    assert.deepEqual(await reconcileWithEvidenceDetailed(latch, strong,
+      async () => ({
+        kind: strong.kind, id: strong.id, status: "approved",
+        observed: true, refreshed: true,
+      })),
+    { reconciled: true, reason: "reconciled", refreshRan: true })
+  }
+  // Control: an intent with no id needs no expectedStatuses.
+  const latch = new MutationLatch()
+  assert.deepEqual(await dispatchWithLatch(latch, async () => "ok",
+    () => true, { intent: { kind: "ceo-objective" } }),
+  { dispatched: true, value: "ok" })
+})
+
+test("#60 P2-2: hostile action thenable settles unknown on both seams", async () => {
+  const getterError = new Error("hostile then getter")
+  const hostileGetter = {}
+  Object.defineProperty(hostileGetter, "then", {
+    get() { throw getterError },
+  })
+  const thenThrow = new Error("then threw during assimilation")
+  const hostileThen = { then() { throw thenThrow } }
+  for (const [hostile, original] of [
+    [hostileGetter, getterError],
+    [hostileThen, thenThrow],
+  ] as const) {
+    // Plain seam: classifier `false` cannot de-escalate.
+    const latch = new MutationLatch()
+    await assert.rejects(
+      dispatchWithLatch(latch, (() => hostile) as never, () => false),
+      (error: unknown) => error === original,
+    )
+    assert.equal(latch.inFlight, false)
+    assert.equal(latch.outcomeUnknown, true)
+    assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+    // Busy seam: same, original error preserved, onSuccess skipped.
+    const latch2 = new MutationLatch()
+    let onSuccessCalls = 0
+    await assert.rejects(dispatchBusyMutation({
+      latch: latch2, id: "x", ui: fakeDashboardUi(),
+      action: (() => hostile) as never,
+      isOutcomeUnknown: () => false,
+      onSuccess: async () => { onSuccessCalls += 1 },
+    }), (error: unknown) => error === original)
+    assert.equal(onSuccessCalls, 0)
+    assert.equal(latch2.outcomeUnknown, true)
+  }
+  // Nested hostile thenable (a thenable resolving to a hostile
+  // thenable is assimilated recursively and fails closed).
+  const latch3 = new MutationLatch()
+  await assert.rejects(dispatchWithLatch(latch3,
+    (() => ({ then(onFulfilled: (v: unknown) => void) {
+      onFulfilled(hostileGetter)
+    } })) as never, () => false),
+  (error: unknown) => error === getterError)
+  assert.equal(latch3.outcomeUnknown, true)
+  // Controls: ordinary rejection with classifier `false` still
+  // settles definite; a well-behaved thenable still succeeds.
+  const latch4 = new MutationLatch()
+  const definite = new Error("validation")
+  await assert.rejects(dispatchWithLatch(latch4,
+    async () => { throw definite }, () => false),
+  (error: unknown) => error === definite)
+  assert.equal(latch4.blocked, false)
+  const latch5 = new MutationLatch()
+  assert.deepEqual(await dispatchWithLatch(latch5,
+    (() => ({ then(onFulfilled: (v: string) => void) { onFulfilled("done") } })) as never,
+    () => true),
+  { dispatched: true, value: "done" })
+  assert.equal(latch5.blocked, false)
+})
+
+test("#60 carry: reconcile options getter cannot create/clear an epoch", async () => {
+  const latch = new MutationLatch()
+  let getterToken: unknown = "not-run"
+  let refreshCalls = 0
+  const options = {
+    get timeoutMs() {
+      // On #60 this ran before seam protection: acquire + settle
+      // unknown, then the generic refresh cleared that epoch.
+      getterToken = latch.acquire()
+      if (getterToken) latch.settleOutcomeUnknown(getterToken as never)
+      return 1_000
+    },
+  }
+  assert.deepEqual(await reconcileAfterRefreshDetailed(latch, async () => {
+    refreshCalls += 1
+    return true
+  }, options), { reconciled: true, reason: "already-clear", refreshRan: true })
+  assert.equal(getterToken, null)
+  assert.equal(refreshCalls, 1)
+  assert.equal(latch.blocked, false)
+
+  // Evidence reconcile: options getter dispatch is refused and
+  // the held epoch still reconciles on exact evidence.
+  const intent = { kind: "approval-decision", id: 7, expectedStatuses: ["approved"] }
+  const latch2 = new MutationLatch()
+  await assert.rejects(dispatchBusyMutation({
+    latch: latch2, id: 7, ui: fakeDashboardUi(), intent,
+    action: async () => { throw new Error("lost") },
+    isOutcomeUnknown: () => true,
+  }), /lost/)
+  let innerResult: unknown = null
+  const options2 = {
+    get timeoutMs() {
+      innerResult = dispatchWithLatch(latch2, async () => "inner", () => true)
+      return 1_000
+    },
+  }
+  assert.deepEqual(await reconcileWithEvidenceDetailed(latch2, intent,
+    async () => ({
+      kind: "approval-decision", id: 7, status: "approved",
+      observed: true, refreshed: true,
+    }), options2),
+  { reconciled: true, reason: "reconciled", refreshRan: true })
+  assert.deepEqual(await innerResult,
+    { dispatched: false, reason: "outcome-unknown" })
+  assert.equal(latch2.blocked, false)
+})
+
+test("#60 carry: hung reconcile refresh bounded by default deadline", async () => {
+  assert.equal(DEFAULT_RECONCILE_TIMEOUT_MS, 30_000)
+  const latch = new MutationLatch()
+  const token = latch.acquire(); assert.ok(token)
+  latch.settleOutcomeUnknown(token)
+  mock.timers.enable({ apis: ["setTimeout"] })
+  try {
+    const pending = reconcileAfterRefreshDetailed(
+      latch, () => new Promise<boolean>(() => {}))
+    // Concurrent dispatch is refused while the refresh is held.
+    assert.deepEqual(await dispatchWithLatch(latch, async () => "x", () => true),
+      { dispatched: false, reason: "outcome-unknown" })
+    mock.timers.tick(DEFAULT_RECONCILE_TIMEOUT_MS)
+    assert.deepEqual(await pending,
+      { reconciled: false, reason: "refresh-timeout", refreshRan: true })
+  } finally {
+    mock.timers.reset()
+  }
+  // Latch stays held after the deadline; a fresh bounded
+  // reconcile can still clear it.
+  assert.equal(latch.outcomeUnknown, true)
+  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+})
+
+test("#60 carry: cleanup retry generation-skip signals the fault", async () => {
+  const latch = new MutationLatch()
+  const ui = fakeDashboardUi()
+  const realSetBusyId = ui.setBusyId
+  ui.setBusyId = (id) => {
+    if (id === null) throw new Error("cleanup busy fault")
+    realSetBusyId(id)
+  }
+  const signals: Array<[string, string]> = []
+  let armed = false
+  let sibling: Promise<unknown> | null = null
+  const unsubscribe = subscribeMutationLatch(latch, (snapshot) => {
+    if (!armed || snapshot.phase !== "idle") return
+    armed = false
+    // Sibling microtask dispatch queued at settle, before the
+    // cleanup retry microtask: it supersedes the retry.
+    queueMicrotask(() => {
+      sibling = dispatchBusyMutation({
+        latch, id: "sibling", ui: fakeDashboardUi(),
+        action: async () => "sibling-done",
+        isOutcomeUnknown: () => true,
+      })
+    })
+  })
+  armed = true
+  assert.deepEqual(await dispatchBusyMutation({
+    latch, id: "outer", ui,
+    action: async () => "done",
+    isOutcomeUnknown: () => true,
+    onUiSyncError: (error, phase) => { signals.push([String(error), phase]) },
+  }), { dispatched: true, value: "done" })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(await sibling, { dispatched: true, value: "sibling-done" })
+  // The skipped retry signalled instead of vanishing silently.
+  assert.equal(signals.length, 1)
+  assert.match(signals[0][0], /cleanup busy fault/)
+  assert.equal(signals[0][1], "cleanup")
+  unsubscribe()
+})
+
+test("#60 carry: residual verdict shapes fail closed", async () => {
+  // Resolved ok/success stand-ins never run onSuccess.
+  for (const value of [
+    { ok: "false" }, { ok: "true" }, { success: "false" }, { ok: 0 },
+  ]) {
+    const latch = new MutationLatch()
+    let onSuccessCalls = 0
+    await assert.rejects(dispatchBusyMutation({
+      latch, id: "x", ui: fakeDashboardUi(),
+      action: async () => value,
+      isOutcomeUnknown: () => false,
+      onSuccess: async () => { onSuccessCalls += 1 },
+    }), (error: unknown) => error instanceof MutationResolvedOutcomeUnknownError)
+    assert.equal(onSuccessCalls, 0, JSON.stringify(value))
+    assert.equal(latch.outcomeUnknown, true, JSON.stringify(value))
+  }
+  // Deep cause chain (beyond the former depth bound of 4).
+  let deep: Record<string, unknown> = { outcomeUnknown: true }
+  for (let i = 0; i < 8; i += 1) deep = { cause: deep }
+  const deepError = Object.assign(new Error("deep cause"), deep)
+  const latch2 = new MutationLatch()
+  await assert.rejects(dispatchWithLatch(latch2,
+    async () => { throw deepError }, () => false),
+  (error: unknown) => error === deepError)
+  assert.equal(latch2.outcomeUnknown, true)
+  // Classifier mutating the error cannot de-escalate: adding
+  // unknown evidence after the snapshot still settles unknown,
+  // and adding an explicit-definite flag cannot erase a status.
+  const mutated = new Error("mutated") as Error & Record<string, unknown>
+  const latch3 = new MutationLatch()
+  await assert.rejects(dispatchWithLatch(latch3,
+    async () => { throw mutated },
+    (error) => {
+      ;(error as Record<string, unknown>).outcomeUnknown = true
+      return false
+    }),
+  (error: unknown) => error === mutated)
+  assert.equal(latch3.outcomeUnknown, true)
+  const statusError = Object.assign(new Error("gateway"), { status: 503 })
+  const latch4 = new MutationLatch()
+  await assert.rejects(dispatchWithLatch(latch4,
+    async () => { throw statusError },
+    (error) => {
+      ;(error as Record<string, unknown>).outcomeUnknown = false
+      return false
+    }),
+  (error: unknown) => error === statusError)
+  assert.equal(latch4.outcomeUnknown, true)
+  // Control: unchanged explicit pre-forward definite still wins.
+  const preForward = Object.assign(new Error("pre-forward"),
+    { outcomeUnknown: false, status: 503 })
+  const latch5 = new MutationLatch()
+  await assert.rejects(dispatchWithLatch(latch5,
+    async () => { throw preForward }, () => false),
+  (error: unknown) => error === preForward)
+  assert.equal(latch5.blocked, false)
 })
