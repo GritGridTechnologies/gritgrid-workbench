@@ -35,7 +35,8 @@ async function govDb() {
   const { PGlite } = await import("@electric-sql/pglite")
   const db = new PGlite()
   for (const m of ["0001_auth_schema", "0002_password_reset_purpose",
-    "0003_signup_email_verification", "0004_owner_promotion_audit"])
+    "0003_signup_email_verification", "0004_owner_promotion_audit",
+    "0005_decision_audit_outbox"])
     await db.exec(read(`db/migrations/${m}.sql`))
   const seed = async (uid: string, role: string, status = "Active", mustChange = false) =>
     db.query(
@@ -52,13 +53,13 @@ async function govDb() {
   const initiate = async (actor: string, target: string, kind: string) => {
     const reqId = id("REQ")
     const row = await gov(OWNER_CHANGE_INITIATE_SQL,
-      [reqId, id("AUD"), actor, target, kind])
+      [reqId, id("AUD"), actor, target, kind, id("AUD")])
     return { reqId, row }
   }
   const cool = (reqId: string) => db.query(
     "UPDATE workbench_owner_change_requests SET not_before = NOW() - interval '1 minute' WHERE id=$1", [reqId])
   const executePromote = async (actor: string, target: string, reqId: string) =>
-    gov(OWNER_PROMOTION_SQL, [actor, target, reqId, id("AUD")])
+    gov(OWNER_PROMOTION_SQL, [actor, target, reqId, id("AUD"), id("AUD")])
   const promoteFully = async (actor: string, target: string) => {
     const { reqId, row } = await initiate(actor, target, "promote")
     assert.equal(row.initiated, true)
@@ -108,8 +109,10 @@ test("cooling-off: execution before 24h fails, after succeeds, audit atomic", as
     assert.equal((await executePromote("USR-owner1", "USR-mgr", reqId)).promoted, false)
     const audit = await db.query(
       "SELECT action FROM workbench_owner_audit ORDER BY created_at, id")
+    // Early execute is audited as a denial, in the same statement.
     assert.deepEqual(audit.rows.map((r: any) => r.action),
-      ["promote-initiated", "promote-executed"])
+      ["promote-initiated", "promote-execute-denied", "promote-executed",
+       "promote-execute-denied"])
   } finally { await db.close() }
 })
 
@@ -123,7 +126,7 @@ test("cap: second live promotion initiation and execution past cap fail closed",
     const second = await initiate("USR-owner1", "USR-b", "promote")
     assert.equal(second.row.initiated, false)
     await db.query("UPDATE workbench_owner_change_requests SET not_before=NOW()-interval '1 minute' WHERE id=$1", [first.reqId])
-    assert.equal((await gov(OWNER_PROMOTION_SQL, ["USR-owner1", "USR-a", first.reqId, id("AUD")])).promoted, true)
+    assert.equal((await gov(OWNER_PROMOTION_SQL, ["USR-owner1", "USR-a", first.reqId, id("AUD"), id("AUD")])).promoted, true)
     // Promoted owner is equal but cap binds both symmetrically.
     for (const actor of ["USR-owner1", "USR-a"]) {
       const attempt = await initiate(actor, "USR-b", "promote")
@@ -146,15 +149,15 @@ test("demotion: countersign by other owner + cooling + rotation; promoted owner 
     const { reqId, row } = await initiate("USR-mgr", "USR-owner1", "demote")
     assert.equal(row.initiated, true)
     // Initiator cannot countersign own request; target owner can.
-    const self = await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-mgr"])
+    const self = await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-mgr", id("AUD")])
     assert.equal(self.countersigned, false)
     // Execution before countersign/cooling fails.
     await cool(reqId)
-    const early = await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD")])
+    const early = await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD"), id("AUD")])
     assert.equal(early.demoted, false)
-    const counter = await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-owner1"])
+    const counter = await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [reqId, id("AUD"), "USR-owner1", id("AUD")])
     assert.equal(counter.countersigned, true)
-    const done = await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD")])
+    const done = await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-owner1", reqId, id("AUD"), id("AUD")])
     assert.equal(done.demoted, true)
     assert.equal(done.revoked_sessions, 1)
     assert.deepEqual(await state("USR-owner1"), { role: "MANAGER", status: "Active" })
@@ -171,14 +174,14 @@ test("self-demotion requires other owner countersign; veto/reject during cooling
     await seed("USR-mgr", "EMPLOYEE")
     await promoteFully("USR-owner1", "USR-mgr")
     const vetoed = await initiate("USR-owner1", "USR-mgr", "demote")
-    const rej = await gov(OWNER_CHANGE_REJECT_SQL, [vetoed.reqId, id("AUD"), "USR-mgr"])
+    const rej = await gov(OWNER_CHANGE_REJECT_SQL, [vetoed.reqId, id("AUD"), "USR-mgr", id("AUD")])
     assert.equal(rej.rejected, true)
     const selfReq = await initiate("USR-mgr", "USR-mgr", "demote")
     assert.equal(selfReq.row.initiated, true)
     await cool(selfReq.reqId)
-    assert.equal((await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).demoted, false)
-    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [selfReq.reqId, id("AUD"), "USR-owner1"])).countersigned, true)
-    assert.equal((await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).demoted, true)
+    assert.equal((await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD"), id("AUD")])).demoted, false)
+    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL, [selfReq.reqId, id("AUD"), "USR-owner1", id("AUD")])).countersigned, true)
+    assert.equal((await gov(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD"), id("AUD")])).demoted, true)
     assert.equal((await state("USR-mgr")).role, "MANAGER")
     // After demotion a fresh promotion may be initiated by the
     // remaining owner (cap has room again).
@@ -194,9 +197,9 @@ test("audit: append-only trigger, OWNER-only bounded query", async () => {
     await promoteFully("USR-owner1", "USR-mgr")
     await assert.rejects(db.query("UPDATE workbench_owner_audit SET action='promote-executed'"))
     await assert.rejects(db.query("DELETE FROM workbench_owner_audit"))
-    const asOwner = await db.query(OWNER_AUDIT_QUERY_SQL, ["USR-mgr", 1])
+    const asOwner = await db.query(OWNER_AUDIT_QUERY_SQL, ["USR-mgr", 1, null, null])
     assert.equal(asOwner.rows.length, 1)
-    const asManager = await db.query(OWNER_AUDIT_QUERY_SQL, ["USR-nobody", 50])
+    const asManager = await db.query(OWNER_AUDIT_QUERY_SQL, ["USR-nobody", 50, null, null])
     assert.equal(asManager.rows.length, 0)
   } finally { await db.close() }
 })
@@ -332,7 +335,7 @@ test("concurrent execution: cap-2 and last-owner hold when the second transactio
       const sql = neon("postgres://unused")
       const run = (target: string, reqId: string) => sql.transaction([
         sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
-        sql.query(OWNER_PROMOTION_SQL, ["USR-owner1", target, reqId, id("AUD")]),
+        sql.query(OWNER_PROMOTION_SQL, ["USR-owner1", target, reqId, id("AUD"), id("AUD")]),
       ])
       const first = run("USR-a", "REQ-pa")
       const second = run("USR-b", "REQ-pb")
@@ -363,7 +366,7 @@ test("concurrent execution: cap-2 and last-owner hold when the second transactio
       const sql = neon("postgres://unused")
       const run = (actor: string, target: string, reqId: string) => sql.transaction([
         sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
-        sql.query(OWNER_DEMOTION_SQL, [actor, target, reqId, id("AUD")]),
+        sql.query(OWNER_DEMOTION_SQL, [actor, target, reqId, id("AUD"), id("AUD")]),
       ])
       const [r1, r2] = await Promise.all([
         run("USR-owner2", "USR-owner1", "REQ-d1"),
@@ -378,8 +381,8 @@ test("concurrent execution: cap-2 and last-owner hold when the second transactio
 })
 
 // Lane B UI wiring: pure governance helpers mirror the server rules
-// (cooling-off, countersign, initiator-only execution is copy-enforced
-// because GET does not return the signed-in owner id), and the pending
+// (cooling-off, countersign by the non-initiator, either-owner
+// execution), and the pending
 // page source pins the step-up / active-first contract.
 const NOW = Date.parse("2027-01-03T00:00:00Z")
 const govRequest = (over: Partial<GovernanceRequest> = {}): GovernanceRequest => ({
@@ -420,9 +423,9 @@ test("UI governance: countersign is demote-only, pending, unexpired; reject clea
 })
 
 test("UI governance: actor-aware execute/countersign hiding with GET actorId", () => {
-  // Initiator may execute; the other owner may not.
+  // Either owner may execute (equal-owner parity), initiator or not.
   assert.equal(canExecute(govRequest(), NOW, "USR-owner1"), true)
-  assert.equal(canExecute(govRequest(), NOW, "USR-owner2"), false)
+  assert.equal(canExecute(govRequest(), NOW, "USR-owner2"), true)
   // Countersign: only the owner who did not initiate.
   const demote = govRequest({ kind: "demote" })
   assert.equal(canCountersign(demote, NOW, "USR-owner2"), true)
@@ -466,4 +469,51 @@ test("UI governance: pending page wires step-up, all six actions, active-first",
   assert.doesNotMatch(src, /Approve as owner/)
   assert.match(src, /Pending accounts cannot be promoted to owner directly/)
   assert.match(src, /governance/)
+})
+
+test("either-owner execution + direction-swapped parity + denial audit + audit cursor", async () => {
+  const { db, seed, gov, initiate, cool, promoteFully, state } = await govDb()
+  try {
+    await seed("USR-mgr", "MANAGER")
+    await promoteFully("USR-owner1", "USR-mgr") // owners: owner1 + mgr
+    // Direction swap A: owner1 initiates demotion of mgr, mgr
+    // countersigns (target consent), mgr (non-initiator) executes.
+    const a = await initiate("USR-owner1", "USR-mgr", "demote")
+    assert.equal(a.row.initiated, true)
+    await cool(a.reqId)
+    // Execute before countersign: denied and audited.
+    assert.equal((await gov(OWNER_DEMOTION_SQL,
+      ["USR-mgr", "USR-mgr", a.reqId, id("AUD"), id("AUD")])).demoted, false)
+    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL,
+      [a.reqId, id("AUD"), "USR-mgr", id("AUD")])).countersigned, true)
+    assert.equal((await gov(OWNER_DEMOTION_SQL,
+      ["USR-mgr", "USR-mgr", a.reqId, id("AUD"), id("AUD")])).demoted, true)
+    assert.deepEqual(await state("USR-mgr"), { role: "MANAGER", status: "Active" })
+    // Direction swap B: remaining owner re-promotes; execution by
+    // the initiator still works, then mgr initiates demotion of
+    // owner1 and owner1 (non-initiator) executes it.
+    await promoteFully("USR-owner1", "USR-mgr")
+    const b = await initiate("USR-mgr", "USR-owner1", "demote")
+    assert.equal(b.row.initiated, true)
+    await cool(b.reqId)
+    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL,
+      [b.reqId, id("AUD"), "USR-owner1", id("AUD")])).countersigned, true)
+    assert.equal((await gov(OWNER_DEMOTION_SQL,
+      ["USR-owner1", "USR-owner1", b.reqId, id("AUD"), id("AUD")])).demoted, true)
+    assert.deepEqual(await state("USR-owner1"), { role: "MANAGER", status: "Active" })
+    // Denials audited with actor named; cursor pages without loss.
+    const denials = await db.query(
+      "SELECT actor_id, action FROM workbench_owner_audit WHERE action LIKE '%-denied'")
+    assert.ok(denials.rows.length >= 1)
+    assert.ok(denials.rows.every((r: any) => r.actor_id))
+    const page1 = await db.query(OWNER_AUDIT_QUERY_SQL, ["USR-mgr", 2, null, null])
+    assert.equal(page1.rows.length, 2)
+    const last = page1.rows[1] as any
+    const page2 = await db.query(OWNER_AUDIT_QUERY_SQL,
+      ["USR-mgr", 50, last.created_at, last.id])
+    const ids = [...page1.rows, ...page2.rows].map((r: any) => r.id)
+    assert.equal(new Set(ids).size, ids.length, "cursor pages never repeat rows")
+    const total = await db.query("SELECT COUNT(*)::int AS n FROM workbench_owner_audit")
+    assert.equal(ids.length, (total.rows[0] as any).n, "cursor pages cover all audit")
+  } finally { await db.close() }
 })
