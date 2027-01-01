@@ -340,8 +340,10 @@ export class MutationLatch {
    * the seams, and manual acquire remains only for tests and
    * legacy token-ownership checks.
    */
-  acquire(): MutationLatchToken | null {
-    return acquireInternal(stateOf(this))
+  acquire(principalId: string): MutationLatchToken | null {
+    if (typeof principalId !== "string" || principalId.trim() === "" ||
+        principalId.length > 256) return null
+    return acquireInternal(stateOf(this), null, principalId)
   }
 
   /**
@@ -349,8 +351,8 @@ export class MutationLatch {
    * (truthy) or null (falsy) instead of the former boolean. Callers
    * must keep the token to settle; tokenless settle is a no-op.
    */
-  tryAcquire(): MutationLatchToken | null {
-    return acquireInternal(stateOf(this))
+  tryAcquire(principalId: string): MutationLatchToken | null {
+    return this.acquire(principalId)
   }
 
   /** Success or definite failure, by the acquiring owner only. */
@@ -788,7 +790,6 @@ async function reconcileCore(
     // so signing in as someone else can neither clear nor vouch
     // for the previous principal's unconfirmed operation.
     if (state.phase === "outcome-unknown" &&
-        state.pendingPrincipalId !== null &&
         requestedPrincipalId !== state.pendingPrincipalId) {
       return { reconciled: false, reason: "principal-mismatch", refreshRan: false }
     }
@@ -935,8 +936,9 @@ export async function reconcileWithEvidenceDetailed(
 export async function reconcileAfterRefresh(
   latch: MutationLatch,
   refresh: () => Promise<boolean>,
+  options?: { timeoutMs?: number; principalId?: string },
 ): Promise<boolean> {
-  const result = await reconcileAfterRefreshDetailed(latch, refresh)
+  const result = await reconcileAfterRefreshDetailed(latch, refresh, options)
   return result.reconciled === true
 }
 
@@ -1263,7 +1265,7 @@ export interface DispatchOptions<T> {
   actionTimeoutMs?: number
   /** Authenticated principal dispatching; retained with an
    * outcome-unknown hold so only that principal can reconcile. */
-  principalId?: string
+  principalId: string
 }
 
 function validateDispatchOptions<T>(
@@ -1272,7 +1274,7 @@ function validateDispatchOptions<T>(
   onSuccess?: (value: T) => Promise<void> | void
   onSuccessTimeoutMs: number
   actionTimeoutMs: number
-  principalId: string | null
+  principalId: string
   intent: MutationIntent | null
 } {
   const onSuccess = options?.onSuccess
@@ -1314,9 +1316,8 @@ function validateDispatchOptions<T>(
       new TypeError("actionTimeoutMs must be a finite positive number."),
     )
   }
-  if (principalId !== null &&
-      (typeof principalId !== "string" || principalId.trim() === "" ||
-       principalId.length > 256)) {
+  if (typeof principalId !== "string" || principalId.trim() === "" ||
+       principalId.length > 256) {
     throw new MutationDispatchSetupError(
       new TypeError("principalId must be a non-empty string."),
     )
@@ -1560,7 +1561,7 @@ export async function dispatchBusyMutation<T, Id>(options: {
   onSuccess?: (value: T) => Promise<void> | void
   onSuccessTimeoutMs?: number
   actionTimeoutMs?: number
-  principalId?: string
+  principalId: string
   onUiSyncError?: (error: unknown, phase: UiSyncPhase) => void
 }): Promise<LatchDispatchResult<T>> {
   // Snapshot every option exactly once before validating/acting, so
@@ -1587,7 +1588,7 @@ export async function dispatchBusyMutation<T, Id>(options: {
     onSuccess?: (value: T) => Promise<void> | void
     onSuccessTimeoutMs: number
     actionTimeoutMs: number
-    principalId: string | null
+    principalId: string
     intent: MutationIntent | null
   }
   try {
