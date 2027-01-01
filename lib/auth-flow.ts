@@ -155,6 +155,81 @@ export function stepUpPasswordAcceptable(password: unknown): password is string 
  * shared NAT cannot lock out the other owner. */
 export const STEP_UP_MAX_ATTEMPTS = 20
 export const STEP_UP_WINDOW_SECONDS = 900
+/** Separate infrastructure-fault budget (R546-4), identical for both
+ * owners: the first this-many hash/compare faults per window release
+ * their reservation (a transient outage does not burn the failure
+ * cap); faults beyond the budget retain the reservation, so repeated
+ * deterministic faults are bounded by the main cap, reach the
+ * threshold notification, and cannot flood evaluated attempts/audit
+ * without limit. Counted on its own rate-limit key, never conflated
+ * with wrong-password attempts while budget remains. */
+export const STEP_UP_FAULT_MAX_ATTEMPTS = 5
+
+/** Owner-notification delivery outcome. `sent < recipients` (or zero
+ * recipients) is a delivery failure that must be signalled, never
+ * silently discarded (R546-1). */
+export type NotifyDelivery = { recipients: number; sent: number }
+export function notifyDeliveryIncomplete(delivery: NotifyDelivery): boolean {
+  return !Number.isInteger(delivery.recipients) || !Number.isInteger(delivery.sent) ||
+    delivery.recipients <= 0 || delivery.sent < delivery.recipients
+}
+
+/**
+ * Notify every Active OWNER plus an optional target (R546-1 seam):
+ * production wires the owner query + durable-outbox send; tests wire
+ * failing doubles of exactly that shape. An owner-query failure
+ * enqueues nothing and returns {recipients:0,sent:0}; a per-recipient
+ * outbox failure is isolated and counted unsent. This function never
+ * throws for those failures -- callers MUST check the returned counts
+ * (notifyDeliveryIncomplete) and signal incomplete delivery; a
+ * committed transition is never misreported as failed because mail
+ * failed, and unsent mail stays in the outbox for retry.
+ */
+export async function notifyOwnersAndTargetFlow(
+  deps: {
+    listOwnerEmails: () => Promise<string[]>
+    sendToRecipient: (to: string) => Promise<{ sent: boolean }>
+    onFailure?: () => void
+  },
+  targetEmail: string | null,
+): Promise<NotifyDelivery> {
+  let recipients: string[]
+  try {
+    const owners = await deps.listOwnerEmails()
+    recipients = dedupeRecipients(
+      [...owners, ...(targetEmail ? [targetEmail] : [])])
+  } catch {
+    deps.onFailure?.()
+    return { recipients: 0, sent: 0 }
+  }
+  const results = await Promise.all(recipients.map(async (to) => {
+    try {
+      const result = await deps.sendToRecipient(to)
+      return result.sent === true
+    } catch {
+      deps.onFailure?.()
+      return false
+    }
+  }))
+  return { recipients: recipients.length, sent: results.filter(Boolean).length }
+}
+
+/** Validate a rate-limit reserve RETURNING row (R546-3): an empty or
+ * malformed result is a hard error, never count 0 -- count 0 is
+ * indistinguishable from a legitimate first reservation and would
+ * fail open. Window identity must be present so a later release can
+ * fence to exactly this window. */
+export function parseRateLimitReserveRow(
+  row: { count?: unknown; window_start?: unknown } | null | undefined,
+): { count: number; windowStart: string } {
+  const count = typeof row?.count === "string" ? Number(row.count) : row?.count
+  const windowStart = row?.window_start instanceof Date
+    ? row.window_start.toISOString()
+    : typeof row?.window_start === "string" && row.window_start ? row.window_start : null
+  if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || !windowStart)
+    throw new Error("rate-limit reserve returned no valid row")
+  return { count, windowStart }
+}
 
 /** Boundary disposition for a reserved step-up attempt (#83 P2).
  * Reservation counts 1..MAX are EVALUATED against the password, so
@@ -224,6 +299,14 @@ export const RATE_LIMIT_RELEASE_SQL = `
 UPDATE workbench_rate_limits SET count = count - 1
 WHERE key_hash = $1 AND window_start = $2 AND count > 0`
 
+/** Current unexpired reservation state (params: keyHash,
+ * windowSeconds), for reconciling an ambiguous reserve outcome
+ * (R546-3): a reserve call that threw may still have committed. */
+export const RATE_LIMIT_STATE_SQL = `
+SELECT count, window_start FROM workbench_rate_limits
+WHERE key_hash = $1
+  AND window_start > NOW() - make_interval(secs => $2)`
+
 /** Step-up password hash for an Active OWNER not in forced rotation. */
 export const STEP_UP_PASSWORD_HASH_SQL = `
 SELECT password_hash FROM workbench_users
@@ -237,7 +320,17 @@ export type StepUpDeps = {
   passwordHash: (actorId: string) => Promise<string | null>
   comparePassword: (password: string, hash: string) => Promise<boolean>
   audit: (actorId: string, action: string, context: string) => Promise<void>
-  notifyThreshold: (actorId: string, context: string) => Promise<void>
+  /** Must return delivery counts; incomplete delivery is signalled
+   * by the flow (R546-1), so a never-throwing production adapter
+   * cannot lose a cap notification silently. */
+  notifyThreshold: (actorId: string, context: string) => Promise<NotifyDelivery>
+  /** Count one infrastructure fault on the separate fault budget
+   * (R546-4); returns the fault count in the current window. */
+  reserveFault: (actorId: string) => Promise<{ count: number; windowStart: string | null }>
+  /** Read current reservation state to reconcile an ambiguous
+   * reserve outcome (R546-3); null when no live window exists. */
+  reservationState: (actorId: string) =>
+    Promise<{ count: number; windowStart: string | null } | null>
   dummyHash: string
   logFailure?: (actorId: string, context: string, reason: string) => void
   /** Reliable operational signal for audit/notify/release/reserve
@@ -259,7 +352,10 @@ export type StepUpResult =
  * never reach password comparison, threshold notification exactly
  * once per window, every failure/block durably audited. Identical
  * for both owners. Audit/notify failures never turn a failure into
- * a success (fail closed).
+ * a success (fail closed). R546: notification delivery counts are
+ * checked, combined release faults at the cap notify, ambiguous
+ * reserve outcomes are reconciled, and infrastructure faults have
+ * a separate bounded budget.
  */
 export async function verifyStepUpFlow(
   actor: StepUpActor | null | undefined,
@@ -284,23 +380,55 @@ export async function verifyStepUpFlow(
     try { await deps.audit(actor.id, action, detail) }
     catch { logOperational("workbench-stepup-audit-failed") }
   }
-  const release = async (windowStart: string | null) => {
-    try { await deps.release(actor.id, windowStart) }
-    catch { logOperational("workbench-stepup-release-failed") }
+  // Returns whether the release actually succeeded: combined faults
+  // (R546-2) must know the reservation is still held.
+  const release = async (windowStart: string | null): Promise<boolean> => {
+    try { await deps.release(actor.id, windowStart); return true }
+    catch { logOperational("workbench-stepup-release-failed"); return false }
+  }
+  // Threshold notification with delivery-count check (R546-1): a
+  // never-throwing adapter returning zero/partial delivery signals
+  // exactly like a throwing one. Never turns failure into success.
+  const notifyThreshold = async () => {
+    try {
+      const delivery = await deps.notifyThreshold(actor.id, context)
+      if (notifyDeliveryIncomplete(delivery))
+        logOperational("workbench-stepup-notify-failed")
+    } catch { logOperational("workbench-stepup-notify-failed") }
   }
   let reservation: { count: number; windowStart: string | null }
   try {
     reservation = await deps.reserve(actor.id)
+    // Empty/malformed reserve result fails closed (R546-3), never
+    // count 0: that is indistinguishable from a first reservation.
+    if (!Number.isInteger(reservation.count) || reservation.count < 1 ||
+        !reservation.windowStart)
+      throw new Error("rate-limit reserve returned no valid row")
   } catch {
-    // No reservation was taken: nothing to release, generic 403,
-    // fault audited (best-effort if the same DB is down) + signal.
+    // Ambiguous outcome (R546-3): a thrown reserve may have committed
+    // and lost its response, so do NOT assume no slot was taken and
+    // do not release an unknown window. Audit + signal as ambiguous,
+    // then reconcile against stored state: if the cap is now exactly
+    // held, notify (at-least-once -- a duplicate alert is preferable
+    // to a silently capped owner; counts above the cap already
+    // crossed the threshold). Window expiry bounds any burned slot.
     logFailure("reserve-fault")
     logOperational("workbench-stepup-reserve-failed")
-    await audit("step-up-failed", `${context} fault:reserve`.trim())
+    logOperational("workbench-stepup-reserve-ambiguous")
+    await audit("step-up-failed", `${context} fault:reserve-ambiguous`.trim())
+    try {
+      const state = await deps.reservationState(actor.id)
+      if (state && state.count === STEP_UP_MAX_ATTEMPTS)
+        await notifyThreshold()
+    } catch { logOperational("workbench-stepup-reserve-reconcile-failed") }
     return { ok: false, reason: "required" }
   }
   const disposition = stepUpAttemptDisposition(reservation.count)
   if (disposition.blocked) {
+    // Release is retried on every blocked attempt, so a transient
+    // release fault self-heals the inflated count; no repeat
+    // threshold notification (already sent at the crossing, or its
+    // failure was signalled then). Recovery is window expiry.
     await release(reservation.windowStart)
     logFailure("rate-limited")
     await audit(disposition.auditAction, context)
@@ -314,27 +442,53 @@ export async function verifyStepUpFlow(
     faultStage = "compare"
     ok = await deps.comparePassword(stepUpPassword, hash ?? deps.dummyHash)
   } catch {
-    // Infrastructure fault, not a mismatch: window-fenced release so
-    // the cap is not burned, durable fault audit, generic 403. No
-    // threshold notification: the released reservation never held
-    // the cap, so a later real 20th failure still notifies once.
-    await release(reservation.windowStart)
+    // Infrastructure fault, not a mismatch. Within the separate
+    // fault budget (R546-4) the reservation is window-fenced
+    // released so the cap is not burned and a later real 20th
+    // failure still notifies once. Beyond the budget -- or if the
+    // budget itself cannot be counted -- the reservation is
+    // retained (fail closed), bounding repeated faults by the main
+    // cap. Combined fault (R546-2): if the reservation ends up held
+    // at the cap (release failed or budget exhausted), owners are
+    // notified now rather than left capped silently.
+    let withinBudget = false
+    let budgetNote = ""
+    try {
+      const fault = await deps.reserveFault(actor.id)
+      if (!Number.isInteger(fault.count) || fault.count < 1)
+        throw new Error("fault budget returned no valid row")
+      withinBudget = fault.count <= STEP_UP_FAULT_MAX_ATTEMPTS
+      if (!withinBudget) {
+        budgetNote = " fault-budget-exhausted"
+        logOperational("workbench-stepup-fault-budget-exhausted")
+      }
+    } catch {
+      budgetNote = " fault-budget-unavailable"
+      logOperational("workbench-stepup-fault-budget-failed")
+    }
+    let held = !withinBudget
+    if (withinBudget && !(await release(reservation.windowStart))) held = true
     logFailure("fault")
     logOperational("workbench-stepup-fault")
     await audit("step-up-failed",
-      `${context} fault:${faultStage}`.trim())
+      `${context} fault:${faultStage}${budgetNote}${held ? " reservation-held" : ""}`.trim())
+    if (held && reservation.count >= STEP_UP_MAX_ATTEMPTS)
+      await notifyThreshold()
     return { ok: false, reason: "required" }
   }
   if (hash && ok) {
-    await release(reservation.windowStart)
+    // Success still succeeds if release fails, but repeated
+    // success+release failures accumulate toward the cap (R546-2):
+    // when the held reservation reaches the cap, notify owners
+    // instead of silently locking the legitimate owner out.
+    const released = await release(reservation.windowStart)
+    if (!released && reservation.count >= STEP_UP_MAX_ATTEMPTS)
+      await notifyThreshold()
     return { ok: true }
   }
   logFailure("mismatch")
   await audit(disposition.auditAction, context)
-  if (disposition.notifyThreshold) {
-    try { await deps.notifyThreshold(actor.id, context) }
-    catch { logOperational("workbench-stepup-notify-failed") }
-  }
+  if (disposition.notifyThreshold) await notifyThreshold()
   return { ok: false, reason: "required" }
 }
 

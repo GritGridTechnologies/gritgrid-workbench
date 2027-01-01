@@ -24,6 +24,7 @@ import {
   STEP_UP_WINDOW_SECONDS,
   STEP_UP_AUDIT_SQL, RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL,
   STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow, stepUpPasswordAcceptable,
+  RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, notifyOwnersAndTargetFlow,
   validId, dedupeRecipients,
   isNotificationOutboxKind,
 } from "./auth-flow"
@@ -135,8 +136,10 @@ async function dbRateLimitCount(key: string, windowSeconds: number): Promise<num
   await verifyAuthSchema()
   const sql = database()
   const rows = (await sql.query(RATE_LIMIT_RESERVE_SQL,
-    [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number }>
-  return rows[0]?.count ?? 0
+    [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number; window_start: string }>
+  // Empty/malformed RETURNING is a hard error (R546-3), never
+  // count 0 failing open.
+  return parseRateLimitReserveRow(rows[0]).count
 }
 
 /** Reserve one attempt slot atomically (same fixed window as
@@ -149,7 +152,17 @@ async function dbRateLimitReserve(key: string, windowSeconds: number) {
   const sql = database()
   const rows = (await sql.query(RATE_LIMIT_RESERVE_SQL,
     [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number; window_start: string }>
-  return { count: rows[0]?.count ?? 0, windowStart: rows[0]?.window_start ?? null }
+  return parseRateLimitReserveRow(rows[0])
+}
+
+/** Current unexpired reservation state for ambiguous-reserve
+ * reconciliation (R546-3); null when no live window exists. */
+async function dbRateLimitState(key: string, windowSeconds: number) {
+  const sql = database()
+  const rows = (await sql.query(RATE_LIMIT_STATE_SQL,
+    [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number; window_start: string }>
+  if (rows.length === 0) return null
+  return parseRateLimitReserveRow(rows[0])
 }
 
 async function dbRateLimitRelease(key: string, windowStart: string | null) {
@@ -598,12 +611,18 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
       await sql.query(STEP_UP_AUDIT_SQL, [randomUUID(), actorId, action, context])
     },
     notifyThreshold: async (_actorId, context) => {
-      // Cap reached: alert every owner once (outbox-backed, non-secret).
-      await notifyOwnersAndTarget(actor, null,
+      // Cap reached: alert every owner once (outbox-backed,
+      // non-secret). Delivery counts are returned to the flow,
+      // which signals zero/partial delivery (R546-1).
+      return notifyOwnersAndTarget(actor, null,
         "Workbench step-up attempts blocked",
         `Step-up authentication for an owner account was blocked after repeated failed attempts (${context}). ` +
         "If this was not you, sign in and review owner governance immediately.")
     },
+    reserveFault: (actorId) =>
+      dbRateLimitReserve(`stepup-fault:${actorId}`, STEP_UP_WINDOW_SECONDS),
+    reservationState: (actorId) =>
+      dbRateLimitState(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS),
     dummyHash: DUMMY_PASSWORD_HASH,
     logFailure: (actorId, context, reason) => console.error(JSON.stringify({
       event: "workbench-stepup-failed", actorId, context, reason })),
@@ -659,28 +678,21 @@ async function notifyOwnersAndTarget(
   // reported in the counts and logged, never thrown -- the caller
   // must not misreport a committed transition as failed. Unsent
   // mail stays in the durable outbox for retryNotificationOutbox().
-  try {
-    const sql = database()
-    const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
-    const recipients = dedupeRecipients(
-      [...owners.map((o) => o.email), ...(targetEmail ? [targetEmail] : [])])
-    const body = actor
-      ? `Acting owner: ${sanitizeDisplayName(actor.name)} (${actor.email}).\n\n${text}`
-      : text
-    const results = await Promise.all(recipients.map(async (to) => {
-      try {
-        const result = await sendViaOutbox("owner-change", to, subject, body)
-        return result.sent
-      } catch {
-        console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "owner-change" }))
-        return false
-      }
-    }))
-    return { recipients: recipients.length, sent: results.filter(Boolean).length }
-  } catch {
-    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "owner-change" }))
-    return { recipients: 0, sent: 0 }
-  }
+  // Callers that must not lose the alert (step-up threshold) check
+  // the returned counts via the flow (R546-1).
+  const body = actor
+    ? `Acting owner: ${sanitizeDisplayName(actor.name)} (${actor.email}).\n\n${text}`
+    : text
+  return notifyOwnersAndTargetFlow({
+    listOwnerEmails: async () => {
+      const sql = database()
+      const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
+      return owners.map((o) => o.email)
+    },
+    sendToRecipient: (to) => sendViaOutbox("owner-change", to, subject, body),
+    onFailure: () => console.error(JSON.stringify(
+      { event: "workbench-notify-failed", kind: "owner-change" })),
+  }, targetEmail)
 }
 
 /**
