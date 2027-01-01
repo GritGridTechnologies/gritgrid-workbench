@@ -35,15 +35,18 @@ export const OWNER_CAP = 2
  * hashing, or password generation (#80 successor; GPT 8289226073
  * P2). The cap and the existing-account check apply to the
  * ORIGINAL requested list, never to a filtered subset:
- * - more than OWNER_CAP requested emails: refuse whole (three
- *   requested with one existing must not filter down to a pair);
+ * - requested count is not exactly OWNER_CAP: refuse whole
+ *   (#81 successor; GPT 8289476548 P2). The initial bootstrap is
+ *   the mandatory equal-owner pair: one clean email must not seed
+ *   a sole OWNER and permanently expire bootstrap, and three
+ *   requested with one existing must not filter down to a pair;
  * - any requested email already exists (any role/status, matched
  *   case-insensitively) while any new owner is planned: refuse
  *   whole (an existing non-owner + one new email must not become
  *   a single-owner partial seed that expires bootstrap);
  * - every requested email already exists: safe no-op rerun,
  *   existing accounts and credentials untouched;
- * - otherwise create exactly the requested emails (1 or 2).
+ * - otherwise create exactly the requested equal-owner pair.
  * The SQL insert remains the race backstop for an email claimed
  * between this decision read and the insert: its unique-email
  * conflict aborts the whole statement/transaction.
@@ -59,6 +62,7 @@ export function decideBootstrapSeed(requestedEmails, existingEmails) {
   if (requested.length === 0) return refuse("empty-request")
   if (new Set(requested).size !== requested.length) return refuse("duplicate-requested")
   if (requested.length > OWNER_CAP) return refuse("too-many-requested")
+  if (requested.length !== OWNER_CAP) return refuse("pair-required")
   if (existingRequested.length === requested.length)
     return { action: "noop", reason: null, createEmails: [],
              existingEmails: existingRequested }
@@ -117,12 +121,14 @@ function bootstrapExpiryGuardSql(batch) {
 }
 
 /**
- * Initial-pair insert for scripts/seed-owners.mjs: creates 1 or 2
- * Active OWNERs (must_change_password forced) in ONE statement,
- * so the equal-owner pair is provisioned atomically from the
- * zero-owner, zero-history state and bootstrap then expires --
- * seeding one owner alone likewise expires it, and the second
- * owner must then arrive via governance promotion. All-or-
+ * Initial-pair insert for scripts/seed-owners.mjs: creates
+ * exactly OWNER_CAP (2) Active OWNERs (must_change_password
+ * forced) in ONE statement, so the mandatory equal-owner pair
+ * is provisioned atomically from the zero-owner, zero-history
+ * state and bootstrap then expires. A one-row insert is refused
+ * here as well as in decideBootstrapSeed (#81 successor; GPT
+ * 8289476548 P2), so no caller can seed a sole OWNER and expire
+ * bootstrap with only one owner. All-or-
  * nothing: there is deliberately NO per-row conflict skip and
  * NO email existence filter (#80 successor; GPT 8289226073 P2),
  * so a batch email claimed concurrently (or already existing)
@@ -137,8 +143,8 @@ function bootstrapExpiryGuardSql(batch) {
  * created owner.
  */
 export function buildBootstrapOwnersInsertSql(count) {
-  if (count !== 1 && count !== 2)
-    throw new Error("Bootstrap seed creates 1 or 2 owners (cap-2).")
+  if (count !== OWNER_CAP)
+    throw new Error("Bootstrap seed creates exactly the initial owner pair (2 owners).")
   const values = Array.from({ length: count }, (_, i) =>
     `(CAST($${i * 4 + 1} AS TEXT), CAST($${i * 4 + 2} AS TEXT), ` +
     `CAST($${i * 4 + 3} AS TEXT), CAST($${i * 4 + 4} AS TEXT))`).join(", ")
@@ -146,36 +152,7 @@ export function buildBootstrapOwnersInsertSql(count) {
 INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
 SELECT v.id, v.name, v.email, v.password_hash, 'OWNER', 'Active', TRUE
 FROM (VALUES ${values}) AS v(id, name, email, password_hash)
-WHERE ${bootstrapExpiryGuardSql(count)}${count === 2 ? `
-  AND LOWER($3) <> LOWER($7)` : ""}
+WHERE ${bootstrapExpiryGuardSql(count)}
+  AND LOWER($3) <> LOWER($7)
 RETURNING id, email`
 }
-
-/** Operator password policy for create-owner (#78 P2-4): same
- * 10-72-byte bound as signup/reset; bcrypt truncates past 72 bytes. */
-export function validateBootstrapPassword(password) {
-  if (typeof password !== "string" || password.length < 10 ||
-      Buffer.byteLength(password, "utf8") > 72)
-    return "OWNER_PASSWORD must be 10-72 characters (max 72 bytes)."
-  return null
-}
-
-/**
- * First-owner-only insert for scripts/create-owner.mjs (#78 P2-4,
- * expiry guard #79 successor): the same bootstrap expiry as the
- * seed path -- refuses once any OWNER row (any status, so a
- * disabled/demoted vacancy cannot be refilled by an operator) or
- * any governance history exists, so the singular
- * operator-password path can never mint a second or replacement
- * equal owner the existing owner never hears about. Later owners
- * go through the governance flow only. Params:
- * id,name,email,passwordHash,mustChangePassword.
- */
-export const BOOTSTRAP_FIRST_OWNER_INSERT_SQL = `
-INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
-SELECT $1, $2, $3, $4, 'OWNER', 'Active', $5
-WHERE ${bootstrapExpiryGuardSql(1)}
-  AND NOT EXISTS (SELECT 1 FROM workbench_users
-                   WHERE LOWER(email) = LOWER($3))
-ON CONFLICT (LOWER(email)) DO NOTHING
-RETURNING id`

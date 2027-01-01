@@ -1,7 +1,7 @@
 import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
-import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, decideBootstrapSeed, generateTemporaryPassword, parseSeedEmails } from "./owner-provisioning.mjs"
+import { OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, decideBootstrapSeed, generateTemporaryPassword, parseSeedEmails } from "./owner-provisioning.mjs"
 import { requireMigratedSchema } from "./migration-lib.mjs"
 
 /**
@@ -15,8 +15,8 @@ import { requireMigratedSchema } from "./migration-lib.mjs"
  * Safety contract (#79 successor; GPT 8288736148, Astra
  * 6585476541): bootstrap authority expires permanently once
  * initial provisioning or any governance history exists. This
- * script may therefore create the initial owner pair (1 or 2
- * owners, one statement, all-or-nothing) ONLY from a zero-owner,
+ * script may therefore create exactly the initial equal-owner
+ * pair (2 owners, one statement, all-or-nothing) ONLY from a zero-owner,
  * zero-governance-history state, under the governance advisory
  * lock with cap-2 counting pending/in-flight promotion
  * reservations. Once any OWNER row (any status) or any
@@ -26,11 +26,14 @@ import { requireMigratedSchema } from "./migration-lib.mjs"
  * governance flow (initiate -> 24h cooling-off -> execute,
  * durable audit, notify owners; demotion additionally
  * countersigned), never an operator-printed temporary password
- * outside that flow. Seeding one owner alone also expires
- * bootstrap; seed both owners in this one run.
+ * outside that flow. A single-email seed is refused before any
+ * database work (#81 successor; GPT 8289476548 P2): it must not
+ * create a sole OWNER or consume bootstrap. Seed both owners
+ * in this one run.
  * - The ORIGINAL requested list is decided whole before any
- *   filtering or password generation (#80 successor; GPT
- *   8289226073 P2): more than two requested emails, or any
+ *   filtering or password generation (#80/#81 successors; GPT
+ *   8289226073 / 8289476548 P2): any count other than exactly
+ *   two requested emails, or any
  *   already-existing email mixed with new owners, refuses the
  *   entire request and creates nothing -- it is never filtered
  *   down to a partial (single-owner) seed. A rerun whose
@@ -72,6 +75,14 @@ if (!databaseUrl || error) {
   console.error(error ?? "Set DATABASE_URL and OWNER_SEED_EMAILS (comma-separated) before running seed-owners.")
   process.exit(1)
 }
+if (emails.length !== OWNER_CAP) {
+  console.error(
+    `Refusing: ${emails.length} owner email(s) requested; the initial ` +
+    "bootstrap is exactly the equal-owner pair (2 emails). Nothing " +
+    "was created and bootstrap is not consumed. Seed both owners " +
+    "in one run, or add later owners through the owner governance flow.")
+  process.exit(1)
+}
 
 const sql = neon(databaseUrl)
 // Canonical migration path only: verify the recorded schema version and
@@ -80,13 +91,14 @@ await requireMigratedSchema(sql, "seed-owners")
 
 const existingRows = await sql`SELECT email FROM workbench_users WHERE LOWER(email) = ANY(${emails})`
 // Decide the original request whole, before filtering/hashing:
-// >2 requested, or existing + new mixed, refuses everything.
+// any count other than the pair, or existing + new mixed, refuses.
 const decision = decideBootstrapSeed(emails, existingRows.map((r) => r.email))
 if (decision.action === "refuse") {
   console.error(
-    decision.reason === "too-many-requested"
-      ? `Refusing: ${emails.length} owner emails requested, cap is 2. ` +
-        "Seed at most the initial pair in one run; nothing was created."
+    decision.reason === "too-many-requested" || decision.reason === "pair-required"
+      ? `Refusing: ${emails.length} owner email(s) requested; the initial ` +
+        "bootstrap is exactly the equal-owner pair (2 emails). Nothing " +
+        "was created and bootstrap is not consumed."
       : "Refusing: a requested email already belongs to an existing " +
         "account while new owners are also requested. The initial pair " +
         "is all-or-nothing and is never filtered down to a partial " +
