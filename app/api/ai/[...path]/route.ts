@@ -39,10 +39,45 @@ const noStore = { "Cache-Control": "private, no-store, max-age=0", "X-Content-Ty
  * 408/429 and mutation 425 keep their definite status, and read
  * 429 keeps its clamped Retry-After). Workbench-generated
  * pre-forward diagnostics are generated in this file and are
- * unaffected. Read 5xx bodies still pass through for config/server
- * classification (existing contract; flagged for reviewer
- * disposition rather than silently changed here).
+ * unaffected.
  */
+/**
+ * Canonical browser-facing detail for an upstream read 5xx (GPT
+ * 8280391683 / Astra R190 carried P2): status preserved, body never
+ * forwarded verbatim — a backend 5xx detail can carry stack traces,
+ * internal paths or credential diagnostics, including on public
+ * unauthenticated health. The only exception is an exact-match 503
+ * backend-config detail (the two canonical strings the classifier
+ * exact-matches); extra upstream fields are dropped even then.
+ * Mutation 5xx never reach here (outcome-unknown 504 above).
+ */
+const CANONICAL_BACKEND_CONFIG_503_DETAILS: ReadonlySet<string> = new Set([
+  "API principal token configuration is invalid",
+  "API authentication is not configured",
+])
+function upstreamServerErrorDetail(status: number): string {
+  switch (status) {
+    case 500: return "AI backend encountered an internal error"
+    case 502: return "AI backend gateway error"
+    case 503: return "AI backend is unavailable"
+    case 504: return "AI backend gateway timed out"
+    default: return `AI backend returned ${status}`
+  }
+}
+function readServerErrorPayload(status: number, payload: string): string {
+  if (status === 503) {
+    try {
+      const parsed: unknown = JSON.parse(payload)
+      if (parsed && typeof parsed === "object" && "detail" in parsed
+        && typeof parsed.detail === "string"
+        && CANONICAL_BACKEND_CONFIG_503_DETAILS.has(parsed.detail)) {
+        return JSON.stringify({ detail: parsed.detail })
+      }
+    } catch { /* invalid JSON: canonicalise below */ }
+  }
+  return JSON.stringify({ detail: upstreamServerErrorDetail(status) })
+}
+
 function upstreamClientErrorDetail(status: number): string {
   switch (status) {
     case 400: return "AI backend rejected the request as invalid"
@@ -326,15 +361,18 @@ async function handle(
     // a strictly numeric Retry-After (delta-seconds, clamped 1-300s) so the UI can wait;
     // any other upstream header/value is dropped, never copied verbatim.
     const retryAfter = response.status === 429 ? response.headers.get("Retry-After") : null
-    // Definite upstream 4xx: preserve the status (and read-429
-    // Retry-After above) but replace the body with the canonical
-    // Workbench detail — scalar/invalid/empty JSON 4xx bodies are
-    // replaced the same way, never echoed. 2xx data and read 5xx
-    // classification bodies pass through as before.
+    // Definite upstream 4xx and read 5xx: preserve the status (and
+    // read-429 Retry-After above) but replace the body with the
+    // canonical Workbench detail — scalar/invalid/empty/nested JSON
+    // bodies are replaced the same way, never echoed; only an
+    // exact-match canonical backend-config 503 detail survives (see
+    // readServerErrorPayload). 2xx data passes through as before.
     const clientPayload =
       response.status >= 400 && response.status < 500
         ? JSON.stringify({ detail: upstreamClientErrorDetail(response.status) })
-        : payload
+        : response.status >= 500
+          ? readServerErrorPayload(response.status, payload)
+          : payload
     return new NextResponse(clientPayload, {
       status: response.status,
       headers: {
