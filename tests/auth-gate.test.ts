@@ -254,6 +254,17 @@ test("shared base-url validator: email links and middleware fail closed, no defa
     "https://localhost", "https://backend", // loopback / single-label in production
     "https://workbench.gritgrid.in:8443", // non-default port in production
     "javascript:alert(1)", "ftp://workbench.gritgrid.in",
+    // IP literals are not public hostnames in production (GPT P2).
+    "https://192.168.1.1", "https://10.0.0.5", "https://172.16.0.9",
+    "https://169.254.169.254", // link-local / cloud metadata
+    "https://127.0.0.2", "https://127.1", "https://0.0.0.0",
+    "https://100.64.0.1", // CGNAT
+    "https://192.0.2.1", "https://198.51.100.1", "https://203.0.113.1", // documentation
+    "https://240.0.0.1", "https://255.255.255.255", // reserved / broadcast
+    "https://8.8.8.8", // even public IPv4: DNS hostname only
+    "https://[::1]", "https://[fe80::1]", "https://[fd00::1]",
+    "https://[::ffff:192.168.1.1]", "https://[::ffff:c0a8:101]", // mapped
+    "https://[2606:4700:4700::1111]", // public IPv6 also rejected
   ]) {
     assert.equal(parseWorkbenchBaseUrl(bad, "production"), null, String(bad))
   }
@@ -269,7 +280,7 @@ test("shared base-url validator: email links and middleware fail closed, no defa
   // Email baseUrl: no silent canonical default; invalid throws.
   const saved = { ...process.env }
   try {
-    process.env.NODE_ENV = "production"
+    Object.assign(process.env, { NODE_ENV: "production" })
     delete process.env.WORKBENCH_BASE_URL
     assert.equal(tryBaseUrl(), null)
     assert.throws(() => baseUrl(), /WORKBENCH_BASE_URL/)

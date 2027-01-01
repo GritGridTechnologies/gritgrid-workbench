@@ -35,7 +35,13 @@ export function parseWorkbenchBaseUrl(
     host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]"
   if (nodeEnv === "production") {
     if (url.protocol !== "https:") return null
-    if (loopback || !host.includes(".")) return null
+    // DNS hostname only in production: reject every IP literal
+    // (IPv4 private/link-local/loopback/CGNAT/reserved/documentation,
+    // IPv6 incl. mapped forms) — a public origin is a named host.
+    const ipv4Literal = /^\d{1,3}(\.\d{1,3}){3}$/.test(host)
+    const ipv6Literal = host.includes(":") || host.startsWith("[")
+    const numericLabels = host.split(".").every((l) => /^\d+$/.test(l))
+    if (loopback || ipv4Literal || ipv6Literal || numericLabels || !host.includes(".")) return null
     if (url.port && url.port !== "443") return null
   } else {
     if (url.protocol === "http:") {
