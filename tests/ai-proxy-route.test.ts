@@ -9,6 +9,10 @@ import { classifyBackendFailure } from "../lib/workbench-helpers.ts"
 import type { WorkbenchRole } from "../lib/workbench-helpers.ts"
 import { routeTestState } from "./stubs/route-test-state.ts"
 
+// F1: latch principalId is required; these cases run as one explicit
+// test principal on every acquire/dispatch/reconcile path.
+const TEST_PRINCIPAL = "USR-test-principal"
+
 /**
  * Route-level auth regression tests (PR #7 P1 follow-up): execute the real
  * app/api/ai/[...path]/route.ts handler with the session/auth layer and the
@@ -1049,25 +1053,25 @@ test("client abort pin: pre-send definite, post-send mutation outcome-unknown", 
 
 test("mutation latch: double dispatch blocked, outcome-unknown held until reconcile", async () => {
   const latch = new MutationLatch()
-  const token = latch.acquire()
+  const token = latch.acquire(TEST_PRINCIPAL)
   assert.ok(token)
-  assert.equal(latch.acquire(), null) // double-click, same tick
+  assert.equal(latch.acquire(TEST_PRINCIPAL), null) // double-click, same tick
   // Tokenless/foreign settle cannot release a live dispatch, and
   // there is no public reconcile() to unlock it either.
   assert.equal(latch.settleDefinite(), false)
   assert.equal(latch.settleOutcomeUnknown({ generation: token.generation }), false)
   assert.equal(latch.inFlight, true)
-  assert.equal(latch.acquire(), null)
+  assert.equal(latch.acquire(TEST_PRINCIPAL), null)
   assert.equal(latch.settleDefinite(token), true)
-  const second = latch.acquire()
+  const second = latch.acquire(TEST_PRINCIPAL)
   assert.ok(second)
   assert.equal(latch.settleOutcomeUnknown(second), true)
   assert.equal(latch.blocked, true)
-  assert.equal(latch.acquire(), null) // no blind retry
+  assert.equal(latch.acquire(TEST_PRINCIPAL), null) // no blind retry
   // Only generation-bound refresh evidence clears the unknown hold.
-  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+  assert.equal(await reconcileAfterRefresh(latch, async () => true, { principalId: TEST_PRINCIPAL }), true)
   assert.equal(latch.blocked, false)
-  const third = latch.acquire()
+  const third = latch.acquire(TEST_PRINCIPAL)
   assert.ok(third)
   assert.equal(latch.settleDefinite(third), true)
 })
@@ -1103,31 +1107,31 @@ test("techie client: redirect rejected, 304/204/205 outcome unconfirmed", async 
 
 test("latch reconcile: clears only after successful refresh, held during it", async () => {
   const latch = new MutationLatch()
-  const token = latch.acquire()
+  const token = latch.acquire(TEST_PRINCIPAL)
   assert.ok(token)
   assert.equal(latch.settleOutcomeUnknown(token), true)
   // Failed refresh keeps the latch.
-  assert.equal(await reconcileAfterRefresh(latch, async () => false), false)
+  assert.equal(await reconcileAfterRefresh(latch, async () => false, { principalId: TEST_PRINCIPAL }), false)
   assert.equal(latch.outcomeUnknown, true)
   // Throwing refresh keeps the latch.
-  assert.equal(await reconcileAfterRefresh(latch, async () => { throw new Error("down") }), false)
+  assert.equal(await reconcileAfterRefresh(latch, async () => { throw new Error("down") }, { principalId: TEST_PRINCIPAL }), false)
   assert.equal(latch.outcomeUnknown, true)
   // Partial refresh (resolves false) keeps the latch; dispatch
   // attempted while the refresh is in flight is still refused.
   let dispatchDuringRefresh: unknown = "unset"
   assert.equal(await reconcileAfterRefresh(latch, async () => {
-    dispatchDuringRefresh = latch.acquire()
+    dispatchDuringRefresh = latch.acquire(TEST_PRINCIPAL)
     return false
-  }), false)
+  }, { principalId: TEST_PRINCIPAL }), false)
   assert.equal(dispatchDuringRefresh, null)
   assert.equal(latch.outcomeUnknown, true)
   // Successful reconciliation clears it; dispatch resumes.
-  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+  assert.equal(await reconcileAfterRefresh(latch, async () => true, { principalId: TEST_PRINCIPAL }), true)
   assert.equal(latch.blocked, false)
-  const reacquired = latch.acquire()
+  const reacquired = latch.acquire(TEST_PRINCIPAL)
   assert.ok(reacquired)
   // Reconcile during a dispatch never unlocks it.
-  assert.equal(await reconcileAfterRefresh(latch, async () => true), false)
+  assert.equal(await reconcileAfterRefresh(latch, async () => true, { principalId: TEST_PRINCIPAL }), false)
   assert.equal(latch.inFlight, true)
   assert.equal(latch.settleDefinite(reacquired), true)
 })
@@ -1137,8 +1141,8 @@ test("latch dispatch: action runs once, outcome-unknown blocks redispatch", asyn
   let calls = 0
   const slow = async () => { calls += 1; await new Promise((r) => setTimeout(r, 10)); return calls }
   const [first, second] = await Promise.all([
-    dispatchWithLatch(latch, slow, () => true),
-    dispatchWithLatch(latch, slow, () => true),
+    dispatchWithLatch(latch, slow, () => true, { principalId: TEST_PRINCIPAL }),
+    dispatchWithLatch(latch, slow, () => true, { principalId: TEST_PRINCIPAL }),
   ])
   assert.equal(calls, 1)
   assert.equal(first.dispatched, true)
@@ -1146,13 +1150,13 @@ test("latch dispatch: action runs once, outcome-unknown blocks redispatch", asyn
   // Outcome-unknown settle: further dispatch never invokes action.
   await assert.rejects(dispatchWithLatch(latch, async () => {
     calls += 1; throw new Error("ambiguous")
-  }, () => true))
-  const blocked = await dispatchWithLatch(latch, slow, () => true)
+  }, () => true, { principalId: TEST_PRINCIPAL }))
+  const blocked = await dispatchWithLatch(latch, slow, () => true, { principalId: TEST_PRINCIPAL })
   assert.deepEqual(blocked, { dispatched: false, reason: "outcome-unknown" })
   assert.equal(calls, 2)
   // Definite settle releases.
-  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
-  await assert.rejects(dispatchWithLatch(latch, async () => { throw new Error("definite") }, () => false))
+  assert.equal(await reconcileAfterRefresh(latch, async () => true, { principalId: TEST_PRINCIPAL }), true)
+  await assert.rejects(dispatchWithLatch(latch, async () => { throw new Error("definite") }, () => false, { principalId: TEST_PRINCIPAL }))
   assert.equal(latch.blocked, false)
 })
 
