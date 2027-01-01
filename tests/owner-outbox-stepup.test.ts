@@ -7,6 +7,11 @@ import {
   STEP_UP_AUDIT_SQL, STEP_UP_MAX_ATTEMPTS, STEP_UP_WINDOW_SECONDS,
   STEP_UP_FAULT_MAX_ATTEMPTS, RATE_LIMIT_STATE_SQL,
   RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL, STEP_UP_PASSWORD_HASH_SQL,
+  RATE_LIMIT_RESERVE_ATTEMPT_SQL, RATE_LIMIT_ATTEMPT_STATE_SQL,
+  RATE_LIMIT_CLEANUP_SQL, canonicalWindowStart, stepUpFaultBudgetKey,
+  OWNER_OBLIGATION_RECIPIENT, NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+  NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL, NOTIFICATION_OWNER_COVERED_SQL,
+  recoverOwnerObligationFlow,
   stepUpAttemptDisposition, verifyStepUpFlow, notifyOwnersAndTargetFlow,
   parseRateLimitReserveRow, parseRateLimitStateRow, verifyRateLimitRelease,
   notifyDeliveryIncomplete,
@@ -248,9 +253,10 @@ async function stepUpHarness() {
   const keyHash = (actorId: string) =>
     createHash("sha256").update(`ratelimit:stepup:${actorId}`).digest("hex")
   const deps = {
-    reserve: async (actorId: string) => {
-      const r = await db.query(RATE_LIMIT_RESERVE_SQL,
-        [keyHash(actorId), STEP_UP_WINDOW_SECONDS])
+    reserve: async (actorId: string, attemptId: string) => {
+      const r = await db.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
+        [keyHash(actorId), STEP_UP_WINDOW_SECONDS,
+         createHash("sha256").update(`ratelimit-attempt:${attemptId}`).digest("hex")])
       const row = r.rows[0] as any
       return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
     },
@@ -283,14 +289,14 @@ async function stepUpHarness() {
     reserveFault: async (actorId: string, mainWindowStart: string | null) => {
       const r = await db.query(RATE_LIMIT_RESERVE_SQL,
         [createHash("sha256").update(
-          `ratelimit:stepup-fault:${actorId}:${mainWindowStart ?? "unknown"}`).digest("hex"),
+          `ratelimit:${stepUpFaultBudgetKey(actorId, mainWindowStart)}`).digest("hex"),
          STEP_UP_WINDOW_SECONDS])
       const row = r.rows[0] as any
       return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
     },
-    reservationState: async (actorId: string) => {
-      const r = await db.query(RATE_LIMIT_STATE_SQL,
-        [keyHash(actorId), STEP_UP_WINDOW_SECONDS])
+    attemptEvidence: async (_actorId: string, attemptId: string) => {
+      const r = await db.query(RATE_LIMIT_ATTEMPT_STATE_SQL,
+        [createHash("sha256").update(`ratelimit-attempt:${attemptId}`).digest("hex")])
       const row = r.rows[0] as any
       return row ? { count: row.count, windowStart: new Date(row.window_start).toISOString() } : null
     },
@@ -423,9 +429,9 @@ test("step-up fault injection: reserve/hash/compare/audit/notify/log faults at c
           if (fault === "reserve") {
             assert.equal(stored, preset, "reserve fault takes no slot")
             assert.deepEqual(rows.map((x) => x.detail), [`${ctx} fault:reserve-ambiguous`])
-            // R551C-2 at-least-once: pre=19/post=19 may be a
-            // commit-to-20 + concurrent release, so notify.
-            assert.equal(notified, preset === 19 ? 1 : 0)
+            // R551F-2: no-commit reserve leaves no attempt marker,
+            // so pre=19/post=19 is NOT a threshold crossing.
+            assert.equal(notified, 0)
             assert.ok(ops.includes("workbench-stepup-reserve-failed"))
           } else if (fault === "passwordHash" || fault === "comparePassword") {
             assert.equal(stored, preset, `${fault} fault releases reservation, cap not burned`)
@@ -495,14 +501,17 @@ test("R546-1 notify flow: owner-query and per-recipient failures counted, both o
     const emails = [`${id.toLowerCase()}@example.test`, `${other.toLowerCase()}@example.test`]
     // Owner-query failure: nothing enqueued, zero delivery.
     let failures = 0
+    let queries = 0
     const zero = await notifyOwnersAndTargetFlow({
-      listOwnerEmails: async () => { throw new Error("owner query down") },
+      listOwnerEmails: async () => { queries += 1; throw new Error("owner query down") },
       sendToRecipient: async () => ({ sent: true }),
       onFailure: () => { failures += 1 },
+      sleep: async () => {},
     }, null)
     assert.deepEqual(zero, { recipients: 0, sent: 0, incomplete: true }, id)
     assert.equal(notifyDeliveryIncomplete(zero), true)
-    assert.equal(failures, 3, "owner query retried bounded")
+    assert.equal(queries, 3, "owner query retried bounded")
+    assert.equal(failures, 1, "one aggregate failure signal (R551F-4)")
     // Per-recipient outbox failure: other owner still sent, partial.
     const partial = await notifyOwnersAndTargetFlow({
       listOwnerEmails: async () => emails,
@@ -626,9 +635,11 @@ test("R546-3 empty reserve row is a hard error; ambiguous reserve reconciled, bo
       h.notifications.length = 0; h.operational.length = 0
       for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
       h.notifications.length = 0; h.operational.length = 0
-      const commitThenThrow: any = { ...h.deps, reserve: async (actorId: string) => {
-        await h.deps.reserve(actorId); throw new Error("response lost after commit")
-      } }
+      const commitThenThrow: any = { ...h.deps,
+        reserve: async (actorId: string, attemptId: string) => {
+          await h.deps.reserve(actorId, attemptId)
+          throw new Error("response lost after commit")
+        } }
       assert.deepEqual(
         await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-3", commitThenThrow),
         { ok: false, reason: "required" })
@@ -656,7 +667,7 @@ test("R546-3 empty reserve row is a hard error; ambiguous reserve reconciled, bo
         (r) => r.detail === "ctx:r546-3c fault:reserve-ambiguous"))
       // Reconciliation read failure is signalled, still fail-closed.
       const reconcileDown: any = { ...noCommit,
-        reservationState: async () => { throw new Error("state down") } }
+        attemptEvidence: async () => { throw new Error("state down") } }
       h.operational.length = 0
       await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r546-3d", reconcileDown)
       assert.ok(h.operational.some(
@@ -776,15 +787,16 @@ test("R551C-2 state parser count 0; ambiguous reconcile window-tied, both owners
       await h.db.query("DELETE FROM workbench_rate_limits")
       for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
       h.notifications.length = 0
-      const commitRelease: any = { ...h.deps, reserve: async (actorId: string) => {
-        const r = await h.deps.reserve(actorId)
+      const commitRelease: any = { ...h.deps,
+        reserve: async (actorId: string, attemptId: string) => {
+        const r = await h.deps.reserve(actorId, attemptId)
         await h.deps.release(actorId, r.windowStart)
         throw new Error("response lost")
       } }
       await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-2b", commitRelease)
       assert.equal(await h.storedCount(id), 19)
       assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
-        `${id} 20->19 race still notified at-least-once`)
+        `${id} 20->19 race notified from attempt evidence, not count inference`)
     }
   } finally { await h.db.close() }
 })
@@ -799,6 +811,7 @@ test("R551C-3 governance notify: owner-query retry, fallback durable, incomplete
         return ["usr-owner1@example.test", "usr-owner2@example.test"]
       },
       sendToRecipient: async () => ({ sent: true }),
+      sleep: async () => {},
       fallbackEmails: [`${id.toLowerCase()}@example.test`],
     }, null)
     assert.deepEqual(recovered, { recipients: 2, sent: 2 }, id)
@@ -806,6 +819,7 @@ test("R551C-3 governance notify: owner-query retry, fallback durable, incomplete
     const fallback = await notifyOwnersAndTargetFlow({
       listOwnerEmails: async () => { throw new Error("owner query down") },
       sendToRecipient: async (to) => { sentTo.push(to); return { sent: true } },
+      sleep: async () => {},
       fallbackEmails: [`${id.toLowerCase()}@example.test`],
     }, "target@example.test")
     assert.equal(fallback.incomplete, true, id)
@@ -844,4 +858,173 @@ test("R551C-4 fault budget aligned to main window, both owners", async () => {
         `${id} fresh main window rehabilitates fault budget`)
     }
   } finally { await h.db.close() }
+})
+
+test("R551F-1 incomplete obligation persisted and missing owner recovered, both directions", async () => {
+  const { db, seedUser } = await outboxDb()
+  try {
+    await seedUser("USR-owner1"); await seedUser("USR-owner2")
+    for (const actor of ["USR-owner1", "USR-owner2"]) {
+      const other = actor === "USR-owner1" ? "USR-owner2" : "USR-owner1"
+      const actorEmail = `${actor.toLowerCase()}@example.test`
+      const otherEmail = `${other.toLowerCase()}@example.test`
+      const subject = `governance ${actor}`; const body = `notice ${actor}`
+      await db.query("DELETE FROM workbench_notification_outbox")
+      // Fallback: owner query down, actor reached, obligation persisted.
+      const sentTo: string[] = []
+      const delivery = await notifyOwnersAndTargetFlow({
+        listOwnerEmails: async () => { throw new Error("owner query down") },
+        sendToRecipient: async (to) => {
+          sentTo.push(to)
+          await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+            [`OB-${actor}-${to}`, "owner-change", to, subject, body])
+          return { sent: true }
+        },
+        sleep: async () => {},
+        fallbackEmails: [actorEmail],
+        persistIncompleteObligation: async () => {
+          const r = await db.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+            [`OBL-${actor}`, subject, body])
+          return r.rows.length === 1
+        },
+      }, null)
+      assert.equal(delivery.incomplete, true, actor)
+      assert.deepEqual(sentTo, [actorEmail], `${actor} fallback reached actor only`)
+      const obligation = (await db.query(
+        "SELECT recipient,status FROM workbench_notification_outbox WHERE id=$1",
+        [`OBL-${actor}`])).rows[0] as any
+      assert.deepEqual([obligation.recipient, obligation.status],
+        [OWNER_OBLIGATION_RECIPIENT, "pending"], `${actor} obligation durable`)
+      // Recovery after query heals: only the missing owner is sent,
+      // covered actor is not duplicated.
+      const recoveredTo: string[] = []
+      const recovery = await recoverOwnerObligationFlow({
+        listOwnerEmails: async () => [actorEmail, otherEmail],
+        coveredRecipients: async () => {
+          const r = await db.query(NOTIFICATION_OWNER_COVERED_SQL,
+            [subject, body, new Date(Date.now() - 5 * 60 * 1000).toISOString()])
+          return r.rows.map((x: any) => x.recipient)
+        },
+        sendToRecipient: async (to) => { recoveredTo.push(to); return { sent: true } },
+      })
+      assert.deepEqual(recovery, { complete: true, recovered: 1 }, actor)
+      assert.deepEqual(recoveredTo, [otherEmail],
+        `${actor} missing owner recovered, covered owner not duplicated`)
+      // Still-unavailable owner set: not complete, requeue fenced
+      // and attempts reset so it cannot dead-letter in an outage.
+      await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-obl"])
+      const requeued = await db.query(NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL,
+        [`OBL-${actor}`, "claim-obl", "owner-set-unavailable"])
+      assert.equal(requeued.rows.length, 1, actor)
+      const after = (await db.query(
+        "SELECT status,attempts,claim_token,next_attempt_at>NOW() AS backed_off FROM workbench_notification_outbox WHERE id=$1",
+        [`OBL-${actor}`])).rows[0] as any
+      assert.deepEqual([after.status, after.attempts, after.claim_token, after.backed_off],
+        ["failed", 0, null, true], `${actor} obligation requeued, not dead-lettered`)
+      const down = await recoverOwnerObligationFlow({
+        listOwnerEmails: async () => { throw new Error("still down") },
+        coveredRecipients: async () => [],
+        sendToRecipient: async () => ({ sent: true }),
+      })
+      assert.deepEqual(down, { complete: false, recovered: 0 }, actor)
+    }
+    const server = read("lib/auth-server.ts")
+    assert.match(server, /OWNER_OBLIGATION_RECIPIENT/)
+    assert.match(server, /recoverOwnerObligationFlow\(\{/)
+    assert.match(server, /persistIncompleteObligation/)
+  } finally { await db.close() }
+})
+
+test("R551F-2 ambiguous reserve: evidence distinguishes no-commit, commit, evidence-down", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0; h.operational.length = 0
+      // No commit at pre=19/post=19: no false cap alert.
+      const noCommit: any = { ...h.deps,
+        reserve: async () => { throw new Error("db down before commit") } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551f-2a", noCommit)
+      assert.equal(await h.storedCount(id), 19, id)
+      assert.equal(h.notifications.length, 0, `${id} no-commit sends no false alert`)
+      // Commit to exactly 20 then response lost: evidence notifies once.
+      const commitThrow: any = { ...h.deps,
+        reserve: async (actorId: string, attemptId: string) => {
+          await h.deps.reserve(actorId, attemptId)
+          throw new Error("response lost after commit")
+        } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551f-2b", commitThrow)
+      assert.equal(await h.storedCount(id), 20, id)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} committed crossing notified from evidence`)
+      // Evidence read down: signalled, no silent duplicate/false alert.
+      h.notifications.length = 0; h.operational.length = 0
+      const evidenceDown: any = { ...noCommit,
+        attemptEvidence: async () => { throw new Error("evidence down") } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551f-2c", evidenceDown)
+      assert.equal(h.notifications.length, 0, id)
+      assert.ok(h.operational.some(
+        ([e]) => e === "workbench-stepup-reserve-reconcile-failed"), id)
+    }
+  } finally { await h.db.close() }
+})
+
+test("R551F-3 canonical fault-window identity, missing rejected, bounded cleanup", async () => {
+  assert.equal(
+    stepUpFaultBudgetKey("USR-owner1", "2027-01-02T00:00:00.000Z"),
+    stepUpFaultBudgetKey("USR-owner1", "2027-01-02T05:30:00+05:30"),
+    "equivalent instants share one fault budget")
+  assert.equal(canonicalWindowStart("2027-01-02T00:00:00Z"),
+    "2027-01-02T00:00:00.000Z")
+  for (const bad of [null, undefined, "", "  ", "not-a-time"])
+    assert.throws(() => stepUpFaultBudgetKey("USR-owner1", bad as any),
+      JSON.stringify(bad))
+  const { db } = await outboxDb()
+  try {
+    await db.query(
+      `INSERT INTO workbench_rate_limits (key_hash, window_start, count) VALUES
+       ('old-fault', NOW() - interval '3 hours', 5),
+       ('old-attempt', NOW() - interval '2 hours 1 minute', 20),
+       ('live', NOW() - interval '10 minutes', 3)`)
+    const cleaned = await db.query(RATE_LIMIT_CLEANUP_SQL)
+    assert.equal(cleaned.rows.length, 2, "expired per-window rows cleaned")
+    const left = await db.query("SELECT key_hash FROM workbench_rate_limits")
+    assert.deepEqual(left.rows.map((r: any) => r.key_hash), ["live"],
+      "live window row untouched")
+  } finally { await db.close() }
+  assert.doesNotMatch(read("lib/auth-server.ts"), /mainWindowStart \?\? "unknown"/)
+})
+
+test("R551F-4 malformed owner row cannot suppress healthy owner, both directions", async () => {
+  for (const healthy of ["usr-owner1@example.test", "usr-owner2@example.test"]) {
+    let failures = 0; const sentTo: string[] = []; const sleeps: number[] = []
+    const delivery = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => [null, 42, "bad\r\n@x", healthy] as any,
+      sendToRecipient: async (to) => { sentTo.push(to); return { sent: true } },
+      onFailure: () => { failures += 1 },
+      sleep: async (ms) => { sleeps.push(ms) },
+      fallbackEmails: ["fallback@example.test"],
+      persistIncompleteObligation: async () => true,
+    }, null)
+    assert.deepEqual(sentTo, [healthy], `${healthy} preserved despite corrupt rows`)
+    assert.equal(delivery.incomplete, true, "dropped owner row flagged incomplete")
+    assert.equal(failures, 0, "corrupt row does not burn query retries")
+    assert.deepEqual(sleeps, [])
+  }
+  // Persistent query failure: bounded backoff, ONE aggregate signal.
+  let failures = 0; const sleeps: number[] = []
+  const delivery = await notifyOwnersAndTargetFlow({
+    listOwnerEmails: async () => { throw new Error("owner query down") },
+    sendToRecipient: async () => ({ sent: true }),
+    onFailure: () => { failures += 1 },
+    sleep: async (ms) => { sleeps.push(ms) },
+    fallbackEmails: ["usr-owner1@example.test"],
+    persistIncompleteObligation: async () => true,
+  }, null)
+  assert.equal(delivery.incomplete, true)
+  assert.deepEqual(sleeps, [100, 200], "bounded retry backoff")
+  assert.equal(failures, 1, "one aggregate owner-query failure signal")
+  assert.deepEqual(dedupeRecipients([null, 42, {}, " A@Example.test ", "a@example.test"]),
+    ["A@Example.test"], "per-element sanitisation")
 })

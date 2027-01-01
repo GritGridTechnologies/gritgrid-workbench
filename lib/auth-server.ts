@@ -21,6 +21,11 @@ import {
   FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
+  OWNER_OBLIGATION_RECIPIENT, NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+  NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL, NOTIFICATION_OWNER_COVERED_SQL,
+  recoverOwnerObligationFlow, RATE_LIMIT_RESERVE_ATTEMPT_SQL,
+  RATE_LIMIT_ATTEMPT_STATE_SQL, RATE_LIMIT_CLEANUP_SQL,
+  stepUpFaultBudgetKey,
   STEP_UP_WINDOW_SECONDS,
   STEP_UP_AUDIT_SQL, RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL,
   STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow, stepUpPasswordAcceptable,
@@ -164,6 +169,39 @@ async function dbRateLimitState(key: string, windowSeconds: number) {
     [hashToken(`ratelimit:${key}`), windowSeconds])) as Array<{ count: number; window_start: string }>
   if (rows.length === 0) return null
   return parseRateLimitStateRow(rows[0])
+}
+
+/** Reserve with durable attempt evidence (R551F-2): one atomic
+ * statement writes the reservation and its marker. */
+async function dbRateLimitReserveAttempt(
+  key: string, windowSeconds: number, attemptId: string,
+) {
+  await verifyAuthSchema()
+  const sql = database()
+  const rows = (await sql.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
+    [hashToken(`ratelimit:${key}`), windowSeconds,
+     hashToken(`ratelimit-attempt:${attemptId}`)])) as Array<{ count: number; window_start: string }>
+  return parseRateLimitReserveRow(rows[0])
+}
+
+async function dbRateLimitAttemptEvidence(attemptId: string) {
+  const sql = database()
+  const rows = (await sql.query(RATE_LIMIT_ATTEMPT_STATE_SQL,
+    [hashToken(`ratelimit-attempt:${attemptId}`)])) as Array<{ count: number; window_start: string }>
+  if (rows.length === 0) return null
+  return parseRateLimitStateRow(rows[0])
+}
+
+/** Bounded expired rate-limit cleanup (R551F-3), best-effort: a
+ * cleanup failure is signalled, never fails the caller's action. */
+async function cleanupExpiredRateLimits() {
+  try {
+    const sql = database()
+    await sql.query(RATE_LIMIT_CLEANUP_SQL, [])
+  } catch {
+    console.error(JSON.stringify(
+      { event: "workbench-rate-limit-cleanup-failed" }))
+  }
 }
 
 async function dbRateLimitRelease(
@@ -605,7 +643,8 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
     throw new AuthError("Step-up authentication required", 403)
   const sql = database()
   const result = await verifyStepUpFlow(actor, stepUpPassword, rawContext, {
-    reserve: (actorId) => dbRateLimitReserve(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS),
+    reserve: (actorId, attemptId) =>
+      dbRateLimitReserveAttempt(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS, attemptId),
     release: (actorId, windowStart) => dbRateLimitRelease(`stepup:${actorId}`, windowStart),
     passwordHash: async (actorId) => {
       const rows = (await sql.query(STEP_UP_PASSWORD_HASH_SQL, [actorId])) as Array<{ password_hash: string }>
@@ -627,15 +666,19 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
         `Step-up authentication for an owner account was blocked after repeated failed attempts (${context}). ` +
         "If this was not you, sign in and review owner governance immediately.")
     },
-    // Fault budget keyed to the MAIN window identity (R551C-4):
-    // a fresh main window gets a fresh budget, and faults inside
-    // one main window share one budget however they straddle time.
-    reserveFault: (actorId, mainWindowStart) =>
-      dbRateLimitReserve(
-        `stepup-fault:${actorId}:${mainWindowStart ?? "unknown"}`,
-        STEP_UP_WINDOW_SECONDS),
-    reservationState: (actorId) =>
-      dbRateLimitState(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS),
+    // Fault budget keyed to the canonical MAIN window identity
+    // (R551C-4/R551F-3): equivalent timestamp representations share
+    // one budget, missing/invalid identity is rejected (never an
+    // "unknown" alias), and expired per-window rows are cleaned up
+    // in a bounded batch so they cannot accumulate without limit.
+    reserveFault: async (actorId, mainWindowStart) => {
+      const key = stepUpFaultBudgetKey(actorId, mainWindowStart)
+      const reserved = await dbRateLimitReserve(key, STEP_UP_WINDOW_SECONDS)
+      await cleanupExpiredRateLimits()
+      return reserved
+    },
+    attemptEvidence: (_actorId, attemptId) =>
+      dbRateLimitAttemptEvidence(attemptId),
     dummyHash: DUMMY_PASSWORD_HASH,
     logFailure: (actorId, context, reason) => console.error(JSON.stringify({
       event: "workbench-stepup-failed", actorId, context, reason })),
@@ -703,6 +746,14 @@ async function notifyOwnersAndTarget(
       return owners.map((o) => o.email)
     },
     fallbackEmails: actor ? [actor.email] : [],
+    // Durable incomplete-recipient obligation (R551F-1): retry
+    // worker re-derives owners and recovers whoever fallback missed.
+    persistIncompleteObligation: async () => {
+      const sql = database()
+      const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+        [randomUUID(), subject, body])) as unknown[]
+      return rows.length === 1
+    },
     sendToRecipient: (to) => sendViaOutbox("owner-change", to, subject, body),
     onFailure: () => console.error(JSON.stringify(
       { event: "workbench-notify-failed", kind: "owner-change" })),
@@ -722,16 +773,50 @@ async function notifyOwnersAndTarget(
  */
 export async function retryNotificationOutbox(limit = 20) {
   await verifyAuthSchema()
+  await cleanupExpiredRateLimits()
   const sql = database()
   const claimToken = randomUUID()
   const claimed = (await sql.query(NOTIFICATION_OUTBOX_CLAIM_SQL,
     [Math.max(1, Math.min(limit, 50)), claimToken])) as Array<{
       id: string; kind: string; recipient: string; subject: string; body: string
+    created_at: string
     }>
   let sent = 0
   let dead = 0
   await Promise.all(claimed.map(async (row) => {
     try {
+      if (row.recipient === OWNER_OBLIGATION_RECIPIENT) {
+        // Incomplete-owner obligation (R551F-1): re-derive the
+        // current owner set and enqueue/send to every owner the
+        // fallback missed; requeue (no dead-letter) while the
+        // owner set still cannot be derived.
+        const since = new Date(
+          new Date(row.created_at).getTime() - 5 * 60 * 1000).toISOString()
+        const recovery = await recoverOwnerObligationFlow({
+          listOwnerEmails: async () => {
+            const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: unknown }>
+            return owners.map((o) => o.email)
+          },
+          coveredRecipients: async () => {
+            const covered = (await sql.query(NOTIFICATION_OWNER_COVERED_SQL,
+              [row.subject, row.body, since])) as Array<{ recipient: unknown }>
+            return covered.map((c) => c.recipient)
+          },
+          sendToRecipient: (to) =>
+            sendViaOutbox("owner-change", to, row.subject, row.body),
+          onFailure: () => console.error(JSON.stringify(
+            { event: "workbench-notify-failed", kind: "owner-obligation" })),
+        })
+        if (recovery.complete) {
+          const done = (await sql.query(NOTIFICATION_OUTBOX_FINALIZE_SQL,
+            [row.id, claimToken, "sent", null])) as unknown[]
+          if (done.length > 0) sent += 1
+        } else {
+          await sql.query(NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL,
+            [row.id, claimToken, "owner-set-unavailable"])
+        }
+        return
+      }
       if (!isNotificationOutboxKind(row.kind)) {
         const done = (await sql.query(NOTIFICATION_OUTBOX_FINALIZE_SQL,
           [row.id, claimToken, "dead", "unknown-kind"])) as unknown[]

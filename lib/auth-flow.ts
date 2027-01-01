@@ -188,25 +188,46 @@ export function notifyDeliveryIncomplete(delivery: NotifyDelivery): boolean {
  */
 export async function notifyOwnersAndTargetFlow(
   deps: {
-    listOwnerEmails: () => Promise<string[]>
+    listOwnerEmails: () => Promise<readonly unknown[]>
     sendToRecipient: (to: string) => Promise<{ sent: boolean }>
     onFailure?: () => void
     /** Known addresses (acting owner) used only if the owner query
      * fails after bounded retries, so durable outbox rows still
      * exist for retry instead of the notice vanishing (R551C-3). */
     fallbackEmails?: string[]
+    /** Persist a durable incomplete-recipient obligation (R551F-1):
+     * the retry worker re-derives the current owner set from it and
+     * enqueues any owner the fallback missed. Returns false/throws
+     * when the obligation itself could not be persisted. */
+    persistIncompleteObligation?: () => Promise<boolean>
+    /** Injectable bounded backoff between owner-query retries. */
+    sleep?: (ms: number) => Promise<void>
   },
   targetEmail: string | null,
 ): Promise<NotifyDelivery> {
   let recipients: string[] | null = null
   let incomplete = false
+  let queryFailed = false
+  const sleep = deps.sleep ??
+    ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   for (let attempt = 0; attempt < 3 && recipients === null; attempt++) {
+    if (attempt > 0) await sleep(attempt * 100)
     try {
       const owners = await deps.listOwnerEmails()
+      // Per-element sanitisation (R551F-4): one malformed/non-string
+      // owner row is dropped individually; it can never throw the
+      // whole query and suppress the healthy owner. Dropped rows
+      // flag incomplete delivery (that owner may be missed).
+      const valid = dedupeRecipients(owners)
+      if (valid.length < owners.length) incomplete = true
+      if (valid.length === 0) throw new Error("no valid owner recipients")
       recipients = dedupeRecipients(
-        [...owners, ...(targetEmail ? [targetEmail] : [])])
-    } catch { deps.onFailure?.() }
+        [...valid, ...(targetEmail ? [targetEmail] : [])])
+    } catch { queryFailed = true }
   }
+  // One aggregate failure signal for the owner query, not one per
+  // retry attempt (R551F-4).
+  if (queryFailed && recipients === null) deps.onFailure?.()
   if (recipients === null) {
     // Owner list unknowable: deliver durably to every address we do
     // know (actor + target) and flag incomplete -- the other owner
@@ -214,6 +235,14 @@ export async function notifyOwnersAndTargetFlow(
     incomplete = true
     recipients = dedupeRecipients(
       [...(deps.fallbackEmails ?? []), ...(targetEmail ? [targetEmail] : [])])
+  }
+  if (incomplete && deps.persistIncompleteObligation) {
+    // Durable obligation so the missing owner is recovered by the
+    // retry worker after the owner query heals (R551F-1), instead
+    // of the incomplete marker dying with this caller.
+    try {
+      if (!(await deps.persistIncompleteObligation())) deps.onFailure?.()
+    } catch { deps.onFailure?.() }
   }
   const results = await Promise.all(recipients.map(async (to) => {
     try {
@@ -227,6 +256,76 @@ export async function notifyOwnersAndTargetFlow(
   return { recipients: recipients.length,
     sent: results.filter(Boolean).length,
     ...(incomplete ? { incomplete: true } : {}) }
+}
+
+/** Recipient marker for a durable incomplete-owner obligation row
+ * in the notification outbox (R551F-1). Never emailed: the retry
+ * worker recognises it, re-derives the current Active OWNER set,
+ * and enqueues/sends the same subject/body to every owner who does
+ * not already have a durable row for it. */
+export const OWNER_OBLIGATION_RECIPIENT = "__owners-incomplete__"
+/** Params: id,subject,body. Due immediately for the retry worker. */
+export const NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL = `
+INSERT INTO workbench_notification_outbox
+  (id, kind, recipient, subject, body, next_attempt_at)
+VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, NOW())
+RETURNING id`
+/** Requeue an obligation whose owner set still cannot be derived:
+ * fenced by claim token, attempts reset so it cannot dead-letter
+ * during a long outage (cooling-off is 24h), bounded 15-minute
+ * backoff. Params: id,claimToken,reason. */
+export const NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL = `
+UPDATE workbench_notification_outbox
+SET status = 'failed', attempts = 0, last_reason = $3,
+    next_attempt_at = NOW() + interval '15 minutes',
+    claim_token = NULL, claimed_at = NULL, updated_at = NOW()
+WHERE id = $1 AND claim_token = $2 AND recipient = '${OWNER_OBLIGATION_RECIPIENT}'
+RETURNING id, status`
+/** Owners already holding a durable row for this exact notice
+ * (params: subject,body,since): recovery must not duplicate mail
+ * to owners the fallback already reached. */
+export const NOTIFICATION_OWNER_COVERED_SQL = `
+SELECT DISTINCT LOWER(recipient) AS recipient
+FROM workbench_notification_outbox
+WHERE kind = 'owner-change' AND subject = $1 AND body = $2
+  AND recipient <> '${OWNER_OBLIGATION_RECIPIENT}'
+  AND created_at >= $3`
+
+/**
+ * Recover one incomplete-owner obligation (R551F-1 seam): re-derive
+ * the current owner set (per-element sanitised), send the notice to
+ * every owner not already covered by a durable row, and report
+ * whether the obligation is complete. Query failure / zero valid
+ * owners = not complete (caller requeues with backoff); a send
+ * failure still leaves that owner's durable outbox row for the
+ * normal retry path, so the obligation itself completes.
+ */
+export async function recoverOwnerObligationFlow(
+  deps: {
+    listOwnerEmails: () => Promise<readonly unknown[]>
+    coveredRecipients: () => Promise<readonly unknown[]>
+    sendToRecipient: (to: string) => Promise<{ sent: boolean }>
+    onFailure?: () => void
+  },
+): Promise<{ complete: boolean; recovered: number }> {
+  let owners: string[]
+  try {
+    owners = dedupeRecipients(await deps.listOwnerEmails())
+  } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
+  if (owners.length === 0) {
+    deps.onFailure?.(); return { complete: false, recovered: 0 }
+  }
+  let covered: Set<string>
+  try {
+    covered = new Set(dedupeRecipients(await deps.coveredRecipients())
+      .map((e) => e.toLowerCase()))
+  } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
+  const missing = owners.filter((e) => !covered.has(e.toLowerCase()))
+  await Promise.all(missing.map(async (to) => {
+    try { await deps.sendToRecipient(to) }
+    catch { deps.onFailure?.() }
+  }))
+  return { complete: true, recovered: missing.length }
 }
 
 /** Validate a rate-limit reserve RETURNING row (R546-3): an empty or
@@ -359,6 +458,65 @@ SELECT count, window_start FROM workbench_rate_limits
 WHERE key_hash = $1
   AND window_start > NOW() - make_interval(secs => $2)`
 
+/** Canonical window identity (R551F-3): equivalent timestamp
+ * representations of one instant map to one identity; missing or
+ * unparseable identity is rejected at the seam, never aliased to a
+ * shared "unknown" bucket. */
+export function canonicalWindowStart(windowStart: string | null | undefined): string {
+  if (typeof windowStart !== "string" || !windowStart.trim())
+    throw new Error("rate-limit window identity is required")
+  const ms = Date.parse(windowStart)
+  if (!Number.isFinite(ms))
+    throw new Error("rate-limit window identity is invalid")
+  return new Date(ms).toISOString()
+}
+/** Fault-budget key for one actor + main window (R551C-4/R551F-3). */
+export function stepUpFaultBudgetKey(
+  actorId: string, mainWindowStart: string | null | undefined,
+): string {
+  return `stepup-fault:${actorId}:${canonicalWindowStart(mainWindowStart)}`
+}
+/** Bounded cleanup of expired rate-limit rows (R551F-3): every
+ * limiter window in the app is <= 1h, so rows whose window started
+ * over 2h ago can never be counted again (a later reserve would
+ * restart them); deleting a bounded batch keeps per-window
+ * fault-budget/attempt rows from accumulating without limit. */
+export const RATE_LIMIT_CLEANUP_SQL = `
+DELETE FROM workbench_rate_limits
+WHERE key_hash IN (
+  SELECT key_hash FROM workbench_rate_limits
+  WHERE window_start <= NOW() - interval '2 hours' LIMIT 500)
+RETURNING key_hash`
+/** Reserve + durable attempt evidence in ONE statement (R551F-2):
+ * the marker row (params: $3 attempt key hash) is written in the
+ * same atomic statement as the reservation and records the exact
+ * reserved count, so a reserve whose response is lost can be
+ * reconciled unambiguously: marker count = this attempt committed
+ * at that count; no marker = it never committed. Params:
+ * keyHash,windowSeconds,attemptKeyHash. */
+export const RATE_LIMIT_RESERVE_ATTEMPT_SQL = `
+WITH reserved AS (
+  INSERT INTO workbench_rate_limits (key_hash, window_start, count)
+  VALUES ($1, NOW(), 1)
+  ON CONFLICT (key_hash) DO UPDATE SET
+    count = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => $2)
+                 THEN 1 ELSE workbench_rate_limits.count + 1 END,
+    window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => $2)
+                 THEN NOW() ELSE workbench_rate_limits.window_start END
+  RETURNING count, window_start
+), marker AS (
+  INSERT INTO workbench_rate_limits (key_hash, window_start, count)
+  SELECT $3, window_start, count FROM reserved
+  ON CONFLICT (key_hash) DO UPDATE SET
+    count = EXCLUDED.count, window_start = EXCLUDED.window_start
+  RETURNING count
+)
+SELECT count, window_start FROM reserved`
+/** Attempt-evidence read (params: attemptKeyHash). No expiry
+ * filter: the marker's own window identity is the evidence. */
+export const RATE_LIMIT_ATTEMPT_STATE_SQL = `
+SELECT count, window_start FROM workbench_rate_limits WHERE key_hash = $1`
+
 /** Step-up password hash for an Active OWNER not in forced rotation. */
 export const STEP_UP_PASSWORD_HASH_SQL = `
 SELECT password_hash FROM workbench_users
@@ -367,7 +525,8 @@ WHERE id = $1 AND role = 'OWNER' AND status = 'Active'
 
 export type StepUpActor = { id: string; role: string; status: string }
 export type StepUpDeps = {
-  reserve: (actorId: string) => Promise<{ count: number; windowStart: string | null }>
+  reserve: (actorId: string, attemptId: string) =>
+    Promise<{ count: number; windowStart: string | null }>
   release: (actorId: string, windowStart: string | null) => Promise<boolean>
   passwordHash: (actorId: string) => Promise<string | null>
   comparePassword: (password: string, hash: string) => Promise<boolean>
@@ -379,9 +538,10 @@ export type StepUpDeps = {
   /** Count one infrastructure fault on the separate fault budget
    * (R546-4); returns the fault count in the current window. */
   reserveFault: (actorId: string, mainWindowStart: string | null) => Promise<{ count: number; windowStart: string | null }>
-  /** Read current reservation state to reconcile an ambiguous
-   * reserve outcome (R546-3); null when no live window exists. */
-  reservationState: (actorId: string) =>
+  /** Read this attempt's durable reserve evidence (R551F-2) to
+   * reconcile an ambiguous reserve outcome; null when the reserve
+   * never committed. */
+  attemptEvidence: (actorId: string, attemptId: string) =>
     Promise<{ count: number; windowStart: string | null } | null>
   dummyHash: string
   logFailure?: (actorId: string, context: string, reason: string) => void
@@ -450,45 +610,33 @@ export async function verifyStepUpFlow(
         logOperational("workbench-stepup-notify-failed")
     } catch { logOperational("workbench-stepup-notify-failed") }
   }
-  // Snapshot pre-reserve state so an ambiguous outcome can be tied
-  // to this window/crossing instead of any instantaneous count 20
-  // (R551C-2). Best-effort: unknown pre-state reconciles at-least-once.
-  let preState: { count: number; windowStart: string | null } | null = null
-  let preKnown = false
-  try { preState = await deps.reservationState(actor.id); preKnown = true } catch { /* unknown */ }
+  const attemptId = crypto.randomUUID()
   let reservation: { count: number; windowStart: string | null }
   try {
-    reservation = await deps.reserve(actor.id)
+    reservation = await deps.reserve(actor.id, attemptId)
     // Empty/malformed reserve result fails closed (R546-3), never
     // count 0: that is indistinguishable from a first reservation.
     if (!Number.isInteger(reservation.count) || reservation.count < 1 ||
         !reservation.windowStart)
       throw new Error("rate-limit reserve returned no valid row")
   } catch {
-    // Ambiguous outcome (R546-3): a thrown reserve may have committed
-    // and lost its response, so do NOT assume no slot was taken and
-    // do not release an unknown window. Audit + signal as ambiguous,
-    // then reconcile against stored state: if the cap is now exactly
-    // held, notify (at-least-once -- a duplicate alert is preferable
-    // to a silently capped owner; counts above the cap already
-    // crossed the threshold). Window expiry bounds any burned slot.
+    // Ambiguous outcome (R546-3/R551F-2): a thrown reserve may have
+    // committed and lost its response. Reconcile from this attempt's
+    // durable evidence marker (written atomically with the reserve),
+    // never from pre/post count inference: marker count exactly at
+    // the cap proves THIS attempt crossed the threshold, so notify
+    // once; no marker proves no commit, so no false cap alert;
+    // counts above the cap already crossed on an earlier attempt.
+    // Evidence-read failure is signalled, never silently degraded
+    // into a duplicate/false alert.
     logFailure("reserve-fault")
     logOperational("workbench-stepup-reserve-failed")
     logOperational("workbench-stepup-reserve-ambiguous")
     await audit("step-up-failed", `${context} fault:reserve-ambiguous`.trim())
     try {
-      const state = await deps.reservationState(actor.id)
-      const crossed = state !== null && (
-        !preKnown
-          ? state.count >= STEP_UP_MAX_ATTEMPTS
-          : preState === null || preState.windowStart !== state.windowStart
-            ? state.count >= STEP_UP_MAX_ATTEMPTS
-            : preState.count < STEP_UP_MAX_ATTEMPTS &&
-              state.count >= STEP_UP_MAX_ATTEMPTS - 1)
-      // Same-window pre=19/post=19 can be commit-to-20 then a
-      // concurrent release to 19: notify at-least-once rather than
-      // miss the crossing. Pre already at cap: already notified.
-      if (crossed) await notifyThreshold()
+      const evidence = await deps.attemptEvidence(actor.id, attemptId)
+      if (evidence && evidence.count === STEP_UP_MAX_ATTEMPTS)
+        await notifyThreshold()
     } catch { logOperational("workbench-stepup-reserve-reconcile-failed") }
     return { ok: false, reason: "required" }
   }
@@ -1190,10 +1338,11 @@ export function isNotificationOutboxKind(v: unknown): v is NotificationOutboxKin
 }
 /** Case-insensitive recipient dedup; malformed/control-bearing
  * addresses are dropped rather than emailed. */
-export function dedupeRecipients(emails: readonly string[]): string[] {
+export function dedupeRecipients(emails: readonly unknown[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
   for (const raw of emails) {
+    if (typeof raw !== "string") continue
     const email = raw.trim()
     if (!/^[^\s@\u0000-\u001f\u007f]+@[^\s@\u0000-\u001f\u007f]+$/.test(email)) continue
     const key = email.toLowerCase()
@@ -1246,7 +1395,7 @@ WHERE o.id IN (
                       WHEN 'rejection' THEN 3 ELSE 4 END,
            created_at ASC LIMIT $1
   FOR UPDATE SKIP LOCKED)
-RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts, o.claim_token`
+RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts, o.claim_token, o.created_at`
 /** Finalize a claimed retry, fenced by claim token: a stale worker
  * whose lease expired cannot overwrite the new owner's outcome.
  * Counts exactly one attempt, backs off, dead-letters at the cap
