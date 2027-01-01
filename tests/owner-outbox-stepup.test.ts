@@ -8,7 +8,8 @@ import {
   STEP_UP_FAULT_MAX_ATTEMPTS, RATE_LIMIT_STATE_SQL,
   RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL, STEP_UP_PASSWORD_HASH_SQL,
   stepUpAttemptDisposition, verifyStepUpFlow, notifyOwnersAndTargetFlow,
-  parseRateLimitReserveRow, notifyDeliveryIncomplete,
+  parseRateLimitReserveRow, parseRateLimitStateRow, verifyRateLimitRelease,
+  notifyDeliveryIncomplete,
   dedupeRecipients, isNotificationOutboxKind,
   sanitizeAuditDetail, validId,
 } from "../lib/auth-flow.ts"
@@ -254,7 +255,15 @@ async function stepUpHarness() {
       return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
     },
     release: async (actorId: string, windowStart: string | null) => {
-      if (windowStart) await db.query(RATE_LIMIT_RELEASE_SQL, [keyHash(actorId), windowStart])
+      if (!windowStart) return false
+      const r = await db.query(RATE_LIMIT_RELEASE_SQL, [keyHash(actorId), windowStart])
+      if (r.rows.length === 1)
+        return verifyRateLimitRelease(r.rows as any, windowStart, null)
+      const st = await db.query(RATE_LIMIT_STATE_SQL,
+        [keyHash(actorId), STEP_UP_WINDOW_SECONDS])
+      const row = st.rows[0] as any
+      return verifyRateLimitRelease(r.rows as any, windowStart,
+        row ? parseRateLimitStateRow(row) : null)
     },
     passwordHash: async (actorId: string) => {
       const r = await db.query(STEP_UP_PASSWORD_HASH_SQL, [actorId])
@@ -271,9 +280,10 @@ async function stepUpHarness() {
       notifications.push([actorId, context])
       return { recipients: 2, sent: 2 }
     },
-    reserveFault: async (actorId: string) => {
+    reserveFault: async (actorId: string, mainWindowStart: string | null) => {
       const r = await db.query(RATE_LIMIT_RESERVE_SQL,
-        [createHash("sha256").update(`ratelimit:stepup-fault:${actorId}`).digest("hex"),
+        [createHash("sha256").update(
+          `ratelimit:stepup-fault:${actorId}:${mainWindowStart ?? "unknown"}`).digest("hex"),
          STEP_UP_WINDOW_SECONDS])
       const row = r.rows[0] as any
       return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
@@ -413,7 +423,10 @@ test("step-up fault injection: reserve/hash/compare/audit/notify/log faults at c
           if (fault === "reserve") {
             assert.equal(stored, preset, "reserve fault takes no slot")
             assert.deepEqual(rows.map((x) => x.detail), [`${ctx} fault:reserve-ambiguous`])
-            assert.equal(notified, 0); assert.ok(ops.includes("workbench-stepup-reserve-failed"))
+            // R551C-2 at-least-once: pre=19/post=19 may be a
+            // commit-to-20 + concurrent release, so notify.
+            assert.equal(notified, preset === 19 ? 1 : 0)
+            assert.ok(ops.includes("workbench-stepup-reserve-failed"))
           } else if (fault === "passwordHash" || fault === "comparePassword") {
             assert.equal(stored, preset, `${fault} fault releases reservation, cap not burned`)
             assert.deepEqual(rows.map((x) => x.detail),
@@ -487,9 +500,9 @@ test("R546-1 notify flow: owner-query and per-recipient failures counted, both o
       sendToRecipient: async () => ({ sent: true }),
       onFailure: () => { failures += 1 },
     }, null)
-    assert.deepEqual(zero, { recipients: 0, sent: 0 }, id)
+    assert.deepEqual(zero, { recipients: 0, sent: 0, incomplete: true }, id)
     assert.equal(notifyDeliveryIncomplete(zero), true)
-    assert.equal(failures, 1)
+    assert.equal(failures, 3, "owner query retried bounded")
     // Per-recipient outbox failure: other owner still sent, partial.
     const partial = await notifyOwnersAndTargetFlow({
       listOwnerEmails: async () => emails,
@@ -705,6 +718,130 @@ test("R546-4 fault budget bounds repeated faults; throwing logOperational, both 
       assert.equal(await h.storedCount(id), 20)
       assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
         `${id} throwing logOperational cannot suppress threshold notify`)
+    }
+  } finally { await h.db.close() }
+})
+
+test("R551C-1 release verification: zero-row/mismatched window, counts 1 and 20, both owners", async () => {
+  assert.equal(verifyRateLimitRelease(
+    [{ count: 19, window_start: "w1" }], "w1", null), true)
+  assert.equal(verifyRateLimitRelease([], "w1",
+    { count: 20, windowStart: "w1" }), false, "same window still held")
+  assert.equal(verifyRateLimitRelease([], "w1",
+    { count: 0, windowStart: "w1" }), true, "already released")
+  assert.equal(verifyRateLimitRelease([], "w1",
+    { count: 3, windowStart: "w2" }), true, "window rolled over")
+  assert.equal(verifyRateLimitRelease([], "w1", null), true, "expired")
+  assert.throws(() => verifyRateLimitRelease(
+    [{ count: 1, window_start: "w2" }], "w1", null), /mismatched/)
+  assert.match(RATE_LIMIT_RELEASE_SQL, /RETURNING count, window_start/)
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      for (const target of [1, 20]) {
+        await h.db.query("DELETE FROM workbench_rate_limits")
+        h.notifications.length = 0; h.operational.length = 0
+        for (let i = 1; i < target; i++) await h.attempt(id, "wrong-password")
+        // Release reports not-released (zero-row same window): held.
+        const deps: any = { ...h.deps,
+          comparePassword: async () => { throw new Error("compare down") },
+          release: async () => false }
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-1", deps)
+        assert.equal(await h.storedCount(id), target, `${id} held at ${target}`)
+        assert.equal(h.notifications.length, target === 20 ? 1 : 0,
+          `${id} held-at-cap notified, count 1 not`)
+        assert.ok(h.operational.some(
+          ([e]) => e === "workbench-stepup-release-failed"))
+      }
+    }
+  } finally { await h.db.close() }
+})
+
+test("R551C-2 state parser count 0; ambiguous reconcile window-tied, both owners", async () => {
+  assert.deepEqual(parseRateLimitStateRow({ count: 0, window_start: "w" }),
+    { count: 0, windowStart: "w" })
+  assert.throws(() => parseRateLimitStateRow({ count: -1, window_start: "w" }))
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      // Pre already at cap, ambiguous throw, post still cap: no duplicate.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      for (let i = 0; i < 20; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0
+      const noCommit: any = { ...h.deps,
+        reserve: async () => { throw new Error("db down") } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-2a", noCommit)
+      assert.equal(h.notifications.length, 0, `${id} pre-existing cap not re-notified`)
+      // Pre 19, commit to 20, concurrent release back to 19: notify.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0
+      const commitRelease: any = { ...h.deps, reserve: async (actorId: string) => {
+        const r = await h.deps.reserve(actorId)
+        await h.deps.release(actorId, r.windowStart)
+        throw new Error("response lost")
+      } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-2b", commitRelease)
+      assert.equal(await h.storedCount(id), 19)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} 20->19 race still notified at-least-once`)
+    }
+  } finally { await h.db.close() }
+})
+
+test("R551C-3 governance notify: owner-query retry, fallback durable, incomplete flagged", async () => {
+  for (const id of ["USR-owner1", "USR-owner2"]) {
+    let calls = 0
+    const recovered = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => {
+        calls += 1
+        if (calls < 3) throw new Error("owner query down")
+        return ["usr-owner1@example.test", "usr-owner2@example.test"]
+      },
+      sendToRecipient: async () => ({ sent: true }),
+      fallbackEmails: [`${id.toLowerCase()}@example.test`],
+    }, null)
+    assert.deepEqual(recovered, { recipients: 2, sent: 2 }, id)
+    const sentTo: string[] = []
+    const fallback = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => { throw new Error("owner query down") },
+      sendToRecipient: async (to) => { sentTo.push(to); return { sent: true } },
+      fallbackEmails: [`${id.toLowerCase()}@example.test`],
+    }, "target@example.test")
+    assert.equal(fallback.incomplete, true, id)
+    assert.equal(notifyDeliveryIncomplete(fallback), true)
+    assert.deepEqual(sentTo.sort(),
+      [`${id.toLowerCase()}@example.test`, "target@example.test"].sort(),
+      `${id} durable rows for known addresses, notice not vanished`)
+  }
+  const server = read("lib/auth-server.ts")
+  assert.equal((server.match(/signalGovernanceNotify\(await notifyOwnersAndTarget/g) ?? []).length, 5,
+    "all five governance callers signal incomplete delivery")
+  assert.match(server, /workbench-governance-notify-incomplete/)
+  assert.match(server, /fallbackEmails: actor \? \[actor\.email\] : \[\]/)
+})
+
+test("R551C-4 fault budget aligned to main window, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      const faultDeps: any = { ...h.deps,
+        comparePassword: async () => { throw new Error("compare down") } }
+      for (let i = 0; i < STEP_UP_FAULT_MAX_ATTEMPTS; i++)
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-4", faultDeps)
+      assert.equal(await h.storedCount(id), 0, `${id} budget spent, released`)
+      // Exhausted in this main window: next fault retained.
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-4", faultDeps)
+      assert.equal(await h.storedCount(id), 1, `${id} excess retained`)
+      // Main window rolls over: fresh fault budget, fault releases again
+      // (old independent fault window would still be exhausted).
+      await h.db.query(
+        `UPDATE workbench_rate_limits SET window_start = NOW() - make_interval(secs => $1)
+         WHERE key_hash = $2`, [STEP_UP_WINDOW_SECONDS + 60, h.keyHash(id)])
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r551c-4b", faultDeps)
+      assert.equal(await h.storedCount(id), 0,
+        `${id} fresh main window rehabilitates fault budget`)
     }
   } finally { await h.db.close() }
 })
