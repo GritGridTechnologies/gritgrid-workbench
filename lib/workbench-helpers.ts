@@ -68,18 +68,24 @@ export function backendHealthIsOk(
 }
 
 /** Positive workforce/status shape before the dashboard shows it online. */
+const WORKFORCE_POSITIVE_STATUSES = new Set(["online", "healthy", "available", "ready"])
 export function workforceStatusIsValid(body: unknown): boolean {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false
   const record = body as Record<string, unknown>
-  if (typeof record.status !== "string" || record.status.trim() === "") return false
+  // Positive allowlist only (Astra 8275897925): degraded/offline/unknown
+  // statuses must never validate as online, whatever the counts say.
+  if (typeof record.status !== "string"
+    || !WORKFORCE_POSITIVE_STATUSES.has(record.status.trim().toLowerCase())) return false
   for (const key of [
     "total_agents", "active_agents", "pending_tasks", "running_tasks",
     "completed_tasks", "failed_tasks", "pending_approvals", "artifact_count",
   ]) {
     const value = record[key]
-    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return false
+    // Counts are exact non-negative integers; fractional, negative,
+    // non-finite or unsafe-huge values are a malformed body.
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return false
   }
-  return true
+  return (record.active_agents as number) <= (record.total_agents as number)
 }
 
 /**
@@ -157,6 +163,17 @@ export interface BackendFailure {
  */
 export function classifyBackendFailure(status: number, detail?: string): BackendFailure {
   const text = (detail ?? "").toLowerCase()
+  if (text.includes("outcome is unknown") || text.includes("outcome unknown")) {
+    // Outcome-unknown wins first (Astra 8275897925): a post-forward
+    // ambiguous mutation failure must never be reclassified as session,
+    // forbidden, backend-auth, config, timeout or unreachable, whatever
+    // status/detail accompanies it — that invites a duplicate retry.
+    return {
+      kind: "outcome-unknown",
+      message:
+        "The outcome is unknown — the backend may already have applied this change. Check the persisted state before retrying; do not resubmit blindly.",
+    }
+  }
   if (status === 401) {
     return { kind: "session", message: "Your session has expired. Sign in again to continue." }
   }
@@ -177,7 +194,12 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
         "The backend rejected the Workbench service credential. This is a configuration problem, not downtime — check GRITGRID_AI_API_TOKEN on the Workbench server against the backend API_AUTH_TOKEN (names only; never share values).",
     }
   }
-  if (status === 503 && (text.includes("not configured") || text.includes("configuration"))) {
+  if (status === 503 && (
+    text.includes("not configured") || text.includes("configuration")
+    || text.includes("gritgrid_ai_api_url") || text.includes("gritgrid_ai_api_token")
+    || text.includes("gritgrid_ai_approver_token")
+    || text.includes("api_principal_tokens") || text.includes("api_auth_token")
+  )) {
     // Ported from PR #11: a 503 "configuration" detail can come from two
     // different servers and must not be conflated (2026-12-22 production
     // incident: every Workbench env name was present, yet the UI blamed
@@ -185,11 +207,20 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
     // principal-token configuration). The proxy passes upstream 503
     // payloads through unchanged, so the detail identifies the side.
     // Env var NAMES only — values are never echoed.
+    if (text.includes("gritgrid_ai_api_token") && text.includes("gritgrid_ai_approver_token")) {
+      // Equal-token fail-closed diagnostic names both variables; it is a
+      // Workbench configuration problem, never unreachable/downtime.
+      return {
+        kind: "config",
+        message:
+          "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct on the Workbench server; protected backend requests fail closed before forwarding (names only; never share values).",
+      }
+    }
     if (text.includes("gritgrid_ai_api_url")) {
       return {
         kind: "config",
         message:
-          "The Workbench server is missing a valid GRITGRID_AI_API_URL (https origin, no credentials or query string). Check the Workbench server environment, not the backend.",
+          "The Workbench server is missing a valid GRITGRID_AI_API_URL (in production an HTTPS public backend origin, no credentials or query string). Check the Workbench server environment, not the backend.",
       }
     }
     if (text.includes("gritgrid_ai_approver_token")) {
@@ -220,15 +251,6 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
       kind: "config",
       message:
         "A server configuration problem is blocking the backend connection. Check the Workbench GRITGRID_AI_API_URL/token settings and the backend authentication configuration.",
-    }
-  }
-  if (text.includes("outcome is unknown") || text.includes("outcome unknown")) {
-    // A post-forward ambiguous mutation failure must never be
-    // reclassified as a generic retryable timeout/unavailable.
-    return {
-      kind: "outcome-unknown",
-      message:
-        "The outcome is unknown — the backend may already have applied this change. Check the persisted state before retrying; do not resubmit blindly.",
     }
   }
   if (status === 504 || text.includes("timed out")) {
@@ -268,6 +290,90 @@ export function isSafeProxySegment(segment: string): boolean {
 }
 
 export const PROXY_BODY_MAX_BYTES = 256 * 1024
+/** Overall deadline for receiving a mutation request body pre-forward. */
+export const PROXY_REQUEST_BODY_TIMEOUT_MS = 10_000
+/** A stream cancel must never hang the handler either. */
+export const PROXY_STREAM_CANCEL_TIMEOUT_MS = 250
+
+/** Run a stream cancel with a hard bound; a hung cancel is abandoned. */
+export async function cancelBounded(
+  cancel: () => Promise<unknown>,
+  timeoutMs: number = PROXY_STREAM_CANCEL_TIMEOUT_MS,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      Promise.resolve().then(cancel).catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs) }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+export type ProxyBodyReadResult =
+  | { ok: true; body: string }
+  | { ok: false; reason: "too-large" | "timeout" | "error" }
+
+/**
+ * Read a request body under both a byte cap and an overall deadline
+ * (Astra 8275897925): a slow-drip body at/under the cap must not hold
+ * the handler pre-forward indefinitely, cancels are bounded, and a
+ * null body is simply empty — there is no unbounded text() fallback.
+ */
+export async function readBoundedProxyBody(
+  body: ReadableStream<Uint8Array> | null | undefined,
+  maxBytes: number = PROXY_BODY_MAX_BYTES,
+  deadlineMs: number = PROXY_REQUEST_BODY_TIMEOUT_MS,
+  cancelTimeoutMs: number = PROXY_STREAM_CANCEL_TIMEOUT_MS,
+): Promise<ProxyBodyReadResult> {
+  if (!body) return { ok: true, body: "" }
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  const deadline = Date.now() + deadlineMs
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        await cancelBounded(() => reader.cancel(), cancelTimeoutMs)
+        return { ok: false, reason: "timeout" }
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const read = await Promise.race([
+        reader.read().then(
+          (result) => ({ kind: "read" as const, result }),
+          () => ({ kind: "error" as const }),
+        ),
+        new Promise<{ kind: "timeout" }>((resolve) => {
+          timer = setTimeout(() => resolve({ kind: "timeout" }), remaining)
+        }),
+      ]).finally(() => { if (timer !== undefined) clearTimeout(timer) })
+      if (read.kind === "timeout") {
+        await cancelBounded(() => reader.cancel(), cancelTimeoutMs)
+        return { ok: false, reason: "timeout" }
+      }
+      if (read.kind === "error") {
+        await cancelBounded(() => reader.cancel(), cancelTimeoutMs)
+        return { ok: false, reason: "error" }
+      }
+      const { done, value } = read.result
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await cancelBounded(() => reader.cancel(), cancelTimeoutMs)
+        return { ok: false, reason: "too-large" }
+      }
+      chunks.push(value)
+    }
+  } finally {
+    try { reader.releaseLock() } catch { /* already released/cancelled */ }
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
+  return { ok: true, body: new TextDecoder().decode(merged) }
+}
 export const PROXY_READ_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 export const PROXY_MUTATION_RESPONSE_MAX_BYTES = 1024 * 1024
 
@@ -324,13 +430,48 @@ export function isMutationMethod(method: string): boolean {
   return method.toUpperCase() !== "GET"
 }
 
-/** Loopback/private/link-local/internal hostnames must not be a production backend. */
+/** Expand an IPv6 literal to its eight 16-bit groups, or null. */
+function ipv6Groups(host: string): number[] | null {
+  let text = host
+  const v4Tail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text)
+  if (v4Tail) {
+    const octets = v4Tail.slice(1).map(Number)
+    if (octets.some((o) => o > 255)) return null
+    const hi = ((octets[0] << 8) | octets[1]).toString(16)
+    const lo = ((octets[2] << 8) | octets[3]).toString(16)
+    text = `${text.slice(0, v4Tail.index)}${hi}:${lo}`
+  }
+  const halves = text.split("::")
+  if (halves.length > 2) return null
+  const parse = (part: string): number[] | null => {
+    if (part === "") return []
+    const groups = part.split(":").map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN))
+    return groups.some(Number.isNaN) ? null : groups
+  }
+  const left = parse(halves[0])
+  const right = halves.length === 2 ? parse(halves[1]) : []
+  if (!left || !right) return null
+  if (halves.length === 1) return left.length === 8 ? left : null
+  if (left.length + right.length > 7) return null
+  return [...left, ...Array(8 - left.length - right.length).fill(0), ...right]
+}
+
+/**
+ * Loopback/private/link-local/internal/reserved hostnames must not be a
+ * production backend. This is a literal-host guard only: a public DNS
+ * name that rebinds/resolves to a private address is NOT detected here
+ * (documented residual; the configured origin is operator-controlled).
+ */
 export function isPrivateBackendHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "")
   if (
     host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")
     || host.endsWith(".internal") || host.endsWith(".lan") || host.endsWith(".home")
     || host.endsWith(".corp") || host.endsWith(".intranet") || host.endsWith(".home.arpa")
+    // Reserved / special-use suffixes (Astra 8275897925).
+    || host.endsWith(".localdomain") || host.endsWith(".private")
+    || host.endsWith(".arpa") || host.endsWith(".onion") || host.endsWith(".test")
+    || host.endsWith(".example") || host.endsWith(".invalid") || host.endsWith(".alt")
   ) return true
   const v4Private = (a: number, b: number, c: number) =>
     a === 0 || a === 10 || a === 127
@@ -347,20 +488,30 @@ export function isPrivateBackendHostname(hostname: string): boolean {
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
   if (v4) return v4Private(Number(v4[1]), Number(v4[2]), Number(v4[3]))
   if (host.includes(":")) {
-    if (host === "::" || host === "::1") return true
-    if (/^fe[89ab][0-9a-f]:/.test(host)) return true // fe80::/10 link-local
-    if (/^f[cd][0-9a-f]{2}:/.test(host)) return true // fc00::/7 ULA
-    if (/^ff[0-9a-f]{2}:/.test(host)) return true // multicast
-    if (host.startsWith("2001:db8:") || host === "2001:db8::") return true
-    const mapped = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
-    if (mapped) return v4Private(Number(mapped[1]), Number(mapped[2]), Number(mapped[3]))
-    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host)
-    if (mappedHex) {
-      const hi = parseInt(mappedHex[1], 16)
-      const lo = parseInt(mappedHex[2], 16)
-      return v4Private(hi >> 8, hi & 0xff, lo >> 8)
-    }
+    const g = ipv6Groups(host)
+    if (!g) return true // unparseable IPv6 literal fails closed
+    const [g0, g1, g2] = g
+    if (g.every((x) => x === 0)) return true // :: unspecified
+    if (g.slice(0, 6).every((x) => x === 0)) return true // ::1 + IPv4-compatible ::/96
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) return true // IPv4-mapped
+    if (g0 === 0x0064 && g1 === 0xff9b) return true // NAT64 64:ff9b::/96 + local-use 64:ff9b:1::/48 (embedded IPv4)
+    if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g[3] === 0) return true // 100::/64 discard-only
+    if (g0 === 0x2001 && g1 === 0x0000) return true // Teredo 2001::/32 (embedded IPv4)
+    if (g0 === 0x2001 && g1 === 0x0002) return true // benchmarking 2001:2::/48
+    if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return true // ORCHID 2001:10::/28 + ORCHIDv2 2001:20::/28
+    if (g0 === 0x2001 && g1 === 0x0db8) return true // documentation 2001:db8::/32
+    if (g0 === 0x2002) return true // 6to4 2002::/16 (embedded IPv4)
+    if (g0 === 0x3fff && (g1 & 0xf000) === 0) return true // documentation 3fff::/20
+    if (g0 === 0x5f00) return true // SRv6 SIDs 5f00::/16
+    if ((g0 & 0xfe00) === 0xfc00) return true // fc00::/7 ULA
+    if ((g0 & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
+    if ((g0 & 0xffc0) === 0xfec0) return true // fec0::/10 site-local (deprecated)
+    if ((g0 & 0xff00) === 0xff00) return true // multicast
+    return false
   }
+  // Single-label hosts (backend/metadata/intranet/…) are never a public
+  // production origin; a public backend needs a dotted FQDN.
+  if (!host.includes(".")) return true
   return false
 }
 

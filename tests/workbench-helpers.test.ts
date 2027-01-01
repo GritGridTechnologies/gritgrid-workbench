@@ -128,7 +128,7 @@ test("failure classification never labels auth/config/contract as downtime", () 
 })
 
 import { readFileSync } from "node:fs"
-import { BackendConfigError, proxyAiRequest } from "../lib/ai/client.ts"
+import { aiClient, AiApiError, BackendConfigError, proxyAiRequest } from "../lib/ai/client.ts"
 
 test("B4 contract: caller uses /workforce/status, never /workforce/metrics", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8")
@@ -490,4 +490,197 @@ test("browser client: memory mutations use long timeout, redirect error", () => 
   assert.match(client, /updateMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
   assert.match(client, /deleteMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
   assert.equal((client.match(/redirect: "error"/g) ?? []).length, 2)
+})
+
+import { readBoundedProxyBody } from "../lib/workbench-helpers.ts"
+
+test("classify: outcome-unknown wins first over session/forbidden/auth/config", () => {
+  const detail = "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+  for (const status of [401, 403, 500, 502, 503, 504, 0]) {
+    assert.equal(classifyBackendFailure(status, detail).kind, "outcome-unknown", String(status))
+  }
+  // Even when the detail also mentions config/auth names.
+  assert.equal(
+    classifyBackendFailure(503, `${detail} GRITGRID_AI_API_TOKEN not configured`).kind,
+    "outcome-unknown",
+  )
+})
+
+test("classify: equal-token and HTTPS-origin config 503s classify config, not unreachable", () => {
+  const equal = classifyBackendFailure(
+    503,
+    "GRITGRID_AI_API_TOKEN and GRITGRID_AI_APPROVER_TOKEN must be distinct; protected backend requests are unavailable",
+  )
+  assert.equal(equal.kind, "config")
+  assert.match(equal.message, /must be distinct/)
+  const https = classifyBackendFailure(
+    503,
+    "GRITGRID_AI_API_URL must be an HTTPS public backend origin in production",
+  )
+  assert.equal(https.kind, "config")
+  assert.match(https.message, /GRITGRID_AI_API_URL/)
+  assert.match(https.message, /HTTPS public/)
+  // Generic unavailable 503 remains unreachable.
+  assert.equal(classifyBackendFailure(503, "AI Workforce backend is unavailable").kind, "unreachable")
+})
+
+test("workforce: positive status allowlist and integer counts only", () => {
+  const good = {
+    status: "online", total_agents: 12, active_agents: 3, pending_tasks: 1,
+    running_tasks: 2, completed_tasks: 4, failed_tasks: 0,
+    pending_approvals: 1, artifact_count: 5,
+  }
+  for (const status of ["online", "healthy", "available", "ready", " Online "]) {
+    assert.equal(workforceStatusIsValid({ ...good, status }), true, status)
+  }
+  for (const status of ["degraded", "offline", "banana", "unknown", "unavailable", ""]) {
+    assert.equal(workforceStatusIsValid({ ...good, status }), false, status)
+  }
+  for (const bad of [
+    { ...good, running_tasks: 1.5 },
+    { ...good, artifact_count: 2 ** 60 },
+    { ...good, total_agents: Number.POSITIVE_INFINITY },
+    { ...good, pending_tasks: -0.5 },
+    { ...good, active_agents: 13 },
+  ]) assert.equal(workforceStatusIsValid(bad), false, JSON.stringify(bad))
+})
+
+test("production URL guard: single-label/reserved suffix/IPv6 embedding rejected", () => {
+  for (const bad of [
+    "https://backend", "https://metadata", "https://intranet", "https://backend.",
+    "https://svc.localdomain", "https://svc.private", "https://svc.arpa",
+    "https://svc.onion", "https://svc.test", "https://svc.example", "https://svc.invalid",
+    "https://[64:ff9b::a9fe:a9fe]", "https://[64:ff9b:1::a9fe:a9fe]",
+    "https://[2002:7f00:1::]", "https://[2002:0808:0808::]",
+    "https://[2001:0:4136:e378:8000:63bf:3fff:fdd2]",
+    "https://[fec0::1]", "https://[feff::1]", "https://[100::1]",
+    "https://[2001:2::1]", "https://[3fff::1]", "https://[2001:db8::1]",
+    "https://[::ffff:8.8.8.8]", "https://[::8.8.8.8]", "https://[5f00::1]",
+  ]) assert.equal(backendBaseUrlAllowedForEnv(bad, "production"), false, bad)
+  for (const ok of [
+    "https://gritgrid-ai.onrender.com", "https://backend.example.com",
+    "https://[2606:4700::1]", "https://[2001:4860:4860::8888]",
+  ]) assert.equal(backendBaseUrlAllowedForEnv(ok, "production"), true, ok)
+  // Local development single-label/http remains allowed.
+  assert.equal(backendBaseUrlAllowedForEnv("http://backend:8000", "development"), true)
+})
+
+test("request body: slow-drip deadline, bounded cancel, null body empty", async () => {
+  assert.deepEqual(await readBoundedProxyBody(null), { ok: true, body: "" })
+  assert.deepEqual(await readBoundedProxyBody(undefined), { ok: true, body: "" })
+  // Slow drip under the cap: partial chunk then silence -> timeout,
+  // and a cancel that never settles is abandoned within its bound.
+  let cancelCalls = 0
+  const drip = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode('{"title":"x"')) },
+    cancel() { cancelCalls += 1; return new Promise<void>(() => undefined) },
+  })
+  const started = Date.now()
+  const timedOut = await readBoundedProxyBody(drip, 256 * 1024, 40, 30)
+  assert.deepEqual(timedOut, { ok: false, reason: "timeout" })
+  assert.equal(cancelCalls, 1)
+  assert.ok(Date.now() - started < 2_000, "deadline + bounded cancel must not hang")
+  // Oversize with a hung cancel is likewise bounded.
+  const big = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new Uint8Array(300_000)) },
+    cancel() { return new Promise<void>(() => undefined) },
+  })
+  assert.deepEqual(await readBoundedProxyBody(big, 256 * 1024, 5_000, 30), { ok: false, reason: "too-large" })
+  // Normal body within deadline reads exactly.
+  const okStream = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new TextEncoder().encode('{"a":')); c.enqueue(new TextEncoder().encode("1}")); c.close() },
+  })
+  assert.deepEqual(await readBoundedProxyBody(okStream), { ok: true, body: '{"a":1}' })
+  // Route wiring: deadline reader used, no text() fallback.
+  const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
+  assert.match(route, /readBoundedProxyBody\(request\.body\)/)
+  assert.doesNotMatch(route, /request\.text\(\)/)
+})
+
+test("browser client: mutation 5xx detail cannot bypass outcome-unknown; pre-forward config preserved", async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    for (const [status, detail] of [[500, "persisted then exploded"], [502, ""], [503, "safe to retry"]] as const) {
+      globalThis.fetch = (async () => new Response(
+        JSON.stringify({ detail }), { status, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch
+      await assert.rejects(
+        aiClient.createTask({ title: "x" } as never),
+        (error: unknown) => error instanceof AiApiError
+          && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
+          && !/safe to retry|persisted then/.test(error.message),
+        String(status),
+      )
+    }
+    // Explicitly pre-forward config 503 keeps its diagnostic.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "GRITGRID_AI_API_TOKEN is not configured; protected backend requests are unavailable" }),
+      { status: 503, headers: { "Content-Type": "application/json", "X-Workbench-Pre-Forward": "backend-config" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError && /GRITGRID_AI_API_TOKEN/.test(error.message),
+    )
+    // Definitive mutation 4xx detail still passes through.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "title is required" }),
+      { status: 422, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError && error.status === 422 && /title is required/.test(error.message),
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("browser client: 204/205 definitive no-throw; invalid/empty/null 2xx mutation outcome-unknown", async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    for (const status of [204, 205]) {
+      globalThis.fetch = (async () => new Response(null, { status })) as typeof fetch
+      assert.deepEqual(await aiClient.deleteMemory(1), {}, String(status))
+    }
+    for (const body of ["", "not json{", "null"]) {
+      globalThis.fetch = (async () => new Response(body, {
+        status: 201, headers: { "Content-Type": "application/json" },
+      })) as typeof fetch
+      await assert.rejects(
+        aiClient.createTask({ title: "x" } as never),
+        (error: unknown) => error instanceof AiApiError && error.status === 504
+          && /outcome is unknown/.test(error.message),
+        JSON.stringify(body),
+      )
+      globalThis.fetch = (async () => new Response(body, {
+        status: 200, headers: { "Content-Type": "application/json" },
+      })) as typeof fetch
+      await assert.rejects(
+        aiClient.getTasks(),
+        (error: unknown) => error instanceof AiApiError && error.status === 502,
+        JSON.stringify(body),
+      )
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("proxy: upstream 204/205 preserved without throw", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  try {
+    for (const status of [204, 205]) {
+      globalThis.fetch = (async () => new Response(null, { status })) as typeof fetch
+      const response = await proxyAiRequest("/memory/1", { method: "DELETE" }, "general")
+      assert.equal(response.status, status)
+      assert.equal(await response.text(), "")
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
 })

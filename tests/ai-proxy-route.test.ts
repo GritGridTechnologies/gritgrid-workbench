@@ -62,6 +62,7 @@ async function call(
   state.sessionRole = role
   state.upstreamCalls = []
   state.upstreamInits = []
+  state.upstreamBodies = []
   state.upstreamStatus = upstreamStatus
   state.upstreamBody = options.upstreamBody
   state.upstreamHeaders = options.upstreamHeaders
@@ -82,7 +83,7 @@ async function call(
     request as never,
     { params: Promise.resolve({ path: options.segments ?? path.split("/") }) },
   )
-  return { response, upstream: state.upstreamCalls, inits: state.upstreamInits }
+  return { response, upstream: state.upstreamCalls, inits: state.upstreamInits, bodies: state.upstreamBodies }
 }
 
 test("route: logged-out GET /tasks -> 401, upstream not called", async () => {
@@ -227,8 +228,11 @@ test("route G-W3: cross-site / non-JSON mutations rejected, same-origin allowed"
 })
 
 test("route G-W3: oversize mutation body rejected 413 before upstream", async () => {
+  const big = new TextEncoder().encode(JSON.stringify({ title: "x".repeat(300_000) }))
   const { response, upstream } = await call("POST", "tasks", "OWNER", 200, {
-    body: JSON.stringify({ title: "x".repeat(300_000) }),
+    bodyStream: new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(big); c.close() },
+    }),
   })
   assert.equal(response.status, 413)
   assert.equal(upstream.length, 0)
@@ -316,4 +320,76 @@ test("route: streaming body cap — boundary ok, over/lying/multibyte rejected p
   assert.ok(multibyte.byteLength > 256 * 1024)
   const multi = await call("POST", "tasks", "OWNER", 200, { bodyStream: streamOf([multibyte]) })
   assert.equal(multi.response.status, 413); assert.equal(multi.upstream.length, 0)
+})
+
+test("route: persisted-then-500-with-detail mutation -> 504 outcome-unknown, detail not passed through", async () => {
+  for (const status of [500, 502, 503]) {
+    const { response } = await call("POST", "tasks", "OWNER", status, {
+      upstreamBody: JSON.stringify({ detail: "database exploded after commit, safe to retry" }),
+    })
+    assert.equal(response.status, 504, String(status))
+    const body = await response.json() as { detail: string }
+    assert.match(body.detail, /outcome is unknown/)
+    assert.match(body.detail, /do not resubmit/)
+    assert.doesNotMatch(body.detail, /safe to retry/)
+    assert.equal(response.headers.get("x-workbench-pre-forward"), null)
+  }
+  // Empty-string detail and non-JSON 5xx bodies are outcome-unknown too.
+  for (const upstreamBody of [JSON.stringify({ detail: "" }), "<html>boom</html>", ""]) {
+    const { response } = await call("POST", "tasks/1/execute", "MANAGER", 500, {
+      upstreamBody,
+      upstreamHeaders: { "Content-Type": upstreamBody.startsWith("<") ? "text/html" : "application/json" },
+    })
+    assert.equal(response.status, 504, JSON.stringify(upstreamBody))
+    assert.match((await response.json() as { detail: string }).detail, /outcome is unknown/)
+  }
+  // Read 5xx still passes through for config/server classification.
+  const read = await call("GET", "tasks", "EMPLOYEE", 503, {
+    upstreamBody: JSON.stringify({ detail: "API principal token configuration is invalid" }),
+  })
+  assert.equal(read.response.status, 503)
+  assert.match((await read.response.json() as { detail: string }).detail, /principal token/)
+})
+
+test("route: definitive 204/205 mutation and read preserved, no throw, empty body", async () => {
+  for (const status of [204, 205]) {
+    const mutation = await call("DELETE", "memory/1", "OWNER", status)
+    assert.equal(mutation.response.status, status)
+    assert.equal(await mutation.response.text(), "")
+    const read = await call("GET", "tasks", "EMPLOYEE", status)
+    assert.equal(read.response.status, status)
+    assert.equal(await read.response.text(), "")
+  }
+})
+
+test("route: invalid/empty/null JSON 2xx mutation -> 504 outcome-unknown, read -> 502", async () => {
+  for (const upstreamBody of ["", "not json{", "null", "  "]) {
+    const mutation = await call("POST", "tasks", "OWNER", 201, { upstreamBody })
+    assert.equal(mutation.response.status, 504, JSON.stringify(upstreamBody))
+    assert.match((await mutation.response.json() as { detail: string }).detail, /outcome is unknown/)
+    const read = await call("GET", "tasks", "EMPLOYEE", 200, { upstreamBody })
+    assert.equal(read.response.status, 502, JSON.stringify(upstreamBody))
+  }
+  // Valid JSON 2xx (object and array) still passes through.
+  const ok = await call("POST", "tasks", "OWNER", 201, { upstreamBody: JSON.stringify({ id: 1 }) })
+  assert.equal(ok.response.status, 201)
+  assert.deepEqual(await ok.response.json(), { id: 1 })
+})
+
+test("route: null request body is empty — no unbounded text() fallback", async () => {
+  // call() supplies a huge body only via request.text(); with a null
+  // body stream the route must forward no body, never buffer text().
+  const { response, upstream, bodies } = await call("POST", "tasks/1/execute", "MANAGER", 200, {
+    body: "x".repeat(1_000_000),
+  })
+  assert.equal(response.status, 200)
+  assert.equal(upstream.length, 1)
+  assert.deepEqual(bodies, [undefined])
+})
+
+test("route: pre-forward config 503 on mutation is marked pre-forward, not outcome-unknown", async () => {
+  const { response } = await call("POST", "tasks", "OWNER", 200, { upstreamError: "config" })
+  assert.equal(response.status, 503)
+  assert.equal(response.headers.get("x-workbench-pre-forward"), "backend-config")
+  assert.match((await response.json() as { detail: string }).detail, /GRITGRID_AI_API_TOKEN/)
 })
