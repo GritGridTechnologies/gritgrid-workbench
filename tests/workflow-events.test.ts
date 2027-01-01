@@ -214,3 +214,31 @@ test("paging truncation explicit at 10 pages, resume dedupes, terminates", async
   assert.match(ui, /More history available/); assert.match(ui, /Load more history/)
   assert.match(ui, /truncated: r\.truncated/)
 })
+
+
+test("bounded read: redirect error, oversize/304 fail closed, stream parse", async () => {
+  const seen: unknown[] = []
+  const streamOf = (text: string) => new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(text)); controller.close() },
+  })
+  const okPayload = { workflow_id: "wf1", events: [], gaps: [], next_after_seq: 0, has_more: false }
+  const fetchStream = (status: number, text: string): EventsFetch =>
+    async (_input, init) => {
+      seen.push(init)
+      return { ok: status < 300, status, json: async () => { throw new Error("json must not be used") }, body: streamOf(text) }
+    }
+  const delta = await fetchWorkflowDelta("wf1", 0, 100, { fetchImpl: fetchStream(200, JSON.stringify(okPayload)) })
+  assert.equal(delta.workflow_id, "wf1")
+  assert.equal((seen[0] as { redirect: string }).redirect, "error")
+  // Oversize body (>512KiB) fails closed as contract, never partial.
+  await assert.rejects(
+    fetchWorkflowDelta("wf1", 0, 100, { fetchImpl: fetchStream(200, "x".repeat(600 * 1024)) }),
+    (error: unknown) => error instanceof WorkflowEventsError && error.kind === "contract",
+  )
+  for (const status of [304, 204, 205]) {
+    await assert.rejects(
+      fetchWorkflowDelta("wf1", 0, 100, { fetchImpl: fetchStream(status, "") }),
+      (error: unknown) => error instanceof WorkflowEventsError && error.kind === "contract",
+    )
+  }
+})

@@ -109,3 +109,25 @@ test("entrypoint must be a same-origin route, never a host or traversal", () => 
     "POST /orchestrator/techie/run?token=x", "",
   ]) assert.equal(parseOrchestratorCatalog({ orchestrators: [{ ...base, entrypoint }] }).state, "unavailable")
 })
+
+
+test("bounded read: redirect error + signal, oversize/304 unavailable", async () => {
+  const seen: Array<Record<string, unknown>> = []
+  const streamOf = (text: string) => new ReadableStream<Uint8Array>({
+    start(controller) { controller.enqueue(new TextEncoder().encode(text)); controller.close() },
+  })
+  const fetchStream = (status: number, text: string) => async (_input: string, init: Record<string, unknown>) => {
+    seen.push(init)
+    return { ok: status < 300, status, json: async () => { throw new Error("json must not be used") }, body: streamOf(text) }
+  }
+  const loaded = await fetchOrchestratorCatalog(fetchStream(200, JSON.stringify(good)) as never)
+  assert.equal(loaded.state, "loaded")
+  assert.equal(seen[0].redirect, "error")
+  assert.ok(seen[0].signal instanceof AbortSignal)
+  const oversize = await fetchOrchestratorCatalog(fetchStream(200, "x".repeat(300 * 1024)) as never)
+  assert.equal(oversize.state, "unavailable")
+  for (const status of [304, 204, 205]) {
+    const r = await fetchOrchestratorCatalog(fetchStream(status, "") as never)
+    assert.equal(r.state, "unavailable", String(status))
+  }
+})
