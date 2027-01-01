@@ -15,7 +15,8 @@ and not the seed scripts.
 | `scripts/migrate.mjs` | Explicit runner: preflight, transactional apply, verify, guarded rollback |
 | `workbench_schema_migrations` | Ledger table recording applied version + file checksum |
 | `lib/auth-server.ts` (`verifyAuthSchema`) | Runtime **verify-only**; fails closed, never runs DDL |
-| `scripts/seed-owners.mjs`, `scripts/create-owner.mjs` | Refuse to run until the expected version is recorded |
+| `scripts/seed-owners.mjs` | Refuses to run until the expected version is recorded; exactly the initial equal-owner pair |
+| `scripts/create-owner.mjs` | Retired: refuses unconditionally, creates nothing (no sole-owner mint) |
 
 Migration 0001 covers: `workbench_users` (including
 `must_change_password` and the widened `Active/Disabled/Pending/Rejected`

@@ -75,9 +75,11 @@ storage; reset tokens travel in the URL fragment and are single-use,
    history exists, so if an owner already exists the second owner
    must instead sign up, be approved, and be promoted through the
    governance flow (24h cooling-off, audit, notify). The requested
-   list is decided whole: >2 requested emails, or an existing
-   email mixed with new owners, refuses the entire seed (no
-   partial single-owner seed); a concurrent email claim aborts
+   list is decided whole: any count other than exactly two
+   requested emails (single email included), or an existing
+   email mixed with new owners, refuses the entire seed without
+   consuming bootstrap (no partial single-owner seed); a
+   concurrent email claim aborts
    the whole insert.
 4. Merge/deploy gate: this stack is draft; production deploy needs the
    usual exact-head review + CI + owner approval. Until then the live
@@ -98,9 +100,10 @@ is no longer an Active owner. Promotion forces credential rotation
 Step-up attempts are capped per actor (20/15 min, both owners
 identically), >72-byte input is refused, failures are logged with
 actor+action context, and hitting the cap notifies every owner.
-`scripts/create-owner.mjs` is first-owner-only with password policy
-and forced rotation. Bootstrap authority (seed-owners initial pair
-and create-owner alike) expires permanently once any OWNER row of
+`scripts/create-owner.mjs` is retired and refuses unconditionally
+(no sole-owner mint remains; mandatory equal-owner pair only).
+Bootstrap authority (seed-owners initial pair) expires permanently
+once any OWNER row of
 any status or any owner-change/audit history exists, with cap-2
 counting pending/in-flight promotion reservations, so no operator
 script can mint a second or replacement owner outside governance
