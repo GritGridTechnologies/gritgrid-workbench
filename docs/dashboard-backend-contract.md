@@ -1,0 +1,109 @@
+# Dashboard ↔ backend contract (Workbench → Render)
+
+Status: contract of record for the draft Workbench stack (tip
+gritgrid-workbench #43). This document describes what the Workbench
+proxy will forward today; it is not proof of live authenticated
+integration. Authenticated/backend-linked E2E remains NOT VERIFIED
+until an owner-controlled session completes the smoke checklist at
+the end of this document against a disposable/test backend first,
+then production with explicit owner approval. No merge, deploy,
+Preview promotion, production env/secret, DNS or provider change is
+authorised by this document.
+
+## Transport and trust boundary
+
+- The browser never calls the Render backend directly. It calls the
+  same-origin Workbench proxy `GET|POST|PUT|DELETE /api/ai/<path>`;
+  the proxy attaches a server-only bearer credential and forwards to
+  `GRITGRID_AI_API_URL` (names only; values never in repo/chat).
+- Only the exact method+path shapes in the table below are forwarded
+  (`isAllowedAiMethodPath` in `lib/ceo-centre.ts`). Any other path is
+  a pre-forward 404 and any other verb on a known path is a
+  pre-forward 405; no backend credential is attached to either.
+- Mutations additionally require same-origin (Origin/Sec-Fetch-Site)
+  and a JSON content type, a bounded body, and a Workbench session
+  with the role in the table (`proxyAuthRoles`).
+- Credential selection (`selectBackendTokenKind`): `GET health`
+  carries no credential; exact approval decisions carry the
+  approver credential (`GRITGRID_AI_APPROVER_TOKEN`, backend
+  principal `workbench-approver`); every other forwarded request
+  carries the general credential (`GRITGRID_AI_API_TOKEN`). The two
+  credentials must be distinct; equal or missing values fail closed
+  pre-forward with a named 503 diagnostic.
+- Failure honesty: a post-forward ambiguous mutation failure
+  (5xx/408/429, timeout, network, invalid/empty/scalar JSON 2xx,
+  304) is outcome-unknown — check persisted state, do not resubmit
+  blindly. Definitive 204/205 succeed with no body. Read 429 passes
+  through with a numeric Retry-After clamped to 1–300s.
+
+## Forwarded shapes and roles
+
+Roles: `public` = no session; `read` = OWNER/MANAGER/EMPLOYEE;
+`mutate` = OWNER/MANAGER; `owner` = OWNER only.
+
+| Method | Backend path | Role | Credential |
+|---|---|---|---|
+| GET | `health` | public | none |
+| GET | `agents` | read | general |
+| GET | `agents/{name}` | read | general |
+| POST | `agents/ceo/tasks` | mutate | general |
+| GET | `workforce/status` | read | general |
+| GET | `tasks` | read | general |
+| POST | `tasks` | mutate | general |
+| GET | `tasks/{id}` | read | general |
+| POST | `tasks/{id}/execute` | mutate | general |
+| POST | `tasks/{id}/cancel` | mutate | general |
+| POST | `orchestrator/run` | mutate | general |
+| POST | `orchestrator/workflows/{id}/resume` | mutate | general |
+| GET | `artifacts` | read | general |
+| GET | `artifacts/{id}` | read | general |
+| GET | `providers` | read | general |
+| GET | `memory` | read | general |
+| POST | `memory` | mutate | general |
+| PUT | `memory/{id}` | mutate | general |
+| DELETE | `memory/{id}` | mutate | general |
+| GET | `approvals` | read | general |
+| POST | `approvals/{id}/approve` | owner | approver |
+| POST | `approvals/{id}/reject` | owner | approver |
+| GET | `events` | read | general |
+| GET | `runs` | read | general |
+
+Response-shape guards the dashboard applies before showing data as
+live: health must positively report healthy api/status/database;
+`workforce/status` must carry a positive status and exact
+non-negative integer counts; approval lists are deduped by id with
+terminal records winning and partial-list failure labelled, never
+silently rendered as complete.
+
+## Explicitly not forwarded (backend-absent)
+
+While the orchestrator is paused these shapes are denied
+pre-upstream with a clear unavailable response and their panels
+stay unmounted; they return only when the deployed backend exposes
+the routes and a fresh review accepts the wiring:
+
+- `POST orchestrator/techie/run`
+- `GET orchestrator/catalog`
+- `GET orchestrator/workflows/{id}/events`
+- `GET orchestrator/workflows/{id}/events/snapshot`
+
+## Authenticated smoke checklist (disposable backend first)
+
+1. Signed-out visit to a protected page redirects to login-first.
+2. Owner sign-in succeeds; dashboard loads agents, workforce
+   status, tasks, approvals, artifacts from the backend (not
+   guest/mock data), with honest degraded/error states when the
+   backend is stopped.
+3. EMPLOYEE can read but cannot mutate or decide approvals;
+   MANAGER can mutate but cannot decide approvals; OWNER decision
+   succeeds only with the distinct approver credential configured.
+4. A mutation against a stopped backend reports outcome-unknown
+   or unreachable truthfully and creates no duplicate on retry
+   after state is checked.
+5. Forgot-password reset is single-use; old password fails, new
+   password works; sessions from before reset are invalid.
+
+Manual provider items (Vercel/Render/GoDaddy env-name presence,
+canonical project/scope, deployed SHA) are Buchiki/Divya to verify
+read-only and report names only; Gill makes no manual provider
+change.
