@@ -8,6 +8,10 @@
  * closed: structured log, sent:false, never fake-send.
  *
  * Failure semantics (M5): one bounded retry on provider 5xx/network error.
+ * Every attempt has a hard timeout (default 10s) so a hung provider
+ * cannot hang a governance action or outbox worker; outbox mail
+ * carries a stable Idempotency-Key (the outbox row id) across
+ * retries so a delivered-but-unacknowledged send is not duplicated.
  * Secret-bearing mail (OTP, reset links) is deliberately NOT queued in a
  * DB outbox (that would store live secrets at rest); non-secret mail goes
  * through the durable outbox in lib/auth-server.ts. Failures are surfaced to
@@ -39,7 +43,13 @@ function logEmailFailure(kind: EmailKind, reason: string) {
 export type SendDeps = {
   fetchFn?: typeof fetch
   sleep?: (ms: number) => Promise<void>
+  /** Hard per-attempt timeout; a hung provider fails, never hangs. */
+  timeoutMs?: number
+  /** Stable provider idempotency key (outbox row id); same key on
+   * the bounded retry so an unacknowledged delivery dedupes. */
+  idempotencyKey?: string
 }
+export const EMAIL_SEND_TIMEOUT_MS = 10_000
 
 export async function sendEmail(
   kind: EmailKind,
@@ -56,20 +66,32 @@ export async function sendEmail(
   }
   const fetchFn = deps.fetchFn ?? fetch
   const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
+  const timeoutMs = deps.timeoutMs ?? EMAIL_SEND_TIMEOUT_MS
+  const idempotencyKey = deps.idempotencyKey &&
+    /^[A-Za-z0-9_-]{1,128}$/.test(deps.idempotencyKey) ? deps.idempotencyKey : null
   let lastReason = "provider-unreachable"
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt > 0) await sleep(500)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetchFn("https://api.resend.com/emails", {
         method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        headers: {
+          Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json",
+          ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
+        },
         body: JSON.stringify({ from, to: [to], subject, text }),
+        signal: controller.signal,
       })
       if (response.ok) return { sent: true }
       lastReason = `provider-${response.status}`
       if (response.status < 500) break // 4xx will not succeed on retry
-    } catch {
-      lastReason = "provider-unreachable"
+    } catch (error) {
+      lastReason = error instanceof Error && error.name === "AbortError"
+        ? "provider-timeout" : "provider-unreachable"
+    } finally {
+      clearTimeout(timer)
     }
   }
   logEmailFailure(kind, lastReason)

@@ -1,6 +1,6 @@
 {
-  "version": 5,
-  "migration": "0005_decision_audit_outbox",
+  "version": 6,
+  "migration": "0006_outbox_stepup_audit",
   "migrations": [
     {
       "version": 1,
@@ -21,6 +21,10 @@
     {
       "version": 5,
       "name": "0005_decision_audit_outbox"
+    },
+    {
+      "version": 6,
+      "name": "0006_outbox_stepup_audit"
     }
   ],
   "requiredTables": [
@@ -86,7 +90,8 @@
       "actor_id",
       "target_id",
       "action",
-      "created_at"
+      "created_at",
+      "detail"
     ],
     "workbench_notification_outbox": [
       "id",
@@ -94,7 +99,10 @@
       "recipient",
       "status",
       "attempts",
-      "created_at"
+      "created_at",
+      "claim_token",
+      "claimed_at",
+      "next_attempt_at"
     ]
   }
 }

@@ -7,7 +7,8 @@ import {
   SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
   FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL, NOTIFICATION_OUTBOX_INSERT_SQL,
-  NOTIFICATION_OUTBOX_MARK_SQL,
+  NOTIFICATION_OUTBOX_MARK_SQL, NOTIFICATION_OUTBOX_CLAIM_SQL,
+  NOTIFICATION_OUTBOX_FINALIZE_SQL,
   ownerPromotionDecision,
   ownerPromotionOutcome,
   type OwnerPromotionRow,
@@ -98,6 +99,7 @@ async function promotionDb() {
   await db.exec(read("db/migrations/0003_signup_email_verification.sql"))
   await db.exec(read("db/migrations/0004_owner_promotion_audit.sql"))
   await db.exec(read("db/migrations/0005_decision_audit_outbox.sql"))
+  await db.exec(read("db/migrations/0006_outbox_stepup_audit.sql"))
   const seed = async (id: string, role: string, status: string, mustChange = false) => {
     await db.query(
       "INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password) VALUES ($1,$2,$3,'x',$4,$5,$6)",
@@ -589,7 +591,15 @@ test("outbox: insert pending, mark sent/failed, secret kinds rejected by schema"
       "SELECT status, attempts, last_reason, sent_at FROM workbench_notification_outbox WHERE id = 'OB-1'")).rows[0] as any
     assert.deepEqual([row.status, row.attempts, row.last_reason, row.sent_at],
       ["failed", 1, "provider-500", null])
-    await db.query(NOTIFICATION_OUTBOX_MARK_SQL, ["OB-1", "sent", null])
+    // A duplicate initial mark is fenced out; retry goes via
+    // claim + fenced finalize (#82 successor).
+    assert.equal((await db.query(NOTIFICATION_OUTBOX_MARK_SQL,
+      ["OB-1", "sent", null])).rows.length, 0)
+    await db.query(
+      "UPDATE workbench_notification_outbox SET next_attempt_at=NOW()-interval '1 minute' WHERE id='OB-1'")
+    const claimed = await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-1"])
+    assert.deepEqual(claimed.rows.map((r: any) => r.id), ["OB-1"])
+    await db.query(NOTIFICATION_OUTBOX_FINALIZE_SQL, ["OB-1", "claim-1", "sent", null])
     row = (await db.query(
       "SELECT status, attempts, sent_at IS NOT NULL AS sent FROM workbench_notification_outbox WHERE id = 'OB-1'")).rows[0] as any
     assert.deepEqual([row.status, row.attempts, row.sent], ["sent", 2, true])

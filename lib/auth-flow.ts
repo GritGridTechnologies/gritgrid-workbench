@@ -156,6 +156,32 @@ export function stepUpPasswordAcceptable(password: unknown): password is string 
 export const STEP_UP_MAX_ATTEMPTS = 20
 export const STEP_UP_WINDOW_SECONDS = 900
 
+/** Strict identifier shape for user/request ids (R491-1): generated
+ * ids are `USR-<uuid>` / `<uuid>`; anything with whitespace, CR/LF,
+ * ANSI/control characters or separators is refused before it can
+ * reach step-up context, governance mail or audit linkage. */
+export function validId(v: unknown): v is string {
+  return typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(v)
+}
+
+/** Bound + strip control/ANSI sequences from an audit detail string
+ * (step-up action context) before it is stored or emailed. */
+export function sanitizeAuditDetail(detail: string): string {
+  return detail.replace(/\u001b\[[0-9;]*[A-Za-z]/g, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200)
+}
+
+/** Durable step-up failure audit (migration 0006): append-only
+ * owner-audit row naming the actor, with the sanitised action
+ * context in detail. Params: auditId, actorId, action
+ * ('step-up-failed' | 'step-up-rate-limited'), detail. Gated on the
+ * actor still being an OWNER row; identical for both owners. */
+export const STEP_UP_AUDIT_SQL = `
+INSERT INTO workbench_owner_audit (id, request_id, actor_id, target_id, action, detail)
+SELECT $1, NULL, u.id, u.id, $3, $4 FROM workbench_users u
+WHERE u.id = $2 AND u.role = 'OWNER'
+RETURNING id`
+
 /**
  * Persisted purpose discriminator for workbench_password_resets rows
  * (migration 0002_password_reset_purpose). A token minted for one
@@ -763,49 +789,102 @@ WHERE EXISTS (SELECT 1 FROM workbench_users u
 ORDER BY a.created_at DESC, a.id DESC
 LIMIT $2`
 
-/** Durable notification outbox (migration 0005). Non-secret mail
- * only (owner-change, approval-request, acceptance, rejection):
- * OTP/reset/secret mail is never queued at rest. The row is written
- * before the send attempt and marked sent/failed after, so a crash
- * or provider failure leaves a durable, retryable record instead of
- * a lost notification. No retry worker exists yet -- rows left
- * pending/failed are the explicit owed-retry surface, never claimed
- * delivered. Params: id,kind,recipient,subject,body. */
+/** Durable notification outbox (migrations 0005+0006). Non-secret
+ * mail only (owner-change, approval-request, acceptance,
+ * rejection): OTP/reset/secret mail is never queued at rest. The
+ * row is written before the send attempt (with a five-minute
+ * initial lease so a retry worker cannot race the first send) and
+ * marked sent/failed after, so a crash or provider failure leaves
+ * a durable, retryable record instead of a lost notification.
+ * Retry claims are fenced by claim_token and do NOT burn an
+ * attempt; only a fenced finalize counts one, schedules
+ * exponential backoff, and dead-letters at the attempt cap.
+ * Params: id,kind,recipient,subject,body. */
+export const NOTIFICATION_OUTBOX_KINDS = [
+  "approval-request", "acceptance", "rejection", "owner-change",
+] as const
+export type NotificationOutboxKind = (typeof NOTIFICATION_OUTBOX_KINDS)[number]
+export function isNotificationOutboxKind(v: unknown): v is NotificationOutboxKind {
+  return typeof v === "string" &&
+    (NOTIFICATION_OUTBOX_KINDS as readonly string[]).includes(v)
+}
+/** Case-insensitive recipient dedup; malformed/control-bearing
+ * addresses are dropped rather than emailed. */
+export function dedupeRecipients(emails: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of emails) {
+    const email = raw.trim()
+    if (!/^[^\s@\u0000-\u001f\u007f]+@[^\s@\u0000-\u001f\u007f]+$/.test(email)) continue
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(email)
+  }
+  return out
+}
+export const NOTIFICATION_OUTBOX_MAX_ATTEMPTS = 5
 export const NOTIFICATION_OUTBOX_INSERT_SQL = `
-INSERT INTO workbench_notification_outbox (id, kind, recipient, subject, body)
-VALUES ($1, $2, $3, $4, $5) RETURNING id`
-/** Params: id,status ('sent'|'failed'),reason (nullable). */
+INSERT INTO workbench_notification_outbox
+  (id, kind, recipient, subject, body, next_attempt_at)
+VALUES ($1, $2, $3, $4, $5, NOW() + interval '5 minutes') RETURNING id`
+/** Initial-send mark, fenced to the still-pending unclaimed row so
+ * a late/duplicate mark cannot recount or resurrect a finalized
+ * row. Params: id,status ('sent'|'failed'),reason (nullable). */
 export const NOTIFICATION_OUTBOX_MARK_SQL = `
 UPDATE workbench_notification_outbox
-SET status = $2, attempts = attempts + 1, last_reason = $3,
+SET status = CASE WHEN $2 = 'failed'
+       AND attempts + 1 >= ${NOTIFICATION_OUTBOX_MAX_ATTEMPTS} THEN 'dead' ELSE $2 END,
+    attempts = attempts + 1, last_reason = $3,
     sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END,
-    updated_at = NOW()
-WHERE id = $1 RETURNING id`
-/** Retry claim (#78 P2-5): atomically lease stale pending/failed
- * rows under the attempt cap. Claiming increments attempts and
- * refreshes updated_at, so a concurrent/immediate second claim
- * sees fresh rows and gets nothing (5-minute lease). SKIP LOCKED
- * keeps concurrent workers off each other's rows. Param: $1 limit. */
-export const NOTIFICATION_OUTBOX_MAX_ATTEMPTS = 5
+    next_attempt_at = CASE WHEN $2 = 'failed'
+      THEN NOW() + make_interval(secs =>
+        LEAST(3600, 60 * (2 ^ LEAST(attempts, 6))::int))
+      ELSE NOW() END,
+    claim_token = NULL, claimed_at = NULL, updated_at = NOW()
+WHERE id = $1 AND status = 'pending' AND claim_token IS NULL
+RETURNING id, status`
+/** Retry claim (#82 successor): lease due pending/failed rows
+ * under the attempt cap to exactly one worker via claim_token
+ * (five-minute lease; an expired lease may be reclaimed).
+ * Claiming does not increment attempts. Owner-change mail claims
+ * first so signup mail cannot starve governance notices.
+ * SKIP LOCKED keeps concurrent workers off each other's rows.
+ * Params: $1 limit, $2 claimToken. */
 export const NOTIFICATION_OUTBOX_CLAIM_SQL = `
 UPDATE workbench_notification_outbox o
-SET attempts = o.attempts + 1, updated_at = NOW()
+SET claim_token = $2, claimed_at = NOW(), updated_at = NOW()
 WHERE o.id IN (
   SELECT id FROM workbench_notification_outbox
   WHERE status IN ('pending', 'failed')
     AND attempts < ${NOTIFICATION_OUTBOX_MAX_ATTEMPTS}
-    AND updated_at <= NOW() - interval '5 minutes'
-  ORDER BY created_at ASC LIMIT $1
+    AND next_attempt_at <= NOW()
+    AND (claim_token IS NULL OR claimed_at <= NOW() - interval '5 minutes')
+  ORDER BY CASE kind WHEN 'owner-change' THEN 0
+                      WHEN 'approval-request' THEN 1
+                      WHEN 'acceptance' THEN 2
+                      WHEN 'rejection' THEN 3 ELSE 4 END,
+           created_at ASC LIMIT $1
   FOR UPDATE SKIP LOCKED)
-RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts`
-/** Finalize a claimed retry without double-counting the attempt.
- * Params: id,status ('sent'|'failed'),reason (nullable). */
+RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts, o.claim_token`
+/** Finalize a claimed retry, fenced by claim token: a stale worker
+ * whose lease expired cannot overwrite the new owner's outcome.
+ * Counts exactly one attempt, backs off, dead-letters at the cap
+ * or when status 'dead' is passed (unknown kind).
+ * Params: id,claimToken,status ('sent'|'failed'|'dead'),reason. */
 export const NOTIFICATION_OUTBOX_FINALIZE_SQL = `
 UPDATE workbench_notification_outbox
-SET status = $2, last_reason = $3,
-    sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END,
-    updated_at = NOW()
-WHERE id = $1 RETURNING id`
+SET status = CASE WHEN $3 = 'failed'
+       AND attempts + 1 >= ${NOTIFICATION_OUTBOX_MAX_ATTEMPTS} THEN 'dead' ELSE $3 END,
+    attempts = attempts + 1, last_reason = $4,
+    sent_at = CASE WHEN $3 = 'sent' THEN NOW() ELSE sent_at END,
+    next_attempt_at = CASE WHEN $3 = 'failed'
+      THEN NOW() + make_interval(secs =>
+        LEAST(3600, 60 * (2 ^ LEAST(attempts, 6))::int))
+      ELSE NOW() END,
+    claim_token = NULL, claimed_at = NULL, updated_at = NOW()
+WHERE id = $1 AND claim_token = $2 AND status IN ('pending', 'failed')
+RETURNING id, status`
 
 export type OwnerChangeInitiateRow = {
   actor_is_owner: boolean

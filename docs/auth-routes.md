@@ -64,8 +64,9 @@ storage; reset tokens travel in the URL fragment and are single-use,
    `GRITGRID_AI_API_TOKEN`, `GRITGRID_AI_APPROVER_TOKEN`. Without the
    Resend pair, OTP/reset email fails closed and nobody can sign in or
    reset a password.
-2. Apply auth migrations (`npm run db:migrate`, schema v5 incl.
-   0004 governance + 0005 decision-audit/outbox) to the
+2. Apply auth migrations (`npm run db:migrate`, schema v6 incl.
+   0004 governance + 0005 decision-audit/outbox + 0006 outbox
+   claim-fencing/step-up audit) to the
    production Neon database.
 3. Provision the initial owner pair owner-side in one run
    (`scripts/seed-owners.mjs` with both emails in `OWNER_SEED_EMAILS`
@@ -97,9 +98,12 @@ refuse cleanly), sibling live requests are rejected when one
 executes, and countersign/execute refuse if initiator/countersigner
 is no longer an Active owner. Promotion forces credential rotation
 (`must_change_password`) before any session or owner authority.
-Step-up attempts are capped per actor (20/15 min, both owners
-identically), >72-byte input is refused, failures are logged with
-actor+action context, and hitting the cap notifies every owner.
+Step-up FAILED attempts are capped per actor (20/15 min fixed
+window, both owners identically; successes release their
+reservation and never count), >72-byte input is refused, ids are
+strictly shaped (no CR/LF/ANSI), failures are durably audited
+with actor+action context, and hitting the cap notifies every
+owner naming the acting owner.
 `scripts/create-owner.mjs` is retired and refuses unconditionally
 (no sole-owner mint remains; mandatory equal-owner pair only).
 Bootstrap authority (seed-owners initial pair) expires permanently
@@ -109,9 +113,13 @@ counting pending/in-flight promotion reservations, so no operator
 script can mint a second or replacement owner outside governance
 (initiate, 24h cooling-off, execute, durable audit, notify owners;
 demotion additionally countersigned).
-Non-secret notification mail uses the durable outbox with a leased,
-attempt-capped retry (`retryNotificationOutbox`, invoked
-opportunistically on the owner governance read; a dedicated
-production cron remains an owner/Buchiki manual step), and
-post-commit mail failure never misreports a committed transition.
+Non-secret notification mail uses the durable outbox with a
+claim-fenced, backoff-scheduled, attempt-capped retry that
+dead-letters at the cap (`retryNotificationOutbox`; owner-change
+mail claims first, sends carry a stable idempotency key and a
+hard timeout, recipients are notified in parallel). It is NOT
+invoked on the governance read, so veto discovery never waits on
+a mail provider; a dedicated production cron/operator schedule
+remains an owner/Buchiki manual step. Post-commit mail failure
+never misreports a committed transition.
 Legacy `/approve` reads no token and posts nothing.
