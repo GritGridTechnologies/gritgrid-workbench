@@ -24,6 +24,7 @@ export async function proxyAiRequest(
 ): Promise<Response> {
   const state = routeTestState()
   state.upstreamCalls.push({ path, method: init.method ?? "GET", tokenKind, timeoutMs })
+  state.upstreamInits.push({ keys: Object.keys(init).sort(), headers: init.headers })
   return new Response(JSON.stringify({ ok: state.upstreamStatus < 400 }), {
     status: state.upstreamStatus,
     headers: { "Content-Type": "application/json" },

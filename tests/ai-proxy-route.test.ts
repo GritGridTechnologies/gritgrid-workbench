@@ -57,6 +57,7 @@ async function call(
   const state = routeTestState()
   state.sessionRole = role
   state.upstreamCalls = []
+  state.upstreamInits = []
   state.upstreamStatus = upstreamStatus
   const headers = new Headers(options.headers ?? {})
   if (method !== "GET" && !headers.has("content-type")) {
@@ -73,7 +74,7 @@ async function call(
     request as never,
     { params: Promise.resolve({ path: options.segments ?? path.split("/") }) },
   )
-  return { response, upstream: state.upstreamCalls }
+  return { response, upstream: state.upstreamCalls, inits: state.upstreamInits }
 }
 
 test("route: logged-out GET /tasks -> 401, upstream not called", async () => {
@@ -231,4 +232,25 @@ test("route G-W3: synchronous mutations use long timeout class", async () => {
     assert.equal(response.status, 200, path)
     assert.equal(upstream[0]?.timeoutMs, 60_000, path)
   }
+})
+
+test("route: hostile caller headers never reach upstream init", async () => {
+  // GPT 8275149709: only Origin/Sec-Fetch-Site/Content-Type are read
+  // pre-forward; Authorization/Cookie/X-* must not be copied upstream.
+  // The upstream stub records the exact init shape it received.
+  const hostile = {
+    authorization: "Bearer caller-secret",
+    cookie: "gg_session=caller-session; other=1",
+    "x-custom": "caller-value",
+    "x-forwarded-for": "203.0.113.9",
+  }
+  const post = await call("POST", "tasks", "OWNER", 200, {
+    headers: { ...hostile, origin: "http://workbench.test", "sec-fetch-site": "same-origin" },
+  })
+  assert.equal(post.response.status, 200)
+  assert.deepEqual(post.inits, [{ keys: ["body", "method"], headers: undefined }])
+  assert.doesNotMatch(JSON.stringify(post.inits), /caller-secret|caller-session|caller-value/)
+  const get = await call("GET", "tasks", "EMPLOYEE", 200, { headers: hostile })
+  assert.equal(get.response.status, 200)
+  assert.deepEqual(get.inits, [{ keys: ["body", "method"], headers: undefined }])
 })

@@ -34,6 +34,7 @@ async function sessionIsValid(
   return verifySessionCookie({
     requestOrigin: request.nextUrl.origin,
     configuredBaseUrl: process.env.WORKBENCH_BASE_URL,
+    nodeEnv: process.env.NODE_ENV,
     sessionCookieValue,
     fetchFn: (url, init) => fetch(url, init),
   })
@@ -67,6 +68,6 @@ export const config = {
   // in sync with AUTH_GATE_MATCHER in lib/auth-gate.ts (pinned by
   // tests/auth-gate.test.ts); Next.js requires a static literal here.
   matcher: [
-    "/((?!api(?:/|$)|_next/static(?:/|$)|_next/image(?:/|$)|favicon\\.ico$|favicon\\.svg$|.*\\.(?:png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|txt|xml|json|woff2?|ttf|otf|eot|pdf)$).*)",
+    "/((?!api(?:/|$)|_next/static(?:/|$)|_next/image(?:/|$)|favicon\\.ico$|favicon\\.svg$|[^/]+\\.(?:png|jpe?g|gif|svg|webp|avif|ico|css|js|mjs|map|woff2?|ttf|otf|eot)$).*)",
   ],
 }
