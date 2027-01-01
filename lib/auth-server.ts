@@ -14,6 +14,7 @@ import {
   type PasswordResetPurpose, OWNER_PROMOTION_SQL, ownerPromotionOutcome,
   OWNER_CHANGE_INITIATE_SQL, OWNER_CHANGE_COUNTERSIGN_SQL,
   OWNER_CHANGE_REJECT_SQL, OWNER_DEMOTION_SQL, OWNER_AUDIT_QUERY_SQL,
+  OWNER_GOVERNANCE_LOCK_SQL,
   type OwnerChangeInitiateRow,
   type OwnerPromotionRow, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
@@ -500,7 +501,10 @@ export async function listOwners() {
  * password re-authentication by the acting owner, verified against
  * the DB row, and the SQL statements in lib/auth-flow.ts re-verify
  * actor/target/cap/cooling-off/countersign atomically with the
- * durable audit insert. No email-token, temporary-password or
+ * durable audit insert, each executed via runOwnerGovernance()
+ * (advisory lock as a separate first transaction statement, so
+ * the counts snapshot is taken after the lock wait). No
+ * email-token, temporary-password or
  * self-service path to OWNER exists.
  *
  * Promotion is two-phase: promoteUserToOwner INITIATES (24h
@@ -520,6 +524,36 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown) {
   const rows = (await sql`SELECT password_hash FROM workbench_users WHERE id = ${actor.id} AND role = 'OWNER' AND status = 'Active' AND must_change_password = FALSE LIMIT 1`) as Array<{ password_hash: string }>
   const ok = await bcrypt.compare(stepUpPassword, rows[0]?.password_hash ?? DUMMY_PASSWORD_HASH)
   if (!rows[0] || !ok) throw new AuthError("Step-up authentication required", 403)
+}
+
+/**
+ * Run ONE owner-governance statement under the governance advisory
+ * lock (GPT P1, PR #74). The lock is a SEPARATE FIRST STATEMENT of
+ * the Neon transaction and the governance statement is second:
+ * under READ COMMITTED the governance statement's snapshot is
+ * taken when it starts, i.e. only after any lock wait, so its
+ * owner/live-request counts include every previously committed
+ * governance transition. Folding the lock into the governance
+ * statement as a CTE would snapshot the counts before the wait and
+ * let concurrent statements both pass the cap-2 / last-owner
+ * guards. pg_advisory_xact_lock is held until this transaction
+ * commits or rolls back, serialising governance end to end.
+ * Neon's transaction() submits both queries as one non-interactive
+ * transaction; the sql.query() descriptors are lazy and are not
+ * executed standalone. Returns the governance statement's rows.
+ * This is the ONLY production path for the five governance
+ * statements; OWNER_AUDIT_QUERY_SQL is a read and needs no lock.
+ */
+async function runOwnerGovernance<Row>(
+  sql: ReturnType<typeof database>,
+  text: string,
+  params: string[],
+): Promise<Row[]> {
+  const results = await sql.transaction([
+    sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+    sql.query(text, params),
+  ])
+  return results[1] as unknown as Row[]
 }
 
 function validId(v: unknown): v is string {
@@ -549,8 +583,8 @@ async function initiateOwnerChange(
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
   const requestId = randomUUID()
-  const rows = (await sql.query(OWNER_CHANGE_INITIATE_SQL,
-    [requestId, randomUUID(), actor.id, userId, kind])) as OwnerChangeInitiateRow[]
+  const rows = await runOwnerGovernance<OwnerChangeInitiateRow>(sql, OWNER_CHANGE_INITIATE_SQL,
+    [requestId, randomUUID(), actor.id, userId, kind])
   const row = rows[0]
   if (!row || !row.initiated) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -586,8 +620,8 @@ export async function countersignOwnerChange(actor: AuthUser, requestId: string,
   await verifyAuthSchema()
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
-  const rows = (await sql.query(OWNER_CHANGE_COUNTERSIGN_SQL,
-    [requestId, randomUUID(), actor.id])) as Array<{ actor_is_owner: boolean; countersigned: boolean; target_id: string | null }>
+  const rows = await runOwnerGovernance<{ actor_is_owner: boolean; countersigned: boolean; target_id: string | null }>(
+    sql, OWNER_CHANGE_COUNTERSIGN_SQL, [requestId, randomUUID(), actor.id])
   const row = rows[0]
   if (!row?.countersigned) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -604,8 +638,8 @@ export async function rejectOwnerChange(actor: AuthUser, requestId: string, step
   await verifyAuthSchema()
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
-  const rows = (await sql.query(OWNER_CHANGE_REJECT_SQL,
-    [requestId, randomUUID(), actor.id])) as Array<{ actor_is_owner: boolean; rejected: boolean; target_id: string | null; kind: string | null }>
+  const rows = await runOwnerGovernance<{ actor_is_owner: boolean; rejected: boolean; target_id: string | null; kind: string | null }>(
+    sql, OWNER_CHANGE_REJECT_SQL, [requestId, randomUUID(), actor.id])
   const row = rows[0]
   if (!row?.rejected) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -625,8 +659,8 @@ export async function executeOwnerPromotion(
   await verifyAuthSchema()
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
-  const rows = (await sql.query(OWNER_PROMOTION_SQL,
-    [actor.id, userId, requestId, randomUUID()])) as OwnerPromotionRow[]
+  const rows = await runOwnerGovernance<OwnerPromotionRow>(sql, OWNER_PROMOTION_SQL,
+    [actor.id, userId, requestId, randomUUID()])
   const row = rows[0]
   if (!row?.promoted) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -652,8 +686,8 @@ export async function executeOwnerDemotion(
   await verifyAuthSchema()
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
-  const rows = (await sql.query(OWNER_DEMOTION_SQL,
-    [actor.id, userId, requestId, randomUUID()])) as Array<OwnerPromotionRow & { demoted: boolean }>
+  const rows = await runOwnerGovernance<OwnerPromotionRow & { demoted: boolean }>(sql, OWNER_DEMOTION_SQL,
+    [actor.id, userId, requestId, randomUUID()])
   const row = rows[0]
   if (!row?.demoted) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
