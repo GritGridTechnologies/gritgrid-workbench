@@ -1,0 +1,241 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+// @ts-expect-error plain-JS helper shared with the operator scripts
+import { BOOTSTRAP_FIRST_OWNER_INSERT_SQL, OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql } from "../scripts/owner-provisioning.mjs"
+
+/**
+ * gritgrid-workbench #79 successor: seed-owners governance bypass
+ * (GPT 8288736148 / formal 6585472012, Astra formal 6585476541).
+ * Bootstrap authority expires once initial provisioning or any
+ * governance history exists: seed-owners may only create the
+ * initial owner pair atomically from a zero-owner, zero-history
+ * state; every later owner (second, replacement, re-promotion)
+ * must go through the Option C governance flow (initiate -> 24h
+ * cooling-off -> execute, durable audit, notify owners; demotion
+ * additionally countersigned). Exact production SQL vs PGlite,
+ * second statement after the governance advisory lock, mirroring
+ * the operator scripts. Direction-swapped owner1<->owner2 cases.
+ */
+const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8")
+
+async function freshDb() {
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  for (const m of ["0001_auth_schema", "0002_password_reset_purpose",
+    "0003_signup_email_verification", "0004_owner_promotion_audit",
+    "0005_decision_audit_outbox"])
+    await db.exec(read(`db/migrations/${m}.sql`))
+  const seedBatch = (owners: [string, string][]) =>
+    db.transaction(async (tx: any) => {
+      await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
+      const params = owners.flatMap(([id, email]) => [id, id, email, "hash"])
+      return (await tx.query(buildBootstrapOwnersInsertSql(owners.length), params)).rows
+    })
+  const createFirst = (id: string, email: string) =>
+    db.transaction(async (tx: any) => {
+      await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
+      return (await tx.query(BOOTSTRAP_FIRST_OWNER_INSERT_SQL,
+        [id, id, email, "hash", true])).rows
+    })
+  const insertUser = (id: string, role: string, status = "Active") => db.query(
+    "INSERT INTO workbench_users (id,name,email,password_hash,role,status,must_change_password) VALUES ($1,$2,$3,'x',$4,$5,FALSE)",
+    [id, id, `${id.toLowerCase()}@example.test`, role, status])
+  const insertRequest = (id: string, kind: string, initiator: string,
+    target: string, status: string, expired = false) => db.query(
+    `INSERT INTO workbench_owner_change_requests
+       (id,kind,initiator_id,target_id,status,not_before,expires_at)
+     VALUES ($1,$2,$3,$4,$5,
+             NOW() + make_interval(days => $6::int),
+             NOW() + make_interval(days => $7::int))`,
+    [id, kind, initiator, target, status,
+     expired ? -2 : -1, expired ? -1 : 6])
+  const insertAudit = (id: string, actor: string, target: string, action: string) =>
+    db.query(
+      `INSERT INTO workbench_owner_audit
+         (id,request_id,actor_id,target_id,action,from_role,to_role,from_status,to_status)
+       VALUES ($1,NULL,$2,$3,$4,'OWNER','MANAGER','Active','Active')`,
+      [id, actor, target, action])
+  const owners = async () => (await db.query(
+    "SELECT id,email,must_change_password FROM workbench_users WHERE role='OWNER' ORDER BY id")).rows as any[]
+  return { db, seedBatch, createFirst, insertUser, insertRequest, insertAudit, owners }
+}
+
+test("initial pair seeds atomically from zero-owner zero-history state, then authority expires", async () => {
+  const { db, seedBatch, owners } = await freshDb()
+  try {
+    assert.equal(OWNER_CAP, 2)
+    const created = await seedBatch([
+      ["USR-owner1", "owner1@example.test"],
+      ["USR-owner2", "owner2@example.test"],
+    ])
+    assert.equal(created.length, 2, "both owners in one statement/transaction")
+    assert.ok((await owners()).every((o) => o.must_change_password === true))
+    // Rerun / replacement / third owner: bootstrap has expired.
+    assert.equal((await seedBatch([["USR-owner3", "owner3@example.test"]])).length, 0)
+    assert.equal((await seedBatch([
+      ["USR-owner3", "owner3@example.test"],
+      ["USR-owner4", "owner4@example.test"],
+    ])).length, 0)
+    assert.equal((await owners()).length, 2)
+  } finally { await db.close() }
+})
+
+test("seed cannot mint the second owner once one owner exists (direction-swapped)", async () => {
+  for (const [first, second] of [["owner1", "owner2"], ["owner2", "owner1"]]) {
+    const { db, seedBatch, insertUser, owners } = await freshDb()
+    try {
+      // Legacy/pre-existing single owner (either identity): the
+      // other owner must come via governance promotion, not seed.
+      await insertUser(`USR-${first}`, "OWNER")
+      assert.equal(
+        (await seedBatch([[`USR-${second}`, `${second}@example.test`]])).length, 0,
+        `${first} exists -> seed ${second} refused`)
+      assert.deepEqual((await owners()).map((o) => o.id), [`USR-${first}`])
+    } finally { await db.close() }
+    const fresh = await freshDb()
+    try {
+      // Same when the single owner was itself seeded alone.
+      assert.equal((await fresh.seedBatch(
+        [[`USR-${first}`, `${first}@example.test`]])).length, 1)
+      assert.equal((await fresh.seedBatch(
+        [[`USR-${second}`, `${second}@example.test`]])).length, 0,
+        `seeded ${first} alone -> seed ${second} refused`)
+    } finally { await fresh.db.close() }
+  }
+})
+
+test("seed cannot mint a replacement after demotion/governance history (direction-swapped)", async () => {
+  for (const [remaining, demoted] of [["owner1", "owner2"], ["owner2", "owner1"]]) {
+    const { db, seedBatch, insertUser, insertRequest, insertAudit, owners } =
+      await freshDb()
+    try {
+      await insertUser(`USR-${remaining}`, "OWNER")
+      await insertUser(`USR-${demoted}`, "MANAGER") // post-demotion role
+      await insertRequest("REQ-1", "demote", `USR-${remaining}`,
+        `USR-${demoted}`, "executed")
+      await insertAudit("AUD-1", `USR-${remaining}`, `USR-${demoted}`,
+        "demote-executed")
+      assert.equal((await seedBatch(
+        [["USR-replacement", "replacement@example.test"]])).length, 0,
+        `${demoted} demoted -> seed replacement refused`)
+      assert.deepEqual((await owners()).map((o) => o.id), [`USR-${remaining}`])
+    } finally { await db.close() }
+  }
+})
+
+test("any governance history alone expires bootstrap, even with zero owners", async () => {
+  for (const history of ["request", "audit"] as const) {
+    const { db, seedBatch, createFirst, insertRequest, insertAudit, owners } =
+      await freshDb()
+    try {
+      if (history === "request")
+        await insertRequest("REQ-1", "promote", "USR-gone", "USR-target", "rejected")
+      else
+        await insertAudit("AUD-1", "USR-gone", "USR-target", "request-rejected")
+      assert.equal((await seedBatch([
+        ["USR-owner1", "owner1@example.test"],
+        ["USR-owner2", "owner2@example.test"],
+      ])).length, 0, `${history} history -> seed pair refused`)
+      assert.equal((await createFirst("USR-owner1", "owner1@example.test")).length, 0,
+        `${history} history -> create-owner refused`)
+      assert.equal((await owners()).length, 0)
+    } finally { await db.close() }
+  }
+})
+
+test("cap-2 counts pending/in-flight promotion reservations (direction-swapped)", async () => {
+  for (const sole of ["owner1", "owner2"]) {
+    for (const [status, expired] of [
+      ["pending", false], ["countersigned", false], ["pending", true],
+    ] as const) {
+      const { db, seedBatch, insertUser, insertRequest, owners } = await freshDb()
+      try {
+        await insertUser(`USR-${sole}`, "OWNER")
+        await insertUser("USR-candidate", "MANAGER")
+        await insertRequest("REQ-1", "promote", `USR-${sole}`,
+          "USR-candidate", status, expired)
+        assert.equal((await seedBatch(
+          [["USR-seeded", "seeded@example.test"]])).length, 0,
+          `${sole} + ${status}${expired ? " (expired)" : ""} promote reservation -> seed refused`)
+        assert.deepEqual((await owners()).map((o) => o.id), [`USR-${sole}`])
+      } finally { await db.close() }
+    }
+  }
+  // Reservation arithmetic in the guard itself: a live promote
+  // reservation plus a 2-owner batch would exceed cap-2 even from
+  // zero active owners (history guard also refuses; both pinned).
+  const { db, seedBatch, insertRequest, owners } = await freshDb()
+  try {
+    await insertRequest("REQ-1", "promote", "USR-gone", "USR-candidate", "pending")
+    assert.equal((await seedBatch([
+      ["USR-owner1", "owner1@example.test"],
+      ["USR-owner2", "owner2@example.test"],
+    ])).length, 0)
+    assert.equal((await owners()).length, 0)
+    assert.match(buildBootstrapOwnersInsertSql(2),
+      /kind = 'promote' AND status IN \('pending', 'countersigned'\)/)
+  } finally { await db.close() }
+})
+
+test("disabled owner row is provisioning history: no seed replacement (direction-swapped)", async () => {
+  for (const disabled of ["owner1", "owner2"]) {
+    const { db, seedBatch, createFirst, owners } = await freshDb()
+    try {
+      assert.equal((await seedBatch([
+        ["USR-owner1", "owner1@example.test"],
+        ["USR-owner2", "owner2@example.test"],
+      ])).length, 2)
+      await db.query("UPDATE workbench_users SET status='Disabled' WHERE id=$1",
+        [`USR-${disabled}`])
+      assert.equal((await seedBatch(
+        [["USR-replacement", "replacement@example.test"]])).length, 0,
+        `${disabled} disabled -> seed replacement refused`)
+      assert.equal((await owners()).length, 2)
+      // create-owner likewise cannot refill a vacant slot.
+      await db.query("UPDATE workbench_users SET status='Disabled'")
+      assert.equal((await createFirst(
+        "USR-replacement", "replacement@example.test")).length, 0)
+    } finally { await db.close() }
+  }
+})
+
+test("batch is all-or-nothing and a refused attempt does not consume bootstrap", async () => {
+  const { db, seedBatch, insertUser, owners } = await freshDb()
+  try {
+    await insertUser("USR-employee", "EMPLOYEE")
+    // One batch email already exists (non-owner): neither owner is
+    // created and the existing account is untouched.
+    assert.equal((await seedBatch([
+      ["USR-owner1", "owner1@example.test"],
+      ["USR-owner2", "usr-employee@example.test"],
+    ])).length, 0)
+    assert.equal((await owners()).length, 0)
+    const employee = (await db.query(
+      "SELECT role,status FROM workbench_users WHERE id='USR-employee'")).rows[0] as any
+    assert.deepEqual([employee.role, employee.status], ["EMPLOYEE", "Active"])
+    // Bootstrap still available for a clean initial pair.
+    assert.equal((await seedBatch([
+      ["USR-owner1", "owner1@example.test"],
+      ["USR-owner2", "owner2@example.test"],
+    ])).length, 2)
+    assert.throws(() => buildBootstrapOwnersInsertSql(0))
+    assert.throws(() => buildBootstrapOwnersInsertSql(3))
+  } finally { await db.close() }
+})
+
+test("scripts use only the expiring bootstrap paths; no cap-only mint remains", () => {
+  const seed = read("scripts/seed-owners.mjs")
+  const provisioning = read("scripts/owner-provisioning.mjs")
+  const create = read("scripts/create-owner.mjs")
+  assert.doesNotMatch(seed + provisioning + create, /BOOTSTRAP_OWNER_INSERT_SQL/)
+  assert.match(seed, /buildBootstrapOwnersInsertSql/)
+  assert.match(seed, /OWNER_GOVERNANCE_LOCK_SQL/)
+  assert.doesNotMatch(seed, /DO UPDATE/)
+  // Temporary passwords print only after the insert is confirmed.
+  assert.ok(seed.indexOf("inserted.length") <
+    seed.indexOf("Temporary password (shown once"))
+  assert.match(create, /BOOTSTRAP_FIRST_OWNER_INSERT_SQL/)
+  assert.match(provisioning, /workbench_owner_change_requests/)
+  assert.match(provisioning, /workbench_owner_audit/)
+})

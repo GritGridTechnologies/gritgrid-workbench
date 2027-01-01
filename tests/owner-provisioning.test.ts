@@ -2,7 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 // @ts-expect-error plain-JS helper shared with the seed script
-import { BOOTSTRAP_OWNER_INSERT_SQL, OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../scripts/owner-provisioning.mjs"
+import { OWNER_CAP, OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../scripts/owner-provisioning.mjs"
 
 test("provisioning preserves existing accounts: reruns skip, never overwrite", () => {
   const requested = ["existing-owner@example.com", "new-a@example.com", "new-b@example.com"]
@@ -32,7 +32,8 @@ test("temporary passwords are high-entropy and unique per account", () => {
 
 test("seed script is insert-only: no overwrite/promote/rotate path", () => {
   const seed = readFileSync(new URL("../scripts/seed-owners.mjs", import.meta.url), "utf8")
-  assert.match(seed, /BOOTSTRAP_OWNER_INSERT_SQL/)
+  assert.match(seed, /buildBootstrapOwnersInsertSql/)
+  assert.doesNotMatch(seed, /BOOTSTRAP_OWNER_INSERT_SQL/)
   assert.match(seed, /OWNER_GOVERNANCE_LOCK_SQL/)
   assert.doesNotMatch(seed, /DO UPDATE/)
   assert.doesNotMatch(seed, /OWNER_SEED_PASSWORD|ALLOW_PROMOTE/)
@@ -40,7 +41,7 @@ test("seed script is insert-only: no overwrite/promote/rotate path", () => {
   assert.match(seed, /generateTemporaryPassword\(\)/)
 })
 
-test("bootstrap insert enforces cap-2 under governance lock (PGlite, exact SQL)", async () => {
+test("bootstrap insert: initial pair only, authority then expires (PGlite, exact SQL)", async () => {
   const { PGlite } = await import("@electric-sql/pglite")
   const db = new PGlite()
   const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8")
@@ -50,21 +51,22 @@ test("bootstrap insert enforces cap-2 under governance lock (PGlite, exact SQL)"
       "0005_decision_audit_outbox"])
       await db.exec(read(`db/migrations/${m}.sql`))
     assert.equal(OWNER_CAP, 2)
-    const boot = (id: string, email: string) => db.transaction(async (tx: any) => {
+    const boot = (owners: [string, string][]) => db.transaction(async (tx: any) => {
       await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
-      return tx.query(BOOTSTRAP_OWNER_INSERT_SQL, [id, id, email, "hash", true])
+      return tx.query(buildBootstrapOwnersInsertSql(owners.length),
+        owners.flatMap(([id, email]) => [id, id, email, "hash"]))
     })
-    assert.equal((await boot("USR-o1", "o1@example.test")).rows.length, 1)
-    assert.equal((await boot("USR-o2", "o2@example.test")).rows.length, 1)
-    // Third Active OWNER refused by cap; existing email skip untouched.
-    assert.equal((await boot("USR-o3", "o3@example.test")).rows.length, 0)
-    assert.equal((await boot("USR-o1b", "O1@example.test")).rows.length, 0)
-    const owners = await db.query(
-      "SELECT COUNT(*)::int AS n FROM workbench_users WHERE role='OWNER' AND status='Active'")
-    assert.equal((owners.rows[0] as any).n, 2)
-    // Disabled owner does not count, but no re-enable path exists in
-    // app code; a fresh bootstrap may then fill the vacant slot.
+    // Initial equal-owner pair, one atomic statement.
+    assert.equal((await boot([
+      ["USR-o1", "o1@example.test"], ["USR-o2", "o2@example.test"],
+    ])).rows.length, 2)
+    // Bootstrap expired: no third, no replacement after disablement.
+    assert.equal((await boot([["USR-o3", "o3@example.test"]])).rows.length, 0)
     await db.query("UPDATE workbench_users SET status='Disabled' WHERE id='USR-o2'")
-    assert.equal((await boot("USR-o3", "o3@example.test")).rows.length, 1)
+    assert.equal((await boot([["USR-o3", "o3@example.test"]])).rows.length, 0,
+      "vacant slot is refilled only via governance, never seed")
+    const owners = await db.query(
+      "SELECT COUNT(*)::int AS n FROM workbench_users WHERE role='OWNER'")
+    assert.equal((owners.rows[0] as any).n, 2)
   } finally { await db.close() }
 })
