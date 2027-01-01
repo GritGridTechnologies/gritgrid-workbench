@@ -1,0 +1,77 @@
+/**
+ * Pure login-first gate decisions (unit-testable, no secrets, no I/O).
+ *
+ * The Workbench entry point is login-first: every dashboard page requires
+ * a real server-side session (Neon-backed, see lib/auth-server.ts).
+ * Middleware (middleware.ts) applies these decisions before a protected
+ * page renders, so a signed-out visitor never receives the dashboard
+ * shell. Only the account-entry pages below are reachable signed out;
+ * they issue no session by themselves (sign-up stays pending owner
+ * approval, reset/approval tokens are single-use and purpose-bound).
+ *
+ * This module decides *whether* to redirect; whether a presented session
+ * cookie is genuine is decided server-side by GET /api/auth/session
+ * (hashed-token lookup, Active account, expiry), never by cookie
+ * presence alone. Protected APIs keep their own requireSession checks.
+ */
+
+/** Pages reachable without a session. Exact paths only. */
+export const PUBLIC_AUTH_PATHS: readonly string[] = [
+  "/login",
+  "/signup",
+  "/forgot-password",
+  "/reset-password",
+  "/approve",
+]
+
+function normalizePathname(pathname: string): string {
+  if (pathname.length > 1 && pathname.endsWith("/")) return pathname.slice(0, -1)
+  return pathname
+}
+
+export function isPublicAuthPath(pathname: string): boolean {
+  return PUBLIC_AUTH_PATHS.includes(normalizePathname(pathname))
+}
+
+/**
+ * Login URL carrying the originally requested internal path as `next`.
+ * `next` is built only from the request pathname+search (never from a
+ * caller-supplied absolute URL), and the login page additionally runs it
+ * through safeNextPath before navigating.
+ */
+export function loginRedirectPath(pathname: string, search: string = ""): string {
+  const next = `${normalizePathname(pathname)}${search}`
+  if (next === "/" || next === "") return "/login?next=%2Fdashboard"
+  return `/login?next=${encodeURIComponent(next)}`
+}
+
+export type AuthGateInput = {
+  pathname: string
+  search?: string
+  /** A gg_session cookie was presented (presence only, not proof). */
+  hasSessionCookie: boolean
+  /**
+   * Result of the server-side session check: true only when
+   * /api/auth/session returned a user for the presented cookie.
+   * Null when no check was run (no cookie, or public page).
+   */
+  sessionValid: boolean | null
+}
+
+export type AuthGateDecision =
+  | { action: "allow" }
+  | { action: "redirect-login"; location: string }
+
+/**
+ * Fail closed: a protected page is allowed only with a session the
+ * server verified. No cookie, an unverified/invalid/expired session, or
+ * a failed session check all redirect to login.
+ */
+export function authGateDecision(input: AuthGateInput): AuthGateDecision {
+  if (isPublicAuthPath(input.pathname)) return { action: "allow" }
+  if (input.hasSessionCookie && input.sessionValid === true) return { action: "allow" }
+  return {
+    action: "redirect-login",
+    location: loginRedirectPath(input.pathname, input.search ?? ""),
+  }
+}
