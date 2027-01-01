@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { resourceCopy, dashboardMetric, deriveBackendStatus } from "../lib/workbench-ui-state.ts"
 import { forgotPasswordEligible, passwordResetRejection, PASSWORD_MIN_LENGTH } from "../lib/auth-flow.ts"
-import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, MutationResolvedOutcomeUnknownError, DEFAULT_RECONCILE_TIMEOUT_MS, dispatchBusyMutation, dispatchWithLatch, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefresh, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch } from "../lib/mutation-latch.ts"
+import { MutationLatch, BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, MutationResolvedOutcomeUnknownError, MutationActionTimeoutError, DEFAULT_RECONCILE_TIMEOUT_MS, pendingMutationPrincipalId, dispatchBusyMutation, dispatchWithLatch, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefresh, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch } from "../lib/mutation-latch.ts"
 
 // Owner live test 2026-12-22: 38 tasks loaded, refresh failed, retry loaded.
 test("tasks: 38-row success -> failed refresh preserves -> retry clears stale", () => {
@@ -1611,4 +1611,122 @@ test("#60 carry: residual verdict shapes fail closed", async () => {
     async () => { throw preForward }, () => false),
   (error: unknown) => error === preForward)
   assert.equal(latch5.blocked, false)
+})
+
+test("#62 P2: cyclic thenable settles outcome-unknown on both seams", async () => {
+  const selfResolving = () => {
+    const t: Record<string, unknown> = {}
+    t.then = (resolve: (v: unknown) => void) => { resolve(t) }
+    return t as Promise<unknown>
+  }
+  const cycle = () => {
+    const a: Record<string, unknown> = {}
+    const b: Record<string, unknown> = {}
+    a.then = (resolve: (v: unknown) => void) => { resolve(b) }
+    b.then = (resolve: (v: unknown) => void) => { resolve(a) }
+    return a as Promise<unknown>
+  }
+  for (const make of [selfResolving, cycle]) {
+    const latch = new MutationLatch()
+    let onSuccessCalls = 0
+    await assert.rejects(dispatchWithLatch(latch, () => make(), () => false,
+      { onSuccess: async () => { onSuccessCalls += 1 } }),
+    (error: unknown) => error instanceof TypeError)
+    assert.equal(latch.outcomeUnknown, true)
+    assert.equal(onSuccessCalls, 0)
+    const latch2 = new MutationLatch()
+    await assert.rejects(dispatchBusyMutation({
+      latch: latch2, id: "x", ui: fakeDashboardUi(),
+      action: () => make(), isOutcomeUnknown: () => false,
+      onSuccess: async () => { onSuccessCalls += 1 },
+    }), (error: unknown) => error instanceof TypeError)
+    assert.equal(latch2.outcomeUnknown, true)
+    assert.equal(onSuccessCalls, 0)
+  }
+  // Control: ordinary nested thenable still resolves definitely.
+  const latch3 = new MutationLatch()
+  const nested = { then: (resolve: (v: unknown) => void) =>
+    resolve({ then: (r2: (v: unknown) => void) => r2("ok") }) }
+  assert.deepEqual(await dispatchWithLatch(latch3,
+    () => nested as Promise<string>, () => false),
+  { dispatched: true, value: "ok" })
+})
+
+test("#62 P2: hung action deadline settles unknown, late completion inert", async () => {
+  for (const seam of ["latch", "busy"] as const) {
+    const latch = new MutationLatch()
+    let release!: (v: string) => void
+    let onSuccessCalls = 0
+    const action = () => new Promise<string>((resolve) => { release = resolve })
+    const pending = seam === "latch"
+      ? dispatchWithLatch(latch, action, () => false,
+          { actionTimeoutMs: 15, onSuccess: async () => { onSuccessCalls += 1 } })
+      : dispatchBusyMutation({ latch, id: "x", ui: fakeDashboardUi(), action,
+          isOutcomeUnknown: () => false, actionTimeoutMs: 15,
+          onSuccess: async () => { onSuccessCalls += 1 } })
+    await assert.rejects(pending,
+      (error: unknown) => error instanceof MutationActionTimeoutError)
+    assert.equal(latch.outcomeUnknown, true, seam)
+    // Blind retry refused while unreconciled.
+    assert.deepEqual(await dispatchWithLatch(latch, async () => "retry", () => false),
+      { dispatched: false, reason: "outcome-unknown" })
+    // Late completion runs no onSuccess and clears nothing.
+    release("late")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(onSuccessCalls, 0, seam)
+    assert.equal(latch.outcomeUnknown, true, seam)
+    assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+  }
+})
+
+test("#62 P2: principal-switch cannot reconcile another principal's hold", async () => {
+  const latch = new MutationLatch()
+  const intent = { kind: "approval-decision", id: 7, expectedStatuses: ["approved"] }
+  await assert.rejects(dispatchBusyMutation({
+    latch, id: 7, ui: fakeDashboardUi(), intent, principalId: "user-a",
+    action: async () => { throw Object.assign(new Error("gw"), { status: 503 }) },
+    isOutcomeUnknown: () => true,
+  }))
+  assert.equal(latch.outcomeUnknown, true)
+  assert.equal(pendingMutationPrincipalId(latch), "user-a")
+  let refreshRan = 0
+  const evidence = async () => {
+    refreshRan += 1
+    return { kind: intent.kind, id: 7, status: "approved", observed: true, refreshed: true }
+  }
+  // Different principal, and absent principal: refused, refresh not run.
+  assert.deepEqual(await reconcileWithEvidenceDetailed(latch, intent, evidence,
+    { principalId: "user-b" }),
+  { reconciled: false, reason: "principal-mismatch", refreshRan: false })
+  assert.deepEqual(await reconcileWithEvidenceDetailed(latch, intent, evidence),
+  { reconciled: false, reason: "principal-mismatch", refreshRan: false })
+  assert.equal(refreshRan, 0)
+  assert.equal(latch.outcomeUnknown, true)
+  // Same principal reconciles on exact evidence.
+  assert.deepEqual(await reconcileWithEvidenceDetailed(latch, intent, evidence,
+    { principalId: "user-a" }),
+  { reconciled: true, reason: "reconciled", refreshRan: true })
+  assert.equal(pendingMutationPrincipalId(latch), null)
+})
+
+test("#62 zombie: late callbacks cannot settle/dispatch over a newer epoch", async () => {
+  const latch = new MutationLatch()
+  const generations: number[] = []
+  const unsubscribe = subscribeMutationLatch(latch, (snapshot) => {
+    generations.push(snapshot.generation)
+    // Reentrant dispatch from inside notification is refused.
+    void dispatchWithLatch(latch, async () => "zombie", () => false)
+      .then((r) => assert.equal(r.dispatched, false))
+  })
+  assert.deepEqual(await dispatchWithLatch(latch, async () => "one", () => false),
+    { dispatched: true, value: "one" })
+  assert.deepEqual(await dispatchWithLatch(latch, async () => "two", () => false),
+    { dispatched: true, value: "two" })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  // Snapshot generations strictly monotonic: no stale replay.
+  for (let i = 1; i < generations.length; i += 1) {
+    assert.ok(generations[i] > generations[i - 1])
+  }
+  assert.equal(latch.blocked, false)
+  unsubscribe()
 })
