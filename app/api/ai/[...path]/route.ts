@@ -29,6 +29,38 @@ import {
 
 const noStore = { "Cache-Control": "private, no-store, max-age=0", "X-Content-Type-Options": "nosniff" }
 
+/**
+ * Canonical browser-facing detail for a definite upstream 4xx.
+ * The upstream body is never forwarded verbatim: a backend 4xx
+ * detail can echo request data, internal paths or credential
+ * diagnostics, and the browser only needs the status semantics
+ * (401/decision-403 are canonicalised separately above; mutation
+ * 408/429 never reach here, they are outcome-unknown 504; read
+ * 408/429 and mutation 425 keep their definite status, and read
+ * 429 keeps its clamped Retry-After). Workbench-generated
+ * pre-forward diagnostics are generated in this file and are
+ * unaffected. Read 5xx bodies still pass through for config/server
+ * classification (existing contract; flagged for reviewer
+ * disposition rather than silently changed here).
+ */
+function upstreamClientErrorDetail(status: number): string {
+  switch (status) {
+    case 400: return "AI backend rejected the request as invalid"
+    case 403: return "AI backend refused this request"
+    case 404: return "AI backend resource was not found"
+    case 405: return "AI backend does not allow this method"
+    case 408: return "AI backend request timed out"
+    case 409: return "AI backend reported a conflict with the current state"
+    case 410: return "AI backend resource is no longer available"
+    case 413: return "AI backend rejected the request as too large"
+    case 415: return "AI backend does not accept this content type"
+    case 422: return "AI backend could not validate the request"
+    case 425: return "AI backend was not ready to process the request"
+    case 429: return "AI backend rate limit reached"
+    default: return `AI backend returned ${status}`
+  }
+}
+
 async function handle(
   request: NextRequest,
   context: { params: Promise<{ path: string[] }> },
@@ -294,7 +326,16 @@ async function handle(
     // a strictly numeric Retry-After (delta-seconds, clamped 1-300s) so the UI can wait;
     // any other upstream header/value is dropped, never copied verbatim.
     const retryAfter = response.status === 429 ? response.headers.get("Retry-After") : null
-    return new NextResponse(payload, {
+    // Definite upstream 4xx: preserve the status (and read-429
+    // Retry-After above) but replace the body with the canonical
+    // Workbench detail — scalar/invalid/empty JSON 4xx bodies are
+    // replaced the same way, never echoed. 2xx data and read 5xx
+    // classification bodies pass through as before.
+    const clientPayload =
+      response.status >= 400 && response.status < 500
+        ? JSON.stringify({ detail: upstreamClientErrorDetail(response.status) })
+        : payload
+    return new NextResponse(clientPayload, {
       status: response.status,
       headers: {
         ...noStore,

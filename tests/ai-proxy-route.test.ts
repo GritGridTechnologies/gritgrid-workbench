@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { register } from "node:module"
 import test from "node:test"
 import { validateProxyQuery } from "../lib/ceo-centre.ts"
+import { aiClient, AiApiError } from "../lib/ai/client.ts"
 import type { WorkbenchRole } from "../lib/workbench-helpers.ts"
 import { routeTestState } from "./stubs/route-test-state.ts"
 
@@ -168,11 +169,14 @@ test("route: OWNER approval decision upstream 403 -> 502 backend-auth diagnostic
   assert.deepEqual(upstream, [{ path: "/approvals/1/approve", method: "POST", tokenKind: "approver", timeoutMs: 60_000 }])
 })
 
-test("route: non-decision upstream 403 passes through unchanged (no approver diagnostic)", async () => {
-  const { response } = await call("GET", "tasks", "EMPLOYEE", 403)
+test("route: non-decision upstream 403 keeps status, canonical detail (no approver diagnostic, no echo)", async () => {
+  const { response } = await call("GET", "tasks", "EMPLOYEE", 403, {
+    upstreamBody: JSON.stringify({ detail: "upstream-secret-echo-marker" }),
+  })
   assert.equal(response.status, 403)
   const body = await response.json() as { detail?: string }
-  assert.doesNotMatch(String(body.detail ?? ""), /GRITGRID_AI_APPROVER_TOKEN/)
+  assert.equal(body.detail, "AI backend refused this request")
+  assert.doesNotMatch(String(body.detail ?? ""), /GRITGRID_AI_APPROVER_TOKEN|upstream-secret-echo-marker/)
 })
 
 test("route: OWNER approval decision upstream 401 -> 502 approver diagnostic (unchanged)", async () => {
@@ -420,10 +424,12 @@ test("route: persisted-then-408 mutation -> 504 outcome-unknown; read 408 passes
     assert.equal(response.headers.get("x-workbench-pre-forward"), null)
   }
   const read = await call("GET", "tasks", "EMPLOYEE", 408, {
-    upstreamBody: JSON.stringify({ detail: "read timed out" }),
+    upstreamBody: JSON.stringify({ detail: "read timed out upstream-secret-echo-marker" }),
   })
   assert.equal(read.response.status, 408)
-  assert.match((await read.response.json() as { detail: string }).detail, /read timed out/)
+  const readBody = await read.response.json() as { detail: string }
+  assert.equal(readBody.detail, "AI backend request timed out")
+  assert.doesNotMatch(readBody.detail, /upstream-secret-echo-marker/)
   // 425 Too Early = not processed: definitive, passes through.
   const early = await call("POST", "tasks", "OWNER", 425, {
     upstreamBody: JSON.stringify({ detail: "too early" }),
@@ -479,14 +485,17 @@ test("route: persisted-then-429 mutation -> 504 outcome-unknown; read 429 + Retr
     // Outcome-unknown 504 must not carry Retry-After wait guidance.
     assert.equal(response.headers.get("retry-after"), null)
   }
-  // Read 429 is definitive and retryable: status/detail pass through and
+  // Read 429 is definitive and retryable: status passes through with
+  // the canonical rate-limit detail (upstream body never echoed) and
   // a strictly numeric Retry-After is forwarded for wait messaging.
   const read = await call("GET", "tasks", "EMPLOYEE", 429, {
-    upstreamBody: JSON.stringify({ detail: "slow down" }),
+    upstreamBody: JSON.stringify({ detail: "slow down upstream-secret-echo-marker" }),
     upstreamHeaders: { "Content-Type": "application/json", "Retry-After": "30" },
   })
   assert.equal(read.response.status, 429)
-  assert.match((await read.response.json() as { detail: string }).detail, /slow down/)
+  const readBody = await read.response.json() as { detail: string }
+  assert.equal(readBody.detail, "AI backend rate limit reached")
+  assert.doesNotMatch(readBody.detail, /upstream-secret-echo-marker/)
   assert.equal(read.response.headers.get("retry-after"), "30")
   // Non-numeric Retry-After is dropped, never copied verbatim.
   const garbage = await call("GET", "tasks", "EMPLOYEE", 429, {
@@ -687,4 +696,128 @@ test("validateProxyQuery unit: malformed encodings, control/bidi, raw non-ASCII 
     search: "?query=caf%C3%A9",
   })
   assert.deepEqual(validateProxyQuery("GET", "health", ""), { ok: true, search: "" })
+})
+
+test("route: definite upstream 4xx keeps status, body canonicalised never echoed", async () => {
+  // Buchiki/Astra residual: upstream 4xx bodies were forwarded
+  // verbatim, so an upstream detail echoing request data or
+  // internal diagnostics reached the browser. Status semantics
+  // clients rely on are preserved; only the body is replaced.
+  const marker = "upstream-secret-echo-marker"
+  const cases: Array<["GET" | "POST", string, string, number, string]> = [
+    ["GET", "tasks", "EMPLOYEE", 400, "AI backend rejected the request as invalid"],
+    ["GET", "tasks", "EMPLOYEE", 403, "AI backend refused this request"],
+    ["GET", "tasks", "EMPLOYEE", 404, "AI backend resource was not found"],
+    ["GET", "tasks", "EMPLOYEE", 409, "AI backend reported a conflict with the current state"],
+    ["GET", "tasks", "EMPLOYEE", 422, "AI backend could not validate the request"],
+    ["POST", "tasks", "MANAGER", 400, "AI backend rejected the request as invalid"],
+    ["POST", "tasks", "MANAGER", 403, "AI backend refused this request"],
+    ["POST", "tasks", "MANAGER", 404, "AI backend resource was not found"],
+    ["POST", "tasks", "MANAGER", 409, "AI backend reported a conflict with the current state"],
+    ["POST", "tasks", "MANAGER", 422, "AI backend could not validate the request"],
+    ["POST", "tasks", "MANAGER", 425, "AI backend was not ready to process the request"],
+    ["GET", "tasks", "EMPLOYEE", 418, "AI backend returned 418"],
+  ]
+  for (const [method, path, role, status, detail] of cases) {
+    const { response } = await call(method, path, role as never, status, {
+      upstreamBody: JSON.stringify({ detail: marker, extra: marker }),
+    })
+    assert.equal(response.status, status, `${method} ${status}`)
+    assert.deepEqual(await response.json(), { detail }, `${method} ${status}`)
+    assert.equal(response.headers.get("x-workbench-pre-forward"), null, `${method} ${status}`)
+    assert.equal(response.headers.get("retry-after"), null, `${method} ${status}`)
+  }
+  // Scalar / invalid / empty / nested-detail JSON 4xx bodies are
+  // replaced the same way, status preserved (not 502/504).
+  for (const [method, status, upstreamBody] of [
+    ["POST", 422, JSON.stringify(marker)],
+    ["GET", 404, "not json{"],
+    ["GET", 409, ""],
+    ["POST", 409, JSON.stringify({ detail: { nested: marker } })],
+  ] as const) {
+    const { response } = await call(method, "tasks", "MANAGER", status, { upstreamBody })
+    assert.equal(response.status, status, upstreamBody)
+    const text = await response.text()
+    assert.doesNotMatch(text, new RegExp(marker))
+    assert.equal(typeof (JSON.parse(text) as { detail: unknown }).detail, "string")
+  }
+  // Workbench-generated diagnostics are preserved exactly: session
+  // 401 pre-upstream and backend-absent 404 are not upstream bodies.
+  const anon = await call("GET", "tasks", null, 200)
+  assert.equal(anon.response.status, 401)
+  assert.deepEqual(await anon.response.json(), { detail: "Authentication required" })
+  const absent = await call("GET", "orchestrator/catalog", "OWNER", 200)
+  assert.equal(absent.response.status, 404)
+  assert.deepEqual(await absent.response.json(), {
+    detail: "This AI endpoint is not available on the deployed backend",
+  })
+})
+
+test("client classifier: outcomeUnknown distinguishes ambiguous mutation from definite/read", async () => {
+  // Method-blindness residual: AiApiError carried only status, so a
+  // status-only classifier could not tell a read 504/0 (safe to
+  // retry) from an ambiguous mutation 504/0 (never blind-retry),
+  // nor definite mutation 409/425 from ambiguous ones.
+  const originalFetch = globalThis.fetch
+  const stub = (status: number, body: string, headers: Record<string, string> = {}) => {
+    globalThis.fetch = (async () =>
+      new Response(body, { status, headers: { "Content-Type": "application/json", ...headers } })) as never
+  }
+  const capture = async (run: () => Promise<unknown>): Promise<AiApiError> => {
+    try { await run() } catch (error) {
+      assert.ok(error instanceof AiApiError, String(error))
+      return error
+    }
+    throw new Error("expected AiApiError")
+  }
+  try {
+    // Ambiguous mutation: 5xx/408/429 -> 504 outcome-unknown, flagged.
+    for (const status of [500, 408, 429]) {
+      stub(status, JSON.stringify({ detail: "safe to retry" }))
+      const error = await capture(() => aiClient.createTask({ title: "t" } as never))
+      assert.equal(error.status, 504, String(status))
+      assert.equal(error.outcomeUnknown, true, String(status))
+      assert.doesNotMatch(error.message, /safe to retry/)
+    }
+    // Definite mutation 4xx keep status and are NOT outcome-unknown.
+    for (const status of [400, 403, 404, 409, 422, 425]) {
+      stub(status, JSON.stringify({ detail: `canonical ${status}` }))
+      const error = await capture(() => aiClient.createTask({ title: "t" } as never))
+      assert.equal(error.status, status, String(status))
+      assert.equal(error.outcomeUnknown, false, String(status))
+    }
+    // Marked pre-forward mutation 503 keeps diagnostic, not unknown.
+    stub(503, JSON.stringify({ detail: "config diagnostic" }), { "X-Workbench-Pre-Forward": "backend-config" })
+    const preForward = await capture(() => aiClient.createTask({ title: "t" } as never))
+    assert.equal(preForward.status, 503)
+    assert.equal(preForward.outcomeUnknown, false)
+    assert.match(preForward.message, /config diagnostic/)
+    // Reads sharing ambiguous statuses are never outcome-unknown:
+    // read 408/429 keep status (+Retry-After text), read 500 keeps 500.
+    stub(408, JSON.stringify({ detail: "AI backend request timed out" }))
+    const read408 = await capture(() => aiClient.getTasks())
+    assert.equal(read408.status, 408); assert.equal(read408.outcomeUnknown, false)
+    stub(429, JSON.stringify({ detail: "AI backend rate limit reached" }), { "Retry-After": "30" })
+    const read429 = await capture(() => aiClient.getTasks())
+    assert.equal(read429.status, 429); assert.equal(read429.outcomeUnknown, false)
+    assert.match(read429.message, /retry after 30s/)
+    stub(500, JSON.stringify({ detail: "server detail" }))
+    const read500 = await capture(() => aiClient.getTasks())
+    assert.equal(read500.status, 500); assert.equal(read500.outcomeUnknown, false)
+    // Network failure: mutation status 0 flagged, read status 0 not.
+    globalThis.fetch = (async () => { throw new TypeError("network down") }) as never
+    const mutationNet = await capture(() => aiClient.createTask({ title: "t" } as never))
+    assert.equal(mutationNet.status, 0); assert.equal(mutationNet.outcomeUnknown, true)
+    const readNet = await capture(() => aiClient.getTasks())
+    assert.equal(readNet.status, 0); assert.equal(readNet.outcomeUnknown, false)
+    // Scalar 2xx: mutation flagged, read not.
+    stub(201, JSON.stringify("ok"))
+    const scalarMutation = await capture(() => aiClient.createTask({ title: "t" } as never))
+    assert.equal(scalarMutation.status, 504); assert.equal(scalarMutation.outcomeUnknown, true)
+    stub(200, JSON.stringify("ok"))
+    const scalarRead = await capture(() => aiClient.getTasks())
+    assert.equal(scalarRead.status, 502); assert.equal(scalarRead.outcomeUnknown, false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
