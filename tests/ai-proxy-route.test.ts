@@ -423,3 +423,25 @@ test("route: persisted-then-408 mutation -> 504 outcome-unknown; read 408 passes
   })
   assert.equal(early.response.status, 425)
 })
+
+test("route: scalar JSON 2xx mutation -> 504 outcome-unknown, read -> 502", async () => {
+  for (const upstreamBody of ['"ok"', "42", "true"]) {
+    const mutation = await call("POST", "tasks", "OWNER", 201, { upstreamBody })
+    assert.equal(mutation.response.status, 504, upstreamBody)
+    assert.match((await mutation.response.json() as { detail: string }).detail, /outcome is unknown/)
+    const read = await call("GET", "tasks", "EMPLOYEE", 200, { upstreamBody })
+    assert.equal(read.response.status, 502, upstreamBody)
+  }
+  // Array 2xx still passes through.
+  const ok = await call("GET", "tasks", "EMPLOYEE", 200, { upstreamBody: JSON.stringify([{ id: 1 }]) })
+  assert.equal(ok.response.status, 200)
+})
+
+test("route: upstream 304 pinned — mutation 504 outcome-unknown, read 502, never success", async () => {
+  const mutation = await call("POST", "tasks", "OWNER", 304)
+  assert.equal(mutation.response.status, 504)
+  assert.match((await mutation.response.json() as { detail: string }).detail, /outcome is unknown/)
+  assert.equal(mutation.response.headers.get("location"), null)
+  const read = await call("GET", "tasks", "EMPLOYEE", 304)
+  assert.equal(read.response.status, 502)
+})

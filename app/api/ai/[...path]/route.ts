@@ -170,6 +170,21 @@ async function handle(
         { status: 504, headers: noStore },
       )
     }
+    if (response.status === 304) {
+      // 304 pinned (GPT 8276803082): the proxy never sends
+      // conditional headers upstream, so 304 is a contract
+      // violation, never a cached success — mutation outcome
+      // unknown, read unavailable. No Location/Set-Cookie copied.
+      return isMutationMethod(request.method)
+        ? NextResponse.json(
+            { detail: "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly" },
+            { status: 504, headers: noStore },
+          )
+        : NextResponse.json(
+            { detail: "AI Workforce backend is unavailable" },
+            { status: 502, headers: noStore },
+          )
+    }
     if (response.status >= 300 && response.status < 400) {
       // Redirects are never followed or copied (no Location/Set-Cookie);
       // a redirected mutation is an unknown outcome.
@@ -196,12 +211,14 @@ async function handle(
           )
     }
     if (response.status >= 200 && response.status < 300) {
-      // Invalid/empty/null JSON on a 2xx is not a typed success
+      // Invalid/empty/null/scalar JSON on a 2xx is not a typed
+      // success (object/array only; a bare string/number/boolean
+      // must never pass as a typed payload)
       // (204/205 handled above): mutation -> outcome-unknown (may be
       // persisted), read -> unavailable.
       let parsed: unknown
       try { parsed = JSON.parse(payload) } catch { parsed = null }
-      if (parsed === null) {
+      if (parsed === null || typeof parsed !== "object") {
         return isMutationMethod(request.method)
           ? NextResponse.json(
               { detail: "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly" },

@@ -124,7 +124,7 @@ test("failure classification never labels auth/config/contract as downtime", () 
   assert.equal(classifyBackendFailure(502, "AI Workforce backend is unavailable").kind, "unreachable")
   assert.equal(classifyBackendFailure(503, "AI Workforce backend is unavailable").kind, "unreachable")
   assert.equal(classifyBackendFailure(500).kind, "server")
-  assert.match(classifyBackendFailure(502, "authentication failed").message, /not downtime/)
+  assert.match(classifyBackendFailure(502, "AI backend authentication failed; check GRITGRID_AI_API_TOKEN").message, /not downtime/)
 })
 
 import { readFileSync } from "node:fs"
@@ -721,4 +721,40 @@ test("browser client: mutation upstream 408 outcome-unknown; pre-forward 408 and
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test("classify: substring spoofing does not mask status classification", () => {
+  // Phrase merely contained in an upstream/user detail: no spoof.
+  assert.equal(classifyBackendFailure(401, "note: outcome unknown, retry").kind, "session")
+  assert.equal(classifyBackendFailure(403, "outcome is unknown").kind, "forbidden")
+  assert.equal(
+    classifyBackendFailure(503, "user mentioned GRITGRID_AI_API_TOKEN not configured").kind,
+    "unreachable",
+  )
+  assert.equal(classifyBackendFailure(502, "authentication failed").kind, "unreachable")
+  assert.equal(classifyBackendFailure(500, "request timed out").kind, "server")
+  // Canonical prefixes still classify as before.
+  assert.equal(
+    classifyBackendFailure(504, "AI Workforce backend timed out; the outcome is unknown — check").kind,
+    "outcome-unknown",
+  )
+})
+
+test("production URL guard: arbitrary port rejected, default port only", () => {
+  for (const bad of [
+    "https://gritgrid-ai.onrender.com:8443",
+    "https://gritgrid-ai.onrender.com:22",
+    "https://backend.example.com:8080",
+    "https://[2606:4700::1]:8443",
+  ]) assert.equal(backendBaseUrlAllowedForEnv(bad, "production"), false, bad)
+  assert.equal(backendBaseUrlAllowedForEnv("https://gritgrid-ai.onrender.com", "production"), true)
+  assert.equal(backendBaseUrlAllowedForEnv("https://gritgrid-ai.onrender.com:443", "production"), true)
+  // Local development explicit ports remain allowed.
+  assert.equal(backendBaseUrlAllowedForEnv("http://127.0.0.1:8000", "development"), true)
+})
+
+test("browser client: scalar JSON 2xx and 304 are never typed success", () => {
+  const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
+  assert.match(client, /typeof payload !== "object"/)
+  assert.match(client, /response\.status === 304/)
 })

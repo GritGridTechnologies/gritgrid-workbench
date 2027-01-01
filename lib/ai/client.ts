@@ -99,6 +99,18 @@ async function request<T>(
       signal: controller.signal,
     })
     const mutation = (init.method ?? "GET").toUpperCase() !== "GET"
+    if (response.status === 304) {
+      // 304 pinned (GPT 8276803082): this client never sends
+      // conditional headers (cache: no-store), so a 304 is a
+      // contract violation, never a success — mutation outcome
+      // unknown, read unavailable.
+      throw new AiApiError(
+        mutation
+          ? "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly"
+          : "AI Workforce backend is unavailable",
+        mutation ? 504 : 502,
+      )
+    }
     if (response.status === 204 || response.status === 205) {
       // Definitive no-content success: never parse a body, never throw,
       // and never hand callers a typed null. Callers refresh state.
@@ -124,8 +136,10 @@ async function request<T>(
               : `AI backend returned ${response.status}`
       throw new AiApiError(detail, response.status)
     }
-    if (payload === null) {
-      // Invalid/empty/null JSON on a 2xx is not a typed success: a
+    if (payload === null || typeof payload !== "object") {
+      // Invalid/empty/null/scalar JSON on a 2xx is not a typed
+      // success (every endpoint returns an object or array; a bare
+      // string/number/boolean must never be cast to T): a
       // mutation may already be persisted, so it is outcome-unknown;
       // a read is simply unavailable. (204/205 handled above.)
       throw new AiApiError(

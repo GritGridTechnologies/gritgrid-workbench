@@ -162,8 +162,18 @@ export interface BackendFailure {
  * `status` is the HTTP status seen by the browser (0 = network/timeout).
  */
 export function classifyBackendFailure(status: number, detail?: string): BackendFailure {
-  const text = (detail ?? "").toLowerCase()
-  if (text.includes("outcome is unknown") || text.includes("outcome unknown")) {
+  const text = (detail ?? "").trim().toLowerCase()
+  // Anti-spoof (GPT 8276803082): only our canonical outcome-unknown
+  // detail prefixes classify as outcome-unknown. An upstream/user
+  // detail merely containing the phrase (e.g. a 401 note) must not
+  // mask session/forbidden/config classification. Exact-prefix copy
+  // by a hostile upstream remains a bounded residual: it can only
+  // make the UI more cautious (check-before-retry), never invite a
+  // duplicate retry.
+  if (
+    text.startsWith("ai workforce backend outcome is unknown")
+    || text.startsWith("ai workforce backend timed out; the outcome is unknown")
+  ) {
     // Outcome-unknown wins first (Astra 8275897925): a post-forward
     // ambiguous mutation failure must never be reclassified as session,
     // forbidden, backend-auth, config, timeout or unreachable, whatever
@@ -180,7 +190,7 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
   if (status === 403) {
     return { kind: "forbidden", message: "You are not authorized for this action." }
   }
-  if (status === 502 && text.includes("authentication failed")) {
+  if (status === 502 && text.startsWith("ai backend authentication failed")) {
     if (text.includes("gritgrid_ai_approver_token") || text.includes("api_principal_tokens")) {
       return {
         kind: "backend-auth",
@@ -195,10 +205,12 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
     }
   }
   if (status === 503 && (
-    text.includes("not configured") || text.includes("configuration")
-    || text.includes("gritgrid_ai_api_url") || text.includes("gritgrid_ai_api_token")
-    || text.includes("gritgrid_ai_approver_token")
-    || text.includes("api_principal_tokens") || text.includes("api_auth_token")
+    // Canonical config-detail prefixes only (anti-spoof): a detail
+    // merely mentioning an env name mid-sentence does not classify
+    // as configuration.
+    text.startsWith("gritgrid_ai_")
+    || text.startsWith("api principal token configuration")
+    || text.startsWith("api authentication is not configured")
   )) {
     // Ported from PR #11: a 503 "configuration" detail can come from two
     // different servers and must not be conflated (2026-12-22 production
@@ -238,8 +250,8 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
       }
     }
     if (
-      text.includes("principal token configuration") ||
-      text.includes("api authentication is not configured")
+      text.startsWith("api principal token configuration") ||
+      text.startsWith("api authentication is not configured")
     ) {
       return {
         kind: "backend-config",
@@ -253,7 +265,7 @@ export function classifyBackendFailure(status: number, detail?: string): Backend
         "A server configuration problem is blocking the backend connection. Check the Workbench GRITGRID_AI_API_URL/token settings and the backend authentication configuration.",
     }
   }
-  if (status === 504 || text.includes("timed out")) {
+  if (status === 504) { // status only: a "timed out" substring must not spoof timeout
     return { kind: "timeout", message: "The backend did not respond in time. It may be starting up or overloaded." }
   }
   if (status === 404) {
@@ -528,7 +540,12 @@ export function backendBaseUrlAllowedForEnv(
   if (nodeEnv !== "production") return true
   try {
     const url = new URL(normalized)
+    // Default port only in production (GPT 8276803082): an arbitrary
+    // port (https://host:8443, :22, ...) is not the public backend
+    // origin. URL normalises an explicit :443 away, so port must be
+    // empty. Local development keeps explicit ports.
     return url.protocol === "https:" && !isPrivateBackendHostname(url.hostname)
+      && url.port === ""
       && (url.pathname === "/" || url.pathname === "")
   } catch {
     return false
