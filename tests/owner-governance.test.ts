@@ -104,8 +104,8 @@ test("cap: second live promotion initiation and execution past cap fail closed",
     const second = await initiate("USR-owner1", "USR-b", "promote")
     assert.equal(second.row.initiated, false)
     await db.query("UPDATE workbench_owner_change_requests SET not_before=NOW()-interval '1 minute' WHERE id=$1", [first.reqId])
-    assert.equal((await db.query(OWNER_PROMOTION_SQL,
-      ["USR-owner1", "USR-a", first.reqId, id("AUD")])).rows[0].promoted, true)
+    assert.equal(((await db.query(OWNER_PROMOTION_SQL,
+      ["USR-owner1", "USR-a", first.reqId, id("AUD")])).rows[0] as any).promoted, true)
     // Promoted owner is equal but cap binds both symmetrically.
     for (const actor of ["USR-owner1", "USR-a"]) {
       const attempt = await initiate(actor, "USR-b", "promote")
@@ -158,12 +158,10 @@ test("self-demotion requires other owner countersign; veto/reject during cooling
     const selfReq = await initiate("USR-mgr", "USR-mgr", "demote")
     assert.equal(selfReq.row.initiated, true)
     await cool(selfReq.reqId)
-    assert.equal((await db.query(OWNER_DEMOTION_SQL,
-      ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).rows[0].demoted, false)
-    assert.equal((await db.query(OWNER_CHANGE_COUNTERSIGN_SQL,
-      [selfReq.reqId, id("AUD"), "USR-owner1"])).rows[0].countersigned, true)
-    assert.equal((await db.query(OWNER_DEMOTION_SQL,
-      ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).rows[0].demoted, true)
+    assert.equal(((await db.query(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).rows[0] as any).demoted, false)
+    assert.equal(((await db.query(OWNER_CHANGE_COUNTERSIGN_SQL,
+      [selfReq.reqId, id("AUD"), "USR-owner1"])).rows[0] as any).countersigned, true)
+    assert.equal(((await db.query(OWNER_DEMOTION_SQL, ["USR-mgr", "USR-mgr", selfReq.reqId, id("AUD")])).rows[0] as any).demoted, true)
     assert.equal((await state("USR-mgr")).role, "MANAGER")
     // After demotion a fresh promotion may be initiated by the
     // remaining owner (cap has room again).
@@ -203,7 +201,8 @@ test("P3: login-OTP and forgot-reset mints bind snapshot password_hash", async (
 })
 
 test("stub P3: nested sparse/extra-prop arrays and Date extra props rejected", async () => {
-  const { neon } = await import("./e2e/stubs/neon-serverless.mjs") as any
+  const specifier = "./e2e/stubs/neon-serverless.mjs"
+  const { neon } = await import(specifier) as any
   const sql = neon("postgres://unused")
   const sparse: any[] = []; sparse[1] = "a"
   await assert.rejects(sql.query("SELECT $1", [[sparse]]), /sparse|extra/)
