@@ -3,14 +3,15 @@
  *
  * These mirror the server rules in lib/auth-flow.ts / lib/auth-server.ts
  * (24-hour cooling-off, 7-day request expiry, demotion countersign by the
- * owner who did not initiate, execution by the initiator only) so the page
+ * owner who did not initiate, execution by either Active owner) so the page
  * can label requests and enable buttons truthfully. They are advisory
  * only: the server re-verifies actor, step-up password, eligibility,
  * cooling-off and expiry on every POST, and its refusal is final. The
  * GET /api/auth/pending returns the signed-in owner's own id as
- * actorId, so initiator-only / other-owner controls can be hidden
- * when it is present; when absent the helpers stay advisory and
- * the server refusal is final.
+ * actorId, so other-owner countersign controls can be hidden when
+ * it is present; execution is either-owner, so canExecute does not
+ * hide by initiator. When actorId is absent the helpers stay
+ * advisory and the server refusal is final.
  */
 
 export type GovernanceRequest = {
@@ -124,19 +125,17 @@ export function executeActionFor(
 
 /** Execution needs the right status (promotion: pending; demotion:
  *  countersigned), the cooling-off elapsed and the request unexpired.
- *  The server additionally requires the executor to be the initiator;
- *  hidden here when actorId is known. */
+ *  Either Active owner may execute (equal-owner parity); the server
+ *  re-verifies owner status and step-up password. */
 export function canExecute(
   request: GovernanceRequest,
   now: number,
-  actorId?: string | null,
+  _actorId?: string | null,
 ): boolean {
   return (
     executeActionFor(request) !== null &&
     !isCoolingOff(request, now) &&
-    !isExpired(request, now) &&
-    // Only the initiating owner may execute.
-    (!actorId || request.initiator_id === actorId)
+    !isExpired(request, now)
   )
 }
 
@@ -171,7 +170,7 @@ export function requestPhaseLabel(request: GovernanceRequest, now: number): stri
       `It expires ${formatDateTime(request.expires_at)}; any owner may reject it before execution.`
     )
   return (
-    `Cooling-off complete. The owner who initiated this request may execute it ` +
+    `Cooling-off complete. Either owner may execute this request ` +
     `before it expires at ${formatDateTime(request.expires_at)}; it has not taken ` +
     "effect yet, and any owner may still reject it before execution."
   )
@@ -209,21 +208,21 @@ export function governanceNotice(
       return (
         `Promotion initiated for ${targetLabel}. They do not have owner access yet: ` +
         `after the 24-hour cooling-off (earliest ${formatDateTime(payload?.notBefore)}) ` +
-        `the initiating owner must execute it before ${formatDateTime(payload?.expiresAt)}, ` +
+        `either owner must execute it before ${formatDateTime(payload?.expiresAt)}, ` +
         `and any owner may reject it in the meantime.${mail}`
       )
     case "demote-owner":
       return (
         `Demotion initiated for ${targetLabel}. They are still an owner: the other ` +
         `owner must countersign, the 24-hour cooling-off must elapse (earliest ` +
-        `${formatDateTime(payload?.notBefore)}), and the initiating owner must then ` +
+        `${formatDateTime(payload?.notBefore)}), and either owner must then ` +
         `execute it before ${formatDateTime(payload?.expiresAt)}. Any owner may ` +
         `reject it before execution.${mail}`
       )
     case "countersign-owner-change":
       return (
         `Demotion countersigned for ${targetLabel}. It has not taken effect yet: ` +
-        `it can only be executed by the initiating owner after the cooling-off ` +
+        `either owner may execute it after the cooling-off ` +
         `period, and any owner may still reject it before execution.${mail}`
       )
     case "reject-owner-change":

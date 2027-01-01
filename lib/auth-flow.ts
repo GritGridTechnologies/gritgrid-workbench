@@ -41,46 +41,15 @@ function b64url(buf: Buffer): string {
   return buf.toString("base64url")
 }
 
-/** Signed approval token: payload.signature, HMAC-SHA256. Single-use is enforced in DB. */
-export function signApprovalToken(
-  payload: { userId: string; action: "approve" | "reject"; nonce: string; exp: number },
-  secret: string,
-): string {
-  const body = b64url(Buffer.from(JSON.stringify(payload), "utf8"))
-  const sig = b64url(createHmac("sha256", secret).update(body).digest())
-  return `${body}.${sig}`
-}
-
-export function verifyApprovalToken(
-  token: string,
-  secret: string,
-  nowMs: number = Date.now(),
-): { userId: string; action: "approve" | "reject"; nonce: string; exp: number } | null {
-  const [body, sig, extra] = token.split(".")
-  if (!body || !sig || extra !== undefined || !secret) return null
-  const expected = createHmac("sha256", secret).update(body).digest()
-  let given: Buffer
-  try {
-    given = Buffer.from(sig, "base64url")
-  } catch {
-    return null
-  }
-  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null
-  try {
-    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"))
-    if (
-      typeof payload.userId !== "string" ||
-      (payload.action !== "approve" && payload.action !== "reject") ||
-      typeof payload.nonce !== "string" ||
-      typeof payload.exp !== "number" ||
-      payload.exp <= nowMs
-    )
-      return null
-    return payload
-  } catch {
-    return null
-  }
-}
+/**
+ * Bearer approval-link tokens are RETIRED (#77 successor): approval
+ * authority is an authenticated Active OWNER session + step-up
+ * password in the pending queue, identical for both owners, and
+ * notification goes to every Active OWNER row -- never a singular
+ * env mailbox. No token mint/verify helper remains in app code;
+ * legacy approval-token rows are invalidated by DECISION_APPLY_SQL
+ * and by owner promotion/demotion rotation.
+ */
 
 export const OTP_TTL_MS = 10 * 60 * 1000
 export const OTP_MAX_ATTEMPTS = 5
@@ -375,7 +344,9 @@ export const OWNER_GOVERNANCE_LOCK_SQL =
 
 /**
  * Initiate a promote/demote request. Params:
- * $1 requestId, $2 auditId, $3 actorId, $4 targetId, $5 kind.
+ * $1 requestId, $2 auditId, $3 actorId, $4 targetId, $5 kind,
+ * $6 denialAuditId (denial audited when actor is an owner and the
+ * target exists; non-owner attempts write no audit row).
  * Second statement after OWNER_GOVERNANCE_LOCK_SQL in the same
  * transaction (see its doc): actor/target/cap eligibility, request
  * insert (not_before = NOW()+24h cooling-off, expires +7d) and
@@ -427,6 +398,17 @@ audit AS (
          t.from_role, CASE WHEN $5 = 'promote' THEN 'OWNER' ELSE 'MANAGER' END,
          t.from_status, 'Active'
   FROM ins, target t RETURNING id
+),
+denial_audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $6, NULL, $3, t.id,
+         CASE WHEN $5 = 'promote' THEN 'promote-initiate-denied'
+              ELSE 'demote-initiate-denied' END,
+         t.from_role, CASE WHEN $5 = 'promote' THEN 'OWNER' ELSE 'MANAGER' END,
+         t.from_status, 'Active'
+  FROM actor a, target t
+  WHERE NOT EXISTS (SELECT 1 FROM ins) RETURNING id
 )
 SELECT
   EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
@@ -439,7 +421,8 @@ SELECT
 FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
 
 /**
- * Countersign a demotion. Params: $1 requestId, $2 auditId, $3 actorId.
+ * Countersign a demotion. Params: $1 requestId, $2 auditId,
+ * $3 actorId, $4 denialAuditId.
  * Second statement after OWNER_GOVERNANCE_LOCK_SQL in the same
  * transaction (see its doc).
  * Only the owner who did not initiate may countersign (for
@@ -459,6 +442,9 @@ req AS (
     AND r.initiator_id <> a.id AND r.expires_at > NOW()
   FOR UPDATE OF r
 ),
+req_any AS (
+  SELECT target_id FROM workbench_owner_change_requests WHERE id = $1
+),
 upd AS (
   UPDATE workbench_owner_change_requests r
   SET status = 'countersigned', countersigner_id = $3
@@ -469,6 +455,14 @@ audit AS (
     (id, request_id, actor_id, target_id, action, from_role, to_role)
   SELECT $2, upd.id, $3, upd.target_id, 'demote-countersigned', 'OWNER', 'MANAGER'
   FROM upd RETURNING id
+),
+denial_audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role)
+  SELECT $4, $1, $3, req_any.target_id, 'demote-countersign-denied',
+         'OWNER', 'MANAGER'
+  FROM actor a, req_any
+  WHERE NOT EXISTS (SELECT 1 FROM upd) RETURNING id
 )
 SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
        EXISTS (SELECT 1 FROM upd) AS countersigned,
@@ -476,7 +470,7 @@ SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
 
 /**
  * Reject/cancel a live request. Params: $1 requestId, $2 auditId,
- * $3 actorId. Second statement after OWNER_GOVERNANCE_LOCK_SQL in
+ * $3 actorId, $4 denialAuditId. Second statement after OWNER_GOVERNANCE_LOCK_SQL in
  * the same transaction (see its doc). Any Active OWNER may reject
  * (initiator cancels, the other owner vetoes during cooling-off) -- symmetric by design.
  */
@@ -491,6 +485,9 @@ req AS (
   WHERE r.id = $1 AND r.status IN ('pending', 'countersigned')
   FOR UPDATE OF r
 ),
+req_any AS (
+  SELECT target_id FROM workbench_owner_change_requests WHERE id = $1
+),
 upd AS (
   UPDATE workbench_owner_change_requests r SET status = 'rejected'
   FROM req WHERE r.id = req.id RETURNING r.id, r.target_id, r.kind
@@ -498,6 +495,12 @@ upd AS (
 audit AS (
   INSERT INTO workbench_owner_audit (id, request_id, actor_id, target_id, action)
   SELECT $2, upd.id, $3, upd.target_id, 'request-rejected' FROM upd RETURNING id
+),
+denial_audit AS (
+  INSERT INTO workbench_owner_audit (id, request_id, actor_id, target_id, action)
+  SELECT $4, $1, $3, req_any.target_id, 'request-reject-denied'
+  FROM actor a, req_any
+  WHERE NOT EXISTS (SELECT 1 FROM upd) RETURNING id
 )
 SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
        EXISTS (SELECT 1 FROM upd) AS rejected,
@@ -506,7 +509,9 @@ SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
 
 /**
  * Execute a cooled-off promotion. Params:
- * $1 actorId (must be initiator), $2 targetId, $3 requestId, $4 auditId.
+ * $1 actorId (either Active OWNER; executor need not be the
+ * initiator -- equal-owner execution parity), $2 targetId,
+ * $3 requestId, $4 auditId, $5 denialAuditId.
  * Cap, eligibility, cooling-off and expiry are re-checked in this
  * statement, executed second after OWNER_GOVERNANCE_LOCK_SQL in
  * the same transaction (see its doc), atomically with the role
@@ -527,7 +532,7 @@ target AS (
 req AS (
   SELECT r.id FROM workbench_owner_change_requests r
   WHERE r.id = $3 AND r.kind = 'promote' AND r.status = 'pending'
-    AND r.initiator_id = $1 AND r.target_id = $2
+    AND r.target_id = $2
     AND r.not_before <= NOW() AND r.expires_at > NOW()
   FOR UPDATE OF r
 ),
@@ -552,6 +557,14 @@ audit AS (
     (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
   SELECT $4, $3, $1, t.id, 'promote-executed', t.from_role, 'OWNER', t.from_status, 'Active'
   FROM promoted, target t RETURNING id
+),
+denial_audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $5, $3, $1, t.id, 'promote-execute-denied',
+         t.from_role, 'OWNER', t.from_status, 'Active'
+  FROM actor a, target t
+  WHERE NOT EXISTS (SELECT 1 FROM promoted) RETURNING id
 ),
 revoked_sessions AS (
   DELETE FROM workbench_sessions
@@ -588,7 +601,8 @@ FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
 
 /**
  * Execute a countersigned, cooled-off demotion to MANAGER. Params:
- * $1 actorId (initiator), $2 targetId, $3 requestId, $4 auditId.
+ * $1 actorId (either Active OWNER), $2 targetId, $3 requestId,
+ * $4 auditId, $5 denialAuditId.
  * Second statement after OWNER_GOVERNANCE_LOCK_SQL in the same
  * transaction (see its doc). Never demotes the last owner;
  * rotation + audit are atomic.
@@ -607,8 +621,9 @@ target AS (
 req AS (
   SELECT r.id FROM workbench_owner_change_requests r
   WHERE r.id = $3 AND r.kind = 'demote' AND r.status = 'countersigned'
-    AND r.initiator_id = $1 AND r.target_id = $2
-    AND r.countersigner_id IS NOT NULL AND r.countersigner_id <> $1
+    AND r.target_id = $2
+    AND r.countersigner_id IS NOT NULL
+    AND r.countersigner_id <> r.initiator_id
     AND r.not_before <= NOW() AND r.expires_at > NOW()
   FOR UPDATE OF r
 ),
@@ -631,6 +646,14 @@ audit AS (
     (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
   SELECT $4, $3, $1, t.id, 'demote-executed', 'OWNER', 'MANAGER', t.from_status, 'Active'
   FROM demoted, target t RETURNING id
+),
+denial_audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $5, $3, $1, t.id, 'demote-execute-denied',
+         'OWNER', 'MANAGER', t.from_status, 'Active'
+  FROM actor a, target t
+  WHERE NOT EXISTS (SELECT 1 FROM demoted) RETURNING id
 ),
 revoked_sessions AS (
   DELETE FROM workbench_sessions
@@ -662,7 +685,10 @@ SELECT
   (SELECT COUNT(*)::int FROM invalidated_resets) AS invalidated_resets
 FROM (SELECT 1) AS one LEFT JOIN target t ON TRUE`
 
-/** OWNER-only bounded audit read. Params: $1 actorId, $2 limit. */
+/** OWNER-only audit read with keyset cursor (no silent LIMIT
+ * truncation: caller fetches limit+1 and returns nextCursor).
+ * Params: $1 actorId, $2 limit, $3 cursorCreatedAt (nullable),
+ * $4 cursorId (nullable). */
 export const OWNER_AUDIT_QUERY_SQL = `
 SELECT a.id, a.request_id, a.actor_id, a.target_id, a.action,
        a.from_role, a.to_role, a.from_status, a.to_status, a.created_at
@@ -670,8 +696,29 @@ FROM workbench_owner_audit a
 WHERE EXISTS (SELECT 1 FROM workbench_users u
   WHERE u.id = $1 AND u.role = 'OWNER' AND u.status = 'Active'
     AND u.must_change_password = FALSE)
+  AND ($3::timestamptz IS NULL
+       OR (a.created_at, a.id) < ($3::timestamptz, $4::text))
 ORDER BY a.created_at DESC, a.id DESC
 LIMIT $2`
+
+/** Durable notification outbox (migration 0005). Non-secret mail
+ * only (owner-change, approval-request, acceptance, rejection):
+ * OTP/reset/secret mail is never queued at rest. The row is written
+ * before the send attempt and marked sent/failed after, so a crash
+ * or provider failure leaves a durable, retryable record instead of
+ * a lost notification. No retry worker exists yet -- rows left
+ * pending/failed are the explicit owed-retry surface, never claimed
+ * delivered. Params: id,kind,recipient,subject,body. */
+export const NOTIFICATION_OUTBOX_INSERT_SQL = `
+INSERT INTO workbench_notification_outbox (id, kind, recipient, subject, body)
+VALUES ($1, $2, $3, $4, $5) RETURNING id`
+/** Params: id,status ('sent'|'failed'),reason (nullable). */
+export const NOTIFICATION_OUTBOX_MARK_SQL = `
+UPDATE workbench_notification_outbox
+SET status = $2, attempts = attempts + 1, last_reason = $3,
+    sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END,
+    updated_at = NOW()
+WHERE id = $1 RETURNING id`
 
 export type OwnerChangeInitiateRow = {
   actor_is_owner: boolean
@@ -739,8 +786,12 @@ consumed_otps AS (
   RETURNING id
 ),
 invalidated_resets AS (
+  -- GPT P2 (#76): exclude the claimed row $5 -- claimed already
+  -- updates it, and PostgreSQL does not support two data-modifying
+  -- CTEs targeting the same row in one statement.
   UPDATE workbench_password_resets SET used_at = NOW()
   WHERE user_id IN (SELECT id FROM updated) AND used_at IS NULL
+    AND id <> $5
   RETURNING id
 )
 SELECT id FROM updated`
@@ -795,17 +846,18 @@ export function ownerPromotionOutcome(
  *   minting after a promotion commits matches no guard row, mints
  *   nothing and invalidates nothing (promotion-first aborts);
  *   mint-first artefacts are revoked by the promotion statement.
- * - Q1d: the approve/reject approval-token pair mints in one
- *   statement only while the account is still Pending, both rows or
- *   neither; a Pending -> OWNER promotion first means no 7-day
- *   approval token is created for an already-decided account, and a
- *   partial pair can never be left live by a mid-loop failure.
+ * - Q1d: bearer approval tokens are retired (#77); no approval
+ *   token is minted at all, so no partial pair or 7-day bearer
+ *   authority can exist. Legacy rows are invalidated on decision
+ *   and on owner rotation.
  * - Q1e: a stale flow cannot clobber fresh post-promotion artefacts,
  *   because its invalidation is gated on the same stale snapshot.
  * - Q1f: password-reset token claim, guarded completion and
  *   cleanup (sessions/OTPs/resets) are one statement, so a stale
  *   completion deletes nothing and consumes no token; there is no
- *   separate claim and no unconditional by-user_id cleanup.
+ *   separate claim and no unconditional by-user_id cleanup; the
+ *   claimed row is excluded from cleanup (GPT P2, #76) so no row
+ *   is modified by two data-modifying CTEs in one statement.
  * Q2 Option C (equal owners) is implemented by the governance
  * statements above; GPT ratification G-Q2-1..9 still owed.
  */
@@ -880,35 +932,45 @@ INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires
 SELECT $1, guard.id, $3, 'FORCED_FIRST_LOGIN', $4 FROM guard
 RETURNING id`
 
-/** Params: approveNonce,rejectNonce,userId,expiresAt. Q1d: the
- *  approve/reject pair mints in ONE statement, Pending-only under
- *  FOR SHARE, both rows or neither (distinct nonces required), so
- *  no partial pair can survive a failure between two mints. */
-export const APPROVAL_TOKEN_PAIR_MINT_SQL = `
-INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at)
-SELECT v.nonce, u.id, v.action, $4
-FROM workbench_users u
-CROSS JOIN (VALUES ($1::text, 'approve'), ($2::text, 'reject'))
-  AS v(nonce, action)
-WHERE u.id = $3 AND u.status = 'Pending' AND $1 <> $2
-FOR SHARE OF u
-RETURNING nonce, action`
-
-/** Params: userId,newStatus. Decision + approval-token invalidation
- *  in one statement gated on the Pending transition (Q1e). A Pending
- *  OWNER row can be rejected but never approved into an Active
- *  owner here: owner activation is governance/bootstrap only, so
- *  the queue cannot bypass cap-2, cooling-off or countersign. */
+/** Params: userId,newStatus,actorId,auditId. Decision + legacy
+ * approval-token invalidation + actor-named append-only audit in
+ * one statement gated on the Pending transition and on the actor
+ * being an Active OWNER (either owner, identical authority; step-up
+ * password is verified by the caller immediately before). A denied
+ * decision by an owner (already decided, Pending OWNER approve) is
+ * audited as signup-decision-denied in the same statement; a
+ * non-owner actor decides and audits nothing. A Pending OWNER row
+ * can be rejected but never approved into an Active owner here:
+ * owner activation is governance/bootstrap only, so the queue
+ * cannot bypass cap-2, cooling-off or countersign. */
 export const DECISION_APPLY_SQL = `
-WITH decided AS (
+WITH actor AS (
+  SELECT id FROM workbench_users
+  WHERE id = $3 AND role = 'OWNER' AND status = 'Active'
+    AND must_change_password = FALSE
+),
+decided AS (
   UPDATE workbench_users SET status = $2, updated_at = NOW()
   WHERE id = $1 AND status = 'Pending'
     AND (role <> 'OWNER' OR $2 <> 'Active')
-  RETURNING id, email, name
+    AND EXISTS (SELECT 1 FROM actor)
+  RETURNING id, email, name, role
 ),
 invalidated AS (
   UPDATE workbench_approval_tokens SET used_at = NOW()
   WHERE user_id IN (SELECT id FROM decided) AND used_at IS NULL
   RETURNING nonce
+),
+audit AS (
+  INSERT INTO workbench_owner_audit
+    (id, request_id, actor_id, target_id, action, from_role, to_role, from_status, to_status)
+  SELECT $4, NULL, $3, $1,
+         CASE WHEN EXISTS (SELECT 1 FROM decided)
+              THEN CASE WHEN $2 = 'Active' THEN 'signup-approved'
+                        ELSE 'signup-rejected' END
+              ELSE 'signup-decision-denied' END,
+         (SELECT role FROM decided), (SELECT role FROM decided),
+         'Pending', $2
+  FROM actor RETURNING id
 )
 SELECT email, name FROM decided`
