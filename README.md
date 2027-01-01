@@ -120,11 +120,18 @@ failures are logged as structured events (kind/reason only — never API keys,
 OTPs, tokens, recipients, or bodies) and surfaced to the caller. Secret-bearing
 mail is not queued in the database (no live secrets at rest).
 
-Owner provisioning is insert-only and idempotent. The existing owner
-account is preserved exactly: reruns never reset/overwrite any existing
-account's password, role, or status, never promote, and never silently
-rotate credentials — an existing email is a safe conflict/skip requiring
-a separate explicit recovery procedure. Each NEW owner account (emails
+Owner bootstrap is initial-pair-only, atomic, insert-only and
+idempotent: `seed-owners` creates the two equal owners in one
+statement only from a zero-owner, zero-governance-history state, and
+bootstrap authority then expires permanently. Once any OWNER account
+(any status) or any owner-change/audit history exists, seeding
+refuses and creates nothing — a second or replacement owner must go
+through the governance flow (initiate, 24h cooling-off, execute,
+durable audit, notify owners), never an operator script. Existing
+accounts are preserved exactly: reruns never reset/overwrite any
+existing account's password, role, or status, never promote, and
+never silently rotate credentials — an existing email is a safe
+conflict/skip requiring a separate explicit recovery procedure. Each NEW owner account (emails
 from env only, never committed) gets a separate cryptographically random
 temporary password generated during the seed, stored only as a bcrypt
 hash with `must_change_password = TRUE`. At first login (temporary

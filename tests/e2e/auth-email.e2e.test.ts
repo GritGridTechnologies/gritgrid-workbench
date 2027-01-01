@@ -27,7 +27,7 @@ import test, { before, after } from "node:test"
 import bcrypt from "bcryptjs"
 import { PGlite } from "@electric-sql/pglite"
 // @ts-expect-error plain-JS helpers shared with the operator scripts
-import { generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../../scripts/owner-provisioning.mjs"
+import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../../scripts/owner-provisioning.mjs"
 
 register("./module-hooks.mjs", import.meta.url)
 
@@ -104,16 +104,13 @@ after(async () => {
   await db.close()
 })
 
-test("seeded owner: insert-only provisioning preserves existing owner, new owner must reset", async () => {
-  // Pre-existing owner (the production situation the seed must not disturb).
-  const existingHash = await bcrypt.hash("existing-owner-password-1", 12)
-  await db.query(
-    "INSERT INTO workbench_users (id, name, email, password_hash, role, status) VALUES ($1,$2,$3,$4,'OWNER','Active')",
-    [`USR-${randomUUID()}`, "Existing Owner", "existing-owner@example.test", existingHash],
-  )
-  // Same plan + insert contract as scripts/seed-owners.mjs (the script
-  // itself is a top-level CLI, so the harness drives its exported
-  // helpers and the identical INSERT ... ON CONFLICT DO NOTHING).
+test("seeded owners: initial pair atomically, bootstrap then expires, forced reset", async () => {
+  // Production seed contract (#79 successor): the initial equal-owner
+  // pair is created in ONE statement from a zero-owner, zero-history
+  // state under the governance lock; bootstrap authority then
+  // expires, so no second/replacement owner can be seeded later.
+  // The script itself is a top-level CLI, so the harness drives its
+  // exported helpers and the identical production insert SQL.
   const { emails, error } = parseSeedEmails(
     "existing-owner@example.test,seeded-owner@example.test",
   )
@@ -123,33 +120,46 @@ test("seeded owner: insert-only provisioning preserves existing owner, new owner
     [emails],
   )
   const plan = planProvisioning(emails, existing.map((r: any) => r.email))
-  assert.deepEqual(
-    plan.map((p: any) => p.action),
-    ["skip-existing", "create"],
-  )
-  const temporaryPassword = generateTemporaryPassword()
-  ;(globalThis as any).__seededOwnerTempPassword = temporaryPassword
-  for (const step of plan) {
-    if (step.action === "skip-existing") continue
-    const hash = await bcrypt.hash(temporaryPassword, 12)
-    const { rows } = await db.query(
-      `INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
-       VALUES ($1,$2,$3,$4,'OWNER','Active',TRUE)
-       ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`,
-      [`USR-${randomUUID()}`, "Seeded Owner", step.email, hash],
-    )
-    assert.equal(rows.length, 1)
-  }
-  // Rerun is a safe no-op for both accounts.
-  const rerun = planProvisioning(emails, ["existing-owner@example.test", "seeded-owner@example.test"])
+  assert.deepEqual(plan.map((p: any) => p.action), ["create", "create"])
+  const temporaryPasswords = emails.map(() => generateTemporaryPassword())
+  ;(globalThis as any).__seededOwnerTempPassword = temporaryPasswords[1]
+  const batch = await Promise.all(emails.map(async (email: string, i: number) => ({
+    id: `USR-${randomUUID()}`,
+    name: i === 0 ? "Existing Owner" : "Seeded Owner",
+    email,
+    hash: await bcrypt.hash(temporaryPasswords[i], 12),
+  })))
+  const created = await db.transaction(async (tx: any) => {
+    await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
+    return (await tx.query(buildBootstrapOwnersInsertSql(batch.length),
+      batch.flatMap((b: any) => [b.id, b.name, b.email, b.hash]))).rows
+  })
+  assert.equal(created.length, 2, "initial pair created atomically")
+  // Bootstrap expired: a further seed mint (second/replacement) refuses.
+  const refused = await db.transaction(async (tx: any) => {
+    await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
+    return (await tx.query(buildBootstrapOwnersInsertSql(1),
+      [`USR-${randomUUID()}`, "Replacement", "replacement@example.test", "hash"])).rows
+  })
+  assert.equal(refused.length, 0)
+  // Rerun plan is a safe no-op for both accounts.
+  const rerun = planProvisioning(emails, emails)
   assert.ok(rerun.every((p: any) => p.action === "skip-existing"))
-  const existingAfter = await userRow("existing-owner@example.test")
-  assert.equal(existingAfter.password_hash, existingHash, "existing owner credential untouched")
-  assert.equal(existingAfter.must_change_password, false)
   const seeded = await userRow("seeded-owner@example.test")
   assert.equal(seeded.role, "OWNER")
   assert.equal(seeded.status, "Active")
   assert.equal(seeded.must_change_password, true)
+  // Fixture shortcut: owner1 has already completed the forced
+  // rotation (that journey itself is proven for owner2 below), so
+  // later approval/step-up journeys can act as owner1.
+  const existingHash = await bcrypt.hash("existing-owner-password-1", 12)
+  await db.query(
+    "UPDATE workbench_users SET password_hash=$1, must_change_password=FALSE WHERE LOWER(email)=LOWER($2)",
+    [existingHash, "existing-owner@example.test"],
+  )
+  const existingAfter = await userRow("existing-owner@example.test")
+  assert.equal(existingAfter.password_hash, existingHash)
+  assert.equal(existingAfter.must_change_password, false)
 })
 
 test("sign-up: chosen password hashed, Unverified, OTP verify -> Pending, owner notified only then", async () => {

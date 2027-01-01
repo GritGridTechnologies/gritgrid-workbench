@@ -78,7 +78,10 @@ outstanding reset tokens of either purpose.
    "schema is not migrated" error (structured log event
    `workbench-auth-schema-not-migrated`) instead of improvising DDL.
    So: migrate first, deploy second.
-6. **Seed owners** only after steps 3–4 (the seed refuses otherwise):
+6. **Seed the initial owner pair** only after steps 3–4 (the seed
+   refuses otherwise, and refuses permanently once any OWNER row or
+   governance history exists — later owners go through governance
+   promotion, not seeding):
 
    ```bash
    DATABASE_URL='<neon connection string>' \
