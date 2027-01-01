@@ -66,6 +66,13 @@ async function govDb() {
     await cool(reqId)
     const done = await executePromote(actor, target, reqId)
     assert.equal(done.promoted, true)
+    // #78 P2-2: promotion forces rotation; simulate the promoted
+    // owner completing the forced reset before governing.
+    const mc = await db.query(
+      "SELECT must_change_password FROM workbench_users WHERE id=$1", [target])
+    assert.equal((mc.rows[0] as any).must_change_password, true)
+    await db.query(
+      "UPDATE workbench_users SET must_change_password=FALSE WHERE id=$1", [target])
     return done
   }
   const state = async (uid: string) =>
@@ -127,6 +134,7 @@ test("cap: second live promotion initiation and execution past cap fail closed",
     assert.equal(second.row.initiated, false)
     await db.query("UPDATE workbench_owner_change_requests SET not_before=NOW()-interval '1 minute' WHERE id=$1", [first.reqId])
     assert.equal((await gov(OWNER_PROMOTION_SQL, ["USR-owner1", "USR-a", first.reqId, id("AUD"), id("AUD")])).promoted, true)
+    await db.query("UPDATE workbench_users SET must_change_password=FALSE WHERE id='USR-a'") // forced rotation completed
     // Promoted owner is equal but cap binds both symmetrically.
     for (const actor of ["USR-owner1", "USR-a"]) {
       const attempt = await initiate(actor, "USR-b", "promote")
