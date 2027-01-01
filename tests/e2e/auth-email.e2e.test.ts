@@ -136,11 +136,18 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
       batch.flatMap((b: any) => [b.id, b.name, b.email, b.hash]))).rows
   })
   assert.equal(created.length, 2, "initial pair created atomically")
-  // Bootstrap expired: a further seed mint (second/replacement) refuses.
+  // Single-email bootstrap refuses (#81 P2); bootstrap expired:
+  // a further pair seed mint (second/replacement) also refuses.
+  assert.equal(decideBootstrapSeed(["replacement@example.test"], []).reason,
+    "pair-required")
+  assert.throws(() => buildBootstrapOwnersInsertSql(1),
+    /exactly the initial owner pair/)
   const refused = await db.transaction(async (tx: any) => {
     await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
-    return (await tx.query(buildBootstrapOwnersInsertSql(1),
-      [`USR-${randomUUID()}`, "Replacement", "replacement@example.test", "hash"])).rows
+    return (await tx.query(buildBootstrapOwnersInsertSql(2), [
+      `USR-${randomUUID()}`, "Replacement", "replacement@example.test", "hash",
+      `USR-${randomUUID()}`, "Replacement Two", "replacement2@example.test", "hash",
+    ])).rows
   })
   assert.equal(refused.length, 0)
   // Rerun decision is a safe no-op for both accounts.

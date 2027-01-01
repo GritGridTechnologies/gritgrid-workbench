@@ -1,57 +1,22 @@
-import { neon } from "@neondatabase/serverless"
-import bcrypt from "bcryptjs"
-import { randomUUID } from "node:crypto"
-import { requireMigratedSchema } from "./migration-lib.mjs"
-import { BOOTSTRAP_FIRST_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL, validateBootstrapPassword } from "./owner-provisioning.mjs"
-
 /**
- * Create one OWNER account from env-supplied credentials.
- *
- * Schema: this script performs NO schema migration. It refuses to run
- * until the explicit versioned migration has been applied
- * (`npm run db:migrate`, docs/auth-schema-migration.md). Insert-only:
- * an existing email is a safe skip, never an overwrite/promotion.
- * First-owner ONLY, bootstrap-expiring (#78 P2-4, #79
- * successor): once any OWNER row (any status) or any governance
- * history exists this refuses -- a second or replacement equal
- * owner must come via the governance flow (initiate, 24h
- * cooling-off, execute, audit, notify), never a singular
- * operator-known password the existing owner never hears about,
- * and never by refilling a demoted/disabled vacancy. The initial
- * pair may instead be seeded atomically by seed-owners from the
- * same zero-owner, zero-history state. Even the first owner is created with
- * must_change_password=true, so the operator-set password must be
- * rotated at first login (password + emailed OTP) before any
- * session or owner authority.
+ * Retired (#81 successor; GPT 8289476548 P2): this script used to
+ * mint a single first OWNER with an operator-set password. Under
+ * the mandatory equal-owner-pair bootstrap contract that sole-
+ * owner mint would permanently expire bootstrap with only one
+ * owner, so it now refuses unconditionally -- before reading any
+ * credential or connecting to any database -- and creates
+ * nothing. Provision the initial equal-owner pair atomically
+ * with scripts/seed-owners.mjs (both emails in OWNER_SEED_EMAILS,
+ * owner-controlled terminal, generated temporary passwords,
+ * forced rotation). Once any OWNER row or governance history
+ * exists, later owners come only through the Option C governance
+ * flow (initiate, 24h cooling-off, execute, durable audit,
+ * notify owners; demotion additionally countersigned).
  */
-const databaseUrl = process.env.DATABASE_URL?.trim()
-const name = process.env.OWNER_NAME?.trim()
-const email = process.env.OWNER_EMAIL?.trim().toLowerCase()
-const password = process.env.OWNER_PASSWORD
-
-if (!databaseUrl || !name || !email || !password) {
-  console.error("Set DATABASE_URL, OWNER_NAME, OWNER_EMAIL, and OWNER_PASSWORD before running create-owner.")
-  process.exit(1)
-}
-
-const policyError = validateBootstrapPassword(password)
-if (policyError) {
-  console.error(policyError)
-  process.exit(1)
-}
-const sql = neon(databaseUrl)
-await requireMigratedSchema(sql, "create-owner")
-
-const passwordHash = await bcrypt.hash(password, 12)
-const id = `USR-${randomUUID()}`
-// First-owner-only, bootstrap-expiry-guarded, under the
-// governance lock, forced rotation on.
-const [, inserted] = await sql.transaction([
-  sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
-  sql.query(BOOTSTRAP_FIRST_OWNER_INSERT_SQL, [id, name, email, passwordHash, true]),
-])
-if (inserted.length === 0) {
-  console.log("Not created — bootstrap authority has expired (an OWNER account or governance history already exists; later owners must come through the governance flow), or the account already exists (skipped, untouched).")
-} else {
-  console.log(`Created first OWNER account ${email} with id ${id}. Password rotation is required at first login.`)
-}
+console.error(
+  "Refusing: create-owner is retired. A single-owner bootstrap " +
+  "would expire bootstrap authority with only one owner. Seed " +
+  "exactly the initial equal-owner pair with seed-owners " +
+  "(OWNER_SEED_EMAILS with both owner emails), or add later " +
+  "owners through the owner governance flow. Nothing was created.")
+process.exit(1)

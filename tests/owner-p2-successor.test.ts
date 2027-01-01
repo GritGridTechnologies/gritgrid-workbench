@@ -6,8 +6,6 @@ import {
   OWNER_CHANGE_INITIATE_SQL, OWNER_DEMOTION_SQL, OWNER_GOVERNANCE_LOCK_SQL,
   OWNER_PROMOTION_SQL, stepUpPasswordAcceptable,
 } from "../lib/auth-flow.ts"
-// @ts-expect-error plain-JS helper shared with operator scripts
-import { BOOTSTRAP_FIRST_OWNER_INSERT_SQL, validateBootstrapPassword } from "../scripts/owner-provisioning.mjs"
 
 /**
  * gritgrid-workbench #78 successor: Astra formal 6585380133 P2 1-5
@@ -165,32 +163,19 @@ test("P2-3 step-up password bound: >72 bytes refused, multibyte counted in bytes
   assert.match(server, /workbench-stepup-failed/)
 })
 
-test("P2-4 create-owner is first-owner-only, policy-checked, forced rotation", async () => {
-  assert.ok(validateBootstrapPassword("short"))
-  assert.ok(validateBootstrapPassword("x".repeat(73)))
-  assert.equal(validateBootstrapPassword("correct horse battery"), null)
+test("P2-4 create-owner retired: no sole-owner mint (#81 successor)", () => {
+  // GPT 8289476548: mandatory equal-owner pair bootstrap. The old
+  // first-owner-only operator mint would expire bootstrap with a
+  // sole OWNER, so create-owner refuses unconditionally before
+  // any credential read or DB connection, and no first-owner
+  // insert SQL remains exported.
   const script = read("scripts/create-owner.mjs")
-  assert.match(script, /BOOTSTRAP_FIRST_OWNER_INSERT_SQL/)
-  assert.match(script, /validateBootstrapPassword/)
-  assert.doesNotMatch(script, /passwordHash, false/)
-  const { db, user } = await govDb()
-  try {
-    // An Active OWNER already exists: first-owner insert refuses.
-    const refused = await db.transaction(async (tx: any) => {
-      await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
-      return tx.query(BOOTSTRAP_FIRST_OWNER_INSERT_SQL,
-        ["USR-new", "New", "new@example.test", "hash", true])
-    })
-    assert.equal(refused.rows.length, 0)
-    await db.query("UPDATE workbench_users SET role='MANAGER'")
-    const created = await db.transaction(async (tx: any) => {
-      await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
-      return tx.query(BOOTSTRAP_FIRST_OWNER_INSERT_SQL,
-        ["USR-new", "New", "new@example.test", "hash", true])
-    })
-    assert.equal(created.rows.length, 1)
-    assert.equal((await user("USR-new")).must_change_password, true)
-  } finally { await db.close() }
+  assert.match(script, /create-owner is retired/)
+  assert.match(script, /seed-owners/)
+  assert.doesNotMatch(script,
+    /BOOTSTRAP_FIRST_OWNER_INSERT_SQL|INSERT INTO workbench_users|neon\(|DATABASE_URL|OWNER_PASSWORD|process\.env/)
+  const provisioning = read("scripts/owner-provisioning.mjs")
+  assert.doesNotMatch(provisioning, /BOOTSTRAP_FIRST_OWNER_INSERT_SQL/)
 })
 
 test("P2-5 outbox claim: only stale pending/failed under attempt cap, leased once", async () => {

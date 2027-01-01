@@ -57,14 +57,20 @@ DATABASE_URL='<neon connection string>' npm run db:migrate:check
 Preflight, backup, deploy order and rollback/mitigation:
 [docs/auth-schema-migration.md](docs/auth-schema-migration.md).
 
-Create the first owner account (after the migration above) from a shell with credentials supplied only through environment variables:
+Provision the initial equal-owner pair (after the migration above)
+from an owner-controlled terminal, with both owner emails supplied
+only through environment variables (names only here; never commit
+values). Exactly two emails are required: a single-email seed is
+refused and does not consume bootstrap, and `create-owner` is
+retired (it refuses and creates nothing) so no sole-owner mint
+remains. Temporary passwords are generated during the seed, shown
+once in that terminal, and must be changed at first login:
 
 ```powershell
-$env:DATABASE_URL = "..."
-$env:OWNER_NAME = "Your Name"
-$env:OWNER_EMAIL = "you@gritgrid.in"
-$env:OWNER_PASSWORD = "use-a-strong-password"
-pnpm create-owner
+$env:DATABASE_URL = "<set in terminal only>"
+$env:OWNER_SEED_EMAILS = "owner-a@example.com,owner-b@example.com"
+$env:OWNER_SEED_NAMES = "Owner A,Owner B"
+pnpm seed-owners
 ```
 
 Sign in at `/login`. Passwords are bcrypt-hashed, and sessions use opaque HTTP-only cookies with an eight-hour expiry. Sign out deletes the database session and clears the cookie. The AI proxy validates that session server-side and allows ordinary workforce mutations only for `OWNER` and `MANAGER` accounts, and approval decisions only for `OWNER` accounts (MANAGER/EMPLOYEE are rejected before any upstream request). The canonical workforce metrics contract is `GET /workforce/status`; there is no `/workforce/metrics` route.
@@ -128,10 +134,11 @@ bootstrap authority then expires permanently. Once any OWNER account
 refuses and creates nothing — a second or replacement owner must go
 through the governance flow (initiate, 24h cooling-off, execute,
 durable audit, notify owners), never an operator script. The
-original requested list is decided whole: more than two requested
-emails, or an already-existing email mixed with new owners,
-refuses the entire seed (never filtered down to a partial
-single-owner seed), and an email claimed concurrently aborts the
+original requested list is decided whole: any count other than
+exactly two requested emails (a single email included), or an
+already-existing email mixed with new owners, refuses the entire
+seed without consuming bootstrap (never filtered down to a
+partial single-owner seed), and an email claimed concurrently aborts the
 whole insert. Existing accounts are preserved exactly: a rerun
 whose requested emails all already exist is a safe no-op, and
 reruns never reset/overwrite any existing account's password,
