@@ -8,7 +8,7 @@ const good = { orchestrators: [{ id: "techie", kind: "orchestrator", delegatable
   status: "healthy", availability: "available", health: "healthy" }] }
 
 test("allowlist exact catalog only", () => {
-  assert.equal(isAllowedAiPath("orchestrator/catalog"), true)
+  assert.equal(isAllowedAiPath("orchestrator/catalog"), false) // backend-absent, denied pre-upstream
   assert.equal(isAllowedAiPath("orchestrator/catalog/extra"), false)
   assert.equal(isAllowedAiPath("orchestrator/catalogx"), false)
 })

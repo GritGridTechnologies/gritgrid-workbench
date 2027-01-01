@@ -6,6 +6,9 @@ export interface RouteTestState {
   upstreamCalls: Array<{ path: string; method: string; tokenKind: string; timeoutMs?: number }>
   upstreamInits: Array<{ keys: string[]; headers: unknown }>
   upstreamStatus: number
+  upstreamBody?: string
+  upstreamHeaders?: Record<string, string>
+  upstreamError?: string
 }
 
 const KEY = "__aiProxyRouteTestState"

@@ -26,7 +26,7 @@ const TECHIE = "orchestrator/techie/run"
 const ALL_ROLES: WorkbenchRole[] = ["OWNER", "MANAGER", "EMPLOYEE"]
 
 test("Techie submit: POST requires OWNER/MANAGER session server-side", () => {
-  assert.equal(isAllowedAiPath(TECHIE), true)
+  assert.equal(isAllowedAiPath(TECHIE), false) // backend-absent, denied pre-upstream
   assert.deepEqual(proxyAuthRoles("POST", TECHIE), ["OWNER", "MANAGER"])
   // EMPLOYEE (and any non-listed role) is refused by requireRole -> 403.
   assert.equal(proxyAuthRoles("POST", TECHIE)?.includes("EMPLOYEE"), false)
@@ -39,11 +39,9 @@ test("Techie submit: non-POST methods never get read/public treatment", () => {
   for (const method of ["PUT", "PATCH", "DELETE"]) {
     assert.deepEqual(proxyAuthRoles(method, TECHIE), ["OWNER", "MANAGER"], method)
   }
-  // Route rejects non-POST Techie calls outright (405) before
-  // auth/upstream via the method+path allowlist (#28 G-W3): POST is
-  // the only verb admitted for this path, every other verb is denied
-  // by the same table the route checks before requireRole/proxying.
-  assert.equal(isAllowedAiMethodPath("POST", TECHIE), true)
+  // Route denies every Techie call pre-upstream (backend-absent while
+  // orchestrator paused); no verb is admitted for this path.
+  assert.equal(isAllowedAiMethodPath("POST", TECHIE), false)
   for (const method of ["GET", "PUT", "PATCH", "DELETE"]) {
     assert.equal(isAllowedAiMethodPath(method, TECHIE), false, method)
   }
