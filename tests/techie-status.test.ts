@@ -8,7 +8,7 @@ import {
   techieStatusLabel,
   techieStatusTone,
 } from "../lib/techie-status.ts"
-import { isAllowedAiPath } from "../lib/ceo-centre.ts"
+import { isAllowedAiMethodPath, isAllowedAiPath, isBackendAbsentAiPath } from "../lib/ceo-centre.ts"
 
 test("only completed is success; waiting/blocked/failed never are", () => {
   assert.equal(isTechieSuccess("completed"), true)
@@ -66,11 +66,18 @@ test("parse: genuine completed honours action_performed and result", () => {
   assert.deepEqual(r.result, { ok: 1 })
 })
 
-test("proxy allowlist admits exact techie run path only", () => {
-  assert.equal(isAllowedAiPath("orchestrator/techie/run"), true)
+test("proxy denies backend-absent techie run path pre-upstream", () => {
+  // Backend has no Techie run route while the orchestrator is paused
+  // (GPT 8275483839 item 6): the exact shape is backend-absent and must
+  // not be admitted by either allowlist, so no token-bearing request is
+  // forwarded to a nonexistent route.
+  assert.equal(isBackendAbsentAiPath("orchestrator/techie/run"), true)
+  assert.equal(isAllowedAiPath("orchestrator/techie/run"), false)
+  assert.equal(isAllowedAiMethodPath("POST", "orchestrator/techie/run"), false)
   for (const bad of ["orchestrator/techie", "orchestrator/techie/run/extra",
     "orchestrator/techie/approved-run", "agents/research/run"]) {
     assert.equal(isAllowedAiPath(bad), false, bad)
+    assert.equal(isBackendAbsentAiPath(bad), false, bad)
   }
 })
 
