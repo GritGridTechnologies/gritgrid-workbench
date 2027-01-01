@@ -53,10 +53,20 @@
  * the expected set, refresh itself exactly successful). A generic
  * successful refresh is necessary but never sufficient on that
  * path; wrong-id/missing/pending/opposite/malformed evidence fails
- * closed. The legacy generic `reconcileAfterRefresh*` remains only
- * for surfaces whose operation has no identifying id to evidence
- * yet (explicit residual — see PR body); surfaces with a recorded
- * id-bearing pending intent must not use it.
+ * closed. Evidence reconcile requires an outcome-unknown phase, a
+ * non-null recorded pending intent exactly equal to the caller's
+ * intent, and a non-empty `expectedStatuses` set — it never
+ * vouches for an arbitrary intent on an idle latch or clears an
+ * unknown that recorded no intent. The legacy generic
+ * `reconcileAfterRefresh*` remains only for surfaces whose
+ * operation has no identifying id to evidence yet (explicit
+ * residual — see PR body); the generic path itself now refuses
+ * (refresh not run) when the held pending intent is id-bearing,
+ * so evidence binding is enforced by the seam, not caller
+ * discipline. Reconcile holds seam depth across its refresh and
+ * evidence evaluation: nested/concurrent reconcile and dispatch
+ * are refused while a refresh is in progress, and an
+ * `already-clear` vouch is generation-bound to the exact epoch.
  */
 
 export interface MutationLatchToken {
@@ -115,7 +125,7 @@ interface LatchState {
   activeIntent: MutationIntent | null
   /** Intent retained by an outcome-unknown settle until reconcile. */
   pendingIntent: MutationIntent | null
-  listeners: Set<MutationLatchListener>
+  listeners: Set<{ listener: MutationLatchListener; active: boolean }>
   /** >0 while listeners are being notified; dispatch from inside a
    * listener is refused so notification cannot nest a dispatch. */
   notifyDepth: number
@@ -147,10 +157,10 @@ function notifyListeners(state: LatchState): void {
   const snapshot = snapshotOf(state)
   state.notifyDepth += 1
   try {
-    for (const listener of [...state.listeners]) {
-      if (!state.listeners.has(listener)) continue
+    for (const entry of [...state.listeners]) {
+      if (!entry.active) continue
       try {
-        const result: unknown = listener(snapshot)
+        const result: unknown = entry.listener(snapshot)
         if (isThenable(result)) observeRejection(result)
       } catch {
         /* a faulty listener must not break dispatch/settle */
@@ -347,7 +357,11 @@ function subscribeInternal(
   if (typeof listener !== "function") {
     throw new TypeError("Mutation latch listener must be a function.")
   }
-  state.listeners.add(listener)
+  // Each subscription is its own entry: subscribing the same
+  // function twice (two surfaces sharing a callback) delivers to
+  // both, and one unsubscribe removes only its own subscription.
+  const entry = { listener, active: true }
+  state.listeners.add(entry)
   // Deliver the current snapshot synchronously so a surface that
   // mounts/subscribes after a transition (or between render and
   // effect) renders the held state immediately, with no gap.
@@ -360,11 +374,10 @@ function subscribeInternal(
   } finally {
     state.notifyDepth -= 1
   }
-  let active = true
   return () => {
-    if (!active) return
-    active = false
-    state.listeners.delete(listener)
+    if (!entry.active) return
+    entry.active = false
+    state.listeners.delete(entry)
   }
 }
 
@@ -511,14 +524,20 @@ function isThenable(value: unknown): boolean {
   if (value === null || (typeof value !== "object" && typeof value !== "function")) {
     return false
   }
-  return typeof (value as { then?: unknown }).then === "function"
+  try {
+    return typeof (value as { then?: unknown }).then === "function"
+  } catch {
+    // A hostile `then` getter must fail closed as thenable, never
+    // throw out of a seam and wedge the latch mid-settle.
+    return true
+  }
 }
 
 /** Attach a rejection handler so a late/async fault we deliberately
  * do not await can never surface as an unhandled rejection. */
 function observeRejection(value: unknown, onRejected?: (error: unknown) => void): void {
-  if (!isThenable(value)) return
   try {
+    if (!isThenable(value)) return
     ;(value as PromiseLike<unknown>).then(
       () => {},
       (error: unknown) => {
@@ -618,10 +637,15 @@ function evidenceFault(
   if (id !== intent.id) return "evidence-mismatch"
   if (refreshed !== true) return "evidence-mismatch"
   if (observed !== true) return "evidence-mismatch"
-  if (intent.expectedStatuses !== undefined) {
-    if (typeof status !== "string" || !intent.expectedStatuses.includes(status)) {
-      return "evidence-mismatch"
-    }
+  // Evidence strength: without a non-empty expected-status set an
+  // observed record proves nothing about this operation (it could
+  // still be `pending`, or the status could be omitted), so such
+  // an intent can never be positively evidenced.
+  if (intent.expectedStatuses === undefined || intent.expectedStatuses.length === 0) {
+    return "evidence-mismatch"
+  }
+  if (typeof status !== "string" || !intent.expectedStatuses.includes(status)) {
+    return "evidence-mismatch"
   }
   return null
 }
@@ -669,73 +693,98 @@ async function reconcileCore(
   if (state.phase === "in-flight") {
     return { reconciled: false, reason: "in-flight", refreshRan: false }
   }
-  if (intent !== null) {
-    // Evidence must answer for the operation actually held: a
-    // caller-supplied intent that differs from the recorded
-    // pending intent, or one with no identifying id, cannot clear
-    // it — and the refresh is not run under a false premise.
-    if (intent.id === undefined) {
+  if (intent === null) {
+    // Generic refresh must not clear an id-bearing pending intent:
+    // that operation can only be reconciled by exact evidence.
+    // Enforced here, not by caller discipline; refresh not run.
+    if (state.phase === "outcome-unknown" &&
+        state.pendingIntent !== null && state.pendingIntent.id !== undefined) {
       return { reconciled: false, reason: "evidence-mismatch", refreshRan: false }
     }
-    if (state.phase === "outcome-unknown" && state.pendingIntent !== null &&
+  } else {
+    // Evidence must answer for the operation actually held. It
+    // requires an outcome-unknown phase, a non-null recorded
+    // pending intent exactly equal to the caller's intent, an
+    // identifying id and a non-empty expected-status set. An idle
+    // latch, an unknown with no recorded intent, or an arbitrary
+    // caller intent is never cleared or vouched for, and the
+    // refresh is not run under a false premise.
+    if (state.phase !== "outcome-unknown" || state.pendingIntent === null ||
+        intent.id === undefined ||
+        intent.expectedStatuses === undefined || intent.expectedStatuses.length === 0 ||
         !intentsEqual(state.pendingIntent, intent)) {
       return { reconciled: false, reason: "evidence-mismatch", refreshRan: false }
     }
   }
   const capturedGeneration = state.generation
   const wasOutcomeUnknown = state.phase === "outcome-unknown"
-  let evidence: unknown
+  // Hold seam depth across the refresh and the evidence
+  // evaluation: a refresh callback (or evidence getter) cannot
+  // nested-reconcile its own unknown away or dispatch/settle a
+  // newer mutation mid-refresh, and a concurrent reconcile or
+  // dispatch is refused while this refresh is in progress.
+  state.seamDepth += 1
   try {
-    if (timeoutMs === undefined) {
-      evidence = await fetchEvidence()
-    } else {
-      const outcome = await raceDeadline(fetchEvidence, timeoutMs)
-      if (outcome.timedOut) {
-        return { reconciled: false, reason: "refresh-timeout", refreshRan: true }
+    let evidence: unknown
+    try {
+      if (timeoutMs === undefined) {
+        evidence = await fetchEvidence()
+      } else {
+        const outcome = await raceDeadline(fetchEvidence, timeoutMs)
+        if (outcome.timedOut) {
+          return { reconciled: false, reason: "refresh-timeout", refreshRan: true }
+        }
+        evidence = outcome.value
       }
-      evidence = outcome.value
-    }
-  } catch {
-    return { reconciled: false, reason: "refresh-failed", refreshRan: true }
-  }
-  if (intent === null) {
-    if (evidence !== true) {
+    } catch {
       return { reconciled: false, reason: "refresh-failed", refreshRan: true }
     }
-  } else {
-    const fault = evidenceFault(intent, evidence)
-    if (fault !== null) {
-      return { reconciled: false, reason: fault, refreshRan: true }
+    if (intent === null) {
+      if (evidence !== true) {
+        return { reconciled: false, reason: "refresh-failed", refreshRan: true }
+      }
+    } else {
+      const fault = evidenceFault(intent, evidence)
+      if (fault !== null) {
+        return { reconciled: false, reason: fault, refreshRan: true }
+      }
     }
-  }
-  if (wasOutcomeUnknown) {
-    if (state.phase === "outcome-unknown" && state.generation === capturedGeneration) {
-      state.phase = "idle"
-      state.pendingIntent = null
-      state.generation += 1
-      notifyListeners(state)
-      return { reconciled: true, reason: "reconciled", refreshRan: true }
+    if (wasOutcomeUnknown) {
+      if (state.phase === "outcome-unknown" && state.generation === capturedGeneration) {
+        state.phase = "idle"
+        state.pendingIntent = null
+        state.generation += 1
+        notifyListeners(state)
+        return { reconciled: true, reason: "reconciled", refreshRan: true }
+      }
+      if (state.phase === "idle" && state.generation === capturedGeneration + 1) {
+        // Exactly one transition since capture: another reconcile
+        // cleared this same epoch with its own evidence (the only
+        // transition out of outcome-unknown), so current state is
+        // clear for this epoch. Any further generation means a
+        // newer mutation has since dispatched/settled, and this
+        // stale refresh must not vouch `already-clear` for a state
+        // it never examined.
+        return { reconciled: true, reason: "already-clear", refreshRan: true }
+      }
+      return {
+        reconciled: false,
+        reason: state.phase === "outcome-unknown" || state.phase === "idle"
+          ? "stale-generation"
+          : "still-blocked",
+        refreshRan: true,
+      }
     }
-    if (state.phase === "idle") {
-      // Another reconcile already cleared this epoch with its own
-      // evidence; current state is clear.
+    if (state.phase === "idle" && state.generation === capturedGeneration) {
       return { reconciled: true, reason: "already-clear", refreshRan: true }
     }
-    // A newer in-flight/unknown generation arose during the stale
-    // refresh: it must not clear or vouch for what it never saw.
     return {
       reconciled: false,
-      reason: state.phase === "outcome-unknown" ? "stale-generation" : "still-blocked",
+      reason: state.phase === "idle" ? "stale-generation" : "still-blocked",
       refreshRan: true,
     }
-  }
-  if (state.phase === "idle" && state.generation === capturedGeneration) {
-    return { reconciled: true, reason: "already-clear", refreshRan: true }
-  }
-  return {
-    reconciled: false,
-    reason: state.phase === "idle" ? "stale-generation" : "still-blocked",
-    refreshRan: true,
+  } finally {
+    state.seamDepth -= 1
   }
 }
 
@@ -755,8 +804,11 @@ export async function reconcileAfterRefreshDetailed(
  * exactly successful, status in the expected set. All #58
  * generation-binding, strict-`true`, typed not-run and deadline
  * semantics are preserved; wrong-id/missing/pending/opposite/
- * malformed evidence keeps the latch blocked. When the latch
- * recorded a pending intent at dispatch, `intent` must equal it.
+ * malformed evidence keeps the latch blocked. The latch must be
+ * outcome-unknown with a recorded pending intent exactly equal
+ * to `intent` (identifying id and non-empty `expectedStatuses`
+ * required); idle/no-pending/arbitrary intents are refused
+ * without running the fetch.
  */
 export async function reconcileWithEvidenceDetailed(
   latch: MutationLatch,
@@ -764,11 +816,19 @@ export async function reconcileWithEvidenceDetailed(
   fetchEvidence: () => Promise<MutationEvidence>,
   options?: { timeoutMs?: number },
 ): Promise<ReconcileResult> {
+  const state = tryStateOf(latch)
+  if (!state) throw new TypeError("Expected a MutationLatch created by this module.")
   let normalized: MutationIntent | null
+  // Snapshot the intent under seam depth so a getter on the
+  // descriptor cannot dispatch/reconcile reentrantly and steal
+  // the operation this reconcile is meant to answer for.
+  state.seamDepth += 1
   try {
     normalized = normalizeIntent(intent)
   } catch (error) {
     throw error instanceof TypeError ? error : new TypeError("Invalid mutation intent.")
+  } finally {
+    state.seamDepth -= 1
   }
   if (normalized === null) throw new TypeError("Invalid mutation intent.")
   return reconcileCore(latch, fetchEvidence, options, normalized)
@@ -809,72 +869,145 @@ export class MutationResolvedOutcomeUnknownError extends Error {
 }
 
 /**
- * Inspect a resolved action value for a typed outcome-unknown
- * verdict, mirroring the classifier de-escalation rules: explicit
- * `outcomeUnknown === true`, a typed unknown `kind`, or a numeric
- * post-forward status (408/429/5xx) absent an explicit typed
- * `outcomeUnknown === false`. Ordinary records carry a string
- * `status` and are untouched. A throwing getter fails closed.
+ * Verdict signals extracted from a thrown error or a resolved
+ * action value, across the shapes real clients produce — not only
+ * the canonical `{ outcomeUnknown, status, kind }`:
+ * - `strongUnknown`: a typed unknown verdict that a classifier
+ *   `false` can never de-escalate (`outcomeUnknown === true` or a
+ *   non-boolean stand-in such as `"true"`, a typed unknown `kind`,
+ *   abort/timeout error names, transport error codes, an
+ *   error-shaped resolved `ok === false` / `success === false`),
+ *   including nested under `cause` (bounded, cycle-safe).
+ * - `statusUnknown`: a post-forward status (408/429/5xx) carried
+ *   as `status`/`statusCode`, a numeric-string status, or nested
+ *   under `response`. De-escalated only by an explicit typed
+ *   `outcomeUnknown === false` pre-forward verdict with no strong
+ *   signal anywhere in the chain.
+ * A throwing getter anywhere in the inspected shape fails closed
+ * as strong-unknown. Ordinary records (string `status`, 2xx,
+ * `ok === true`) carry no signal and are untouched.
+ */
+interface VerdictSignals {
+  strongUnknown: boolean
+  statusUnknown: boolean
+  explicitDefinite: boolean
+  status?: number
+}
+
+const TRANSPORT_CODES = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "ETIMEDOUT",
+  "EPIPE", "EAI_AGAIN", "ENOTFOUND", "ENETUNREACH", "EHOSTUNREACH",
+  "ERR_NETWORK", "ERR_CONNECTION_RESET", "ERR_CONNECTION_REFUSED",
+  "ERR_CONNECTION_TIMED_OUT", "ERR_INTERNET_DISCONNECTED",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+])
+
+function statusNumber(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value
+  if (typeof value === "string" && /^\d{3}$/.test(value.trim())) {
+    return Number(value.trim())
+  }
+  return undefined
+}
+
+function verdictSignals(value: unknown): VerdictSignals {
+  const signals: VerdictSignals = {
+    strongUnknown: false, statusUnknown: false, explicitDefinite: false,
+  }
+  const seen = new Set<object>()
+  const visit = (node: unknown, depth: number): void => {
+    if (node === null || (typeof node !== "object" && typeof node !== "function")) return
+    if (seen.has(node as object)) return
+    seen.add(node as object)
+    const record = node as Record<string, unknown>
+    // Snapshot each field once; a throwing getter propagates to
+    // the caller, which fails closed.
+    const outcomeUnknown = record.outcomeUnknown
+    const kind = record.kind
+    const status = statusNumber(record.status) ?? statusNumber(record.statusCode)
+    const name = record.name
+    const code = record.code
+    const ok = record.ok
+    const success = record.success
+    if (status !== undefined && signals.status === undefined) signals.status = status
+    if (outcomeUnknown === true) signals.strongUnknown = true
+    else if (outcomeUnknown === false) {
+      if (depth === 0) signals.explicitDefinite = true
+    } else if (outcomeUnknown !== undefined) {
+      // `"true"`, `1`, `new Boolean(false)`: a verdict-shaped
+      // stand-in is never a definite verdict.
+      signals.strongUnknown = true
+    }
+    if (kind === "outcome_unconfirmed" || kind === "outcome-unknown" ||
+        kind === "timeout" || kind === "unavailable") {
+      signals.strongUnknown = true
+    }
+    if (name === "AbortError" || name === "TimeoutError") {
+      signals.strongUnknown = true
+    }
+    if (typeof code === "string" && TRANSPORT_CODES.has(code)) {
+      signals.strongUnknown = true
+    }
+    if (ok === false || success === false) signals.strongUnknown = true
+    if (status !== undefined &&
+        (status === 408 || status === 429 || status >= 500)) {
+      signals.statusUnknown = true
+    }
+    if (depth < 4) {
+      visit(record.response, depth + 1)
+      visit(record.cause, depth + 1)
+    }
+  }
+  try {
+    visit(value, 0)
+  } catch {
+    return { strongUnknown: true, statusUnknown: true, explicitDefinite: false }
+  }
+  return signals
+}
+
+function signalsAreUnknown(signals: VerdictSignals): boolean {
+  if (signals.strongUnknown) return true
+  if (signals.explicitDefinite) return false
+  return signals.statusUnknown
+}
+
+/**
+ * Inspect a resolved action value for an outcome-unknown or
+ * error-shaped verdict (see `verdictSignals`): explicit/stand-in
+ * `outcomeUnknown`, typed unknown `kind`, abort/transport
+ * evidence, `ok === false` / `success === false`, or a
+ * post-forward status in any carried shape, absent an explicit
+ * typed `outcomeUnknown === false`. Such a resolution settles
+ * outcome-unknown and `onSuccess` never runs for it.
  */
 function resolvedOutcomeUnknown(value: unknown): { unknown: boolean; status?: number } {
   if (value === null || (typeof value !== "object" && typeof value !== "function")) {
     return { unknown: false }
   }
-  let typedOutcomeUnknown: unknown
-  let status: unknown
-  let kind: unknown
-  try {
-    const record = value as Record<string, unknown>
-    typedOutcomeUnknown = record.outcomeUnknown
-    status = record.status
-    kind = record.kind
-  } catch {
-    return { unknown: true }
-  }
-  const numericStatus = typeof status === "number" ? status : undefined
-  if (typedOutcomeUnknown === true) return { unknown: true, status: numericStatus }
-  if (kind === "outcome_unconfirmed" || kind === "timeout" || kind === "unavailable") {
-    return { unknown: true, status: numericStatus }
-  }
-  if (typedOutcomeUnknown === false) return { unknown: false }
-  if (numericStatus !== undefined &&
-      (numericStatus === 408 || numericStatus === 429 || numericStatus >= 500)) {
-    return { unknown: true, status: numericStatus }
-  }
-  return { unknown: false }
+  const signals = verdictSignals(value)
+  return { unknown: signalsAreUnknown(signals), status: signals.status }
 }
 
 /**
  * Classify a dispatch error fail-closed (gritgrid-workbench #56/#57
- * GPT/Astra P2s). The classifier contract is synchronous strict
- * boolean: only an explicit `false` can settle definite, and even
- * then a typed client verdict cannot be de-escalated — an error
- * carrying `outcomeUnknown === true`, a typed `kind` of
- * `outcome_unconfirmed`/`timeout`/`unavailable`, or (absent an
- * explicit typed `outcomeUnknown === false` pre-forward verdict) a
- * post-forward status of 408/429/5xx settles outcome-unknown no
- * matter what the caller-supplied classifier claims. A classifier
- * that throws, returns a promise, or returns anything other than
- * `false` fails closed as outcome-unknown; an async classifier's
- * late rejection is observed. Typed fields are snapshotted once.
+ * GPT/Astra P2s, widened #59 successor N5/N6). The classifier
+ * contract is synchronous strict boolean: only an explicit
+ * `false` can settle definite, and even then verdict evidence on
+ * the error cannot be de-escalated — see `verdictSignals` for the
+ * recognised shapes (`statusCode`, `response.status`, numeric-
+ * string status, nested `cause`, AbortError, transport codes).
+ * A classifier that throws, returns a (possibly hostile) thenable,
+ * or returns anything other than `false` fails closed as
+ * outcome-unknown; an async classifier's late rejection is
+ * observed.
  */
 function outcomeIsUnknown(
   isOutcomeUnknown: (error: unknown) => boolean,
   error: unknown,
 ): boolean {
-  let typedOutcomeUnknown: unknown
-  let status: unknown
-  let kind: unknown
-  try {
-    if (error !== null && (typeof error === "object" || typeof error === "function")) {
-      const record = error as Record<string, unknown>
-      typedOutcomeUnknown = record.outcomeUnknown
-      status = record.status
-      kind = record.kind
-    }
-  } catch {
-    return true
-  }
+  const signals = verdictSignals(error)
   let verdict: unknown
   try {
     verdict = isOutcomeUnknown(error)
@@ -886,15 +1019,7 @@ function outcomeIsUnknown(
     return true
   }
   if (verdict !== false) return true
-  if (typedOutcomeUnknown === true) return true
-  if (kind === "outcome_unconfirmed" || kind === "timeout" || kind === "unavailable") {
-    return true
-  }
-  if (typedOutcomeUnknown === false) return false
-  if (typeof status === "number" && (status === 408 || status === 429 || status >= 500)) {
-    return true
-  }
-  return false
+  return signalsAreUnknown(signals)
 }
 
 export interface DispatchOptions<T> {
@@ -981,7 +1106,17 @@ export async function dispatchWithLatch<T>(
       new TypeError("action and isOutcomeUnknown must be functions."),
     )
   }
-  const { onSuccess, onSuccessTimeoutMs, intent } = validateDispatchOptions(options)
+  // Snapshot/validate options (incl. intent getters) under seam
+  // depth so a descriptor getter cannot dispatch reentrantly and
+  // steal this dispatch before it acquires.
+  state.seamDepth += 1
+  let validated: ReturnType<typeof validateDispatchOptions<T>>
+  try {
+    validated = validateDispatchOptions(options)
+  } finally {
+    state.seamDepth -= 1
+  }
+  const { onSuccess, onSuccessTimeoutMs, intent } = validated
   const token = acquireInternal(state, intent)
   if (!token) {
     return { dispatched: false, reason: refusalReason(state) }
@@ -1158,52 +1293,78 @@ export async function dispatchBusyMutation<T, Id>(options: {
 }): Promise<LatchDispatchResult<T>> {
   // Snapshot every option exactly once before validating/acting, so
   // a getter-backed options object cannot change values mid-seam.
+  // After the latch itself is read, the remaining snapshot and
+  // validation (incl. intent/ui getters) run under seam depth so
+  // a getter cannot dispatch reentrantly and steal this dispatch
+  // before it acquires (outer refused, inner admitted).
   const latch = options?.latch
-  const id = options?.id
-  const ui = options?.ui
-  const action = options?.action
-  const isOutcomeUnknown = options?.isOutcomeUnknown
-  const onUiSyncError = options?.onUiSyncError
-  const onSuccessOption = options?.onSuccess
-  const onSuccessTimeoutOption = options?.onSuccessTimeoutMs
-  const intentOption = options?.intent
-  const setBusyId = ui?.setBusyId
-  const syncMutationBlocked = ui?.syncMutationBlocked
-
   const state = tryStateOf(latch)
   if (!state) {
     throw new MutationDispatchSetupError(
       new TypeError("Expected a MutationLatch created by this module."),
     )
   }
-  if (id === null || id === undefined || id === "" ||
-      (typeof id === "number" && Number.isNaN(id))) {
-    throw new MutationDispatchSetupError(
-      new TypeError("Busy mutation id must not be null, undefined, empty or NaN."),
-    )
+  state.seamDepth += 1
+  let snapshot: {
+    id: Id
+    action: () => Promise<T>
+    isOutcomeUnknown: (error: unknown) => boolean
+    onUiSyncError?: (error: unknown, phase: UiSyncPhase) => void
+    setBusyId?: (id: Id | null) => void
+    syncMutationBlocked?: (blocked: boolean) => void
+    onSuccess?: (value: T) => Promise<void> | void
+    onSuccessTimeoutMs: number
+    intent: MutationIntent | null
   }
-  if (typeof action !== "function" || typeof isOutcomeUnknown !== "function") {
-    throw new MutationDispatchSetupError(
-      new TypeError("action and isOutcomeUnknown must be functions."),
-    )
+  try {
+    const id = options?.id
+    const ui = options?.ui
+    const action = options?.action
+    const isOutcomeUnknown = options?.isOutcomeUnknown
+    const onUiSyncError = options?.onUiSyncError
+    const onSuccessOption = options?.onSuccess
+    const onSuccessTimeoutOption = options?.onSuccessTimeoutMs
+    const intentOption = options?.intent
+    const setBusyId = ui?.setBusyId
+    const syncMutationBlocked = ui?.syncMutationBlocked
+    if (id === null || id === undefined || id === "" ||
+        (typeof id === "number" && Number.isNaN(id))) {
+      throw new MutationDispatchSetupError(
+        new TypeError("Busy mutation id must not be null, undefined, empty or NaN."),
+      )
+    }
+    if (typeof action !== "function" || typeof isOutcomeUnknown !== "function") {
+      throw new MutationDispatchSetupError(
+        new TypeError("action and isOutcomeUnknown must be functions."),
+      )
+    }
+    if (setBusyId !== undefined && typeof setBusyId !== "function") {
+      throw new MutationDispatchSetupError(new TypeError("ui.setBusyId must be a function."))
+    }
+    if (syncMutationBlocked !== undefined && typeof syncMutationBlocked !== "function") {
+      throw new MutationDispatchSetupError(
+        new TypeError("ui.syncMutationBlocked must be a function."),
+      )
+    }
+    if (onUiSyncError !== undefined && typeof onUiSyncError !== "function") {
+      throw new MutationDispatchSetupError(new TypeError("onUiSyncError must be a function."))
+    }
+    const { onSuccess, onSuccessTimeoutMs, intent } = validateDispatchOptions({
+      onSuccess: onSuccessOption,
+      onSuccessTimeoutMs: onSuccessTimeoutOption,
+      intent: intentOption,
+    })
+    snapshot = {
+      id, action, isOutcomeUnknown, onUiSyncError,
+      setBusyId, syncMutationBlocked, onSuccess, onSuccessTimeoutMs, intent,
+    }
+  } finally {
+    state.seamDepth -= 1
   }
-  if (setBusyId !== undefined && typeof setBusyId !== "function") {
-    throw new MutationDispatchSetupError(new TypeError("ui.setBusyId must be a function."))
-  }
-  if (syncMutationBlocked !== undefined && typeof syncMutationBlocked !== "function") {
-    throw new MutationDispatchSetupError(
-      new TypeError("ui.syncMutationBlocked must be a function."),
-    )
-  }
-  if (onUiSyncError !== undefined && typeof onUiSyncError !== "function") {
-    throw new MutationDispatchSetupError(new TypeError("onUiSyncError must be a function."))
-  }
-  const { onSuccess, onSuccessTimeoutMs, intent } = validateDispatchOptions({
-    onSuccess: onSuccessOption,
-    onSuccessTimeoutMs: onSuccessTimeoutOption,
-    intent: intentOption,
-  })
-
+  const {
+    id, action, isOutcomeUnknown, onUiSyncError,
+    setBusyId, syncMutationBlocked, onSuccess, onSuccessTimeoutMs, intent,
+  } = snapshot
   const token = acquireInternal(state, intent)
   if (!token) {
     state.seamDepth += 1
