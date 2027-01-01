@@ -8,6 +8,8 @@ import {
   TechieSubmitError,
   type TechieResultDisplay,
 } from "@/lib/techie-client"
+import { MutationLatch, dispatchWithLatch, reconcileAfterRefresh } from "@/lib/mutation-latch"
+import { aiClient } from "@/lib/ai/client"
 
 /**
  * Canonical Techie submission panel. Submits via the same-origin proxy
@@ -26,6 +28,12 @@ export function TechieSubmitPanel({
 }) {
   const [objective, setObjective] = React.useState("")
   const [busy, setBusy] = React.useState(false)
+  // Dispatch latch (#54 residual): outcome-unconfirmed submissions
+  // hold until a successful persisted-state (Tasks+Approvals)
+  // reconciliation; double-submit in one tick dispatches once.
+  const latchRef = React.useRef(new MutationLatch())
+  const [latchBlocked, setLatchBlocked] = React.useState(false)
+  const syncLatch = () => setLatchBlocked(latchRef.current.blocked)
   const [display, setDisplay] = React.useState<TechieResultDisplay | null>(null)
   const [error, setError] = React.useState<string | null>(null)
 
@@ -36,7 +44,21 @@ export function TechieSubmitPanel({
     setError(null)
     setDisplay(null)
     try {
-      const result = await submitTechieObjective(objective)
+      const dispatched = await dispatchWithLatch(
+        latchRef.current,
+        () => submitTechieObjective(objective),
+        (err) => !(err instanceof TechieSubmitError)
+          || err.kind === "outcome_unconfirmed" || err.kind === "timeout"
+          || err.kind === "unavailable"
+          || (err.kind === "backend" && (err.status >= 500 || err.status === 408 || err.status === 429)),
+      )
+      if (!dispatched.dispatched) {
+        setError(dispatched.reason === "outcome-unknown"
+          ? "A previous submission may already have been received. Check Tasks/Approvals and reconcile below before submitting again — do not resubmit blindly."
+          : "A submission is already being sent. Wait for it to finish.")
+        return
+      }
+      const result = dispatched.value
       setDisplay(techieResultDisplay(result))
       if (result.status === "completed") setObjective("")
       await onSubmitted?.()
@@ -48,7 +70,23 @@ export function TechieSubmitPanel({
       )
     } finally {
       setBusy(false)
+      syncLatch()
     }
+  }
+
+  async function onReconcile() {
+    const reconciled = await reconcileAfterRefresh(latchRef.current, async () => {
+      const [tasks, approvals] = await Promise.allSettled([
+        aiClient.getTasks(),
+        aiClient.getApprovals(),
+      ])
+      return tasks.status === "fulfilled" && approvals.status === "fulfilled"
+    })
+    syncLatch()
+    setError(reconciled
+      ? null
+      : "Reconciliation refresh did not fully succeed, so the previous submission is still unreconciled. Check Tasks/Approvals and try again before submitting.")
+    if (reconciled) await onSubmitted?.()
   }
 
   const toneClass =
@@ -78,7 +116,7 @@ export function TechieSubmitPanel({
           placeholder="Research competitors and draft a summary."
           rows={4}
         />
-        <button className="primaryButton" disabled={busy || !objective.trim() || !canAct}>
+        <button className="primaryButton" disabled={busy || latchBlocked || !objective.trim() || !canAct}>
           <Play className="size-4" />
           {busy ? "Submitting to Techie" : "Submit to Techie"}
         </button>
@@ -90,6 +128,11 @@ export function TechieSubmitPanel({
           </small>
         )}
       </form>
+      {latchBlocked && !busy && (
+        <button type="button" className="outlineButton" onClick={() => void onReconcile()}>
+          I checked Tasks/Approvals — reconcile previous submission
+        </button>
+      )}
       {error && (
         <div className="errorBanner" role="alert">
           <XCircle className="size-4" />

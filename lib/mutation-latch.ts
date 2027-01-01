@@ -15,8 +15,8 @@
  * - A definite outcome (success or a definite/pre-forward failure)
  *   releases the latch: the next mutation may dispatch.
  * - An outcome-unknown outcome keeps the latch held: further
- *   mutations are refused until `reconcile()` is called explicitly
- *   after the operator has refreshed/reconciled persisted state.
+ *   mutations are refused until `reconcileAfterRefresh()` clears it after a
+ *   successful persisted-state refresh (never on Refresh click).
  *   Automatic background refresh must never call `reconcile()`.
  */
 export class MutationLatch {
@@ -63,5 +63,59 @@ export class MutationLatch {
    */
   reconcile(): void {
     if (!this.inFlightState) this.outcomeUnknownState = false
+  }
+}
+
+/**
+ * Reconcile only after a successful persisted-state refresh
+ * (gritgrid-workbench #54 GPT/Astra P2): the latch stays held while
+ * the refresh runs — concurrent dispatch is still refused — and a
+ * failed/partial refresh (resolves false, or throws) leaves it held.
+ * Clearing on Refresh click, before evidence, re-opens blind
+ * resubmit of a possibly-persisted mutation.
+ */
+export async function reconcileAfterRefresh(
+  latch: MutationLatch,
+  refresh: () => Promise<boolean>,
+): Promise<boolean> {
+  if (latch.inFlight) return false
+  if (!latch.outcomeUnknown) {
+    // Nothing to reconcile; still run the operator refresh.
+    try { return await refresh() } catch { return false }
+  }
+  let ok = false
+  try { ok = await refresh() } catch { ok = false }
+  if (ok) latch.reconcile()
+  return ok && !latch.outcomeUnknown
+}
+
+export type LatchDispatchResult<T> =
+  | { dispatched: true; value: T }
+  | { dispatched: false; reason: "in-flight" | "outcome-unknown" }
+
+/**
+ * Dispatch `action` at most once per latch acquisition. A second
+ * call while in flight, or after an outcome-unknown settle, never
+ * invokes `action` (dispatch-count pinned in tests). Errors whose
+ * outcome cannot be proven definite settle outcome-unknown: the
+ * caller classifies via `isOutcomeUnknown`, and any unclassified
+ * throw must be treated as unknown by that classifier.
+ */
+export async function dispatchWithLatch<T>(
+  latch: MutationLatch,
+  action: () => Promise<T>,
+  isOutcomeUnknown: (error: unknown) => boolean,
+): Promise<LatchDispatchResult<T>> {
+  if (!latch.tryAcquire()) {
+    return { dispatched: false, reason: latch.outcomeUnknown ? "outcome-unknown" : "in-flight" }
+  }
+  try {
+    const value = await action()
+    latch.settleDefinite()
+    return { dispatched: true, value }
+  } catch (error) {
+    if (isOutcomeUnknown(error)) latch.settleOutcomeUnknown()
+    else latch.settleDefinite()
+    throw error
   }
 }
