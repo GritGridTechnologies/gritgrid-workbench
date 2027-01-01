@@ -23,7 +23,7 @@ import {
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
   STEP_UP_WINDOW_SECONDS,
   STEP_UP_AUDIT_SQL, RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL,
-  STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow,
+  STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow, stepUpPasswordAcceptable,
   validId, dedupeRecipients,
   isNotificationOutboxKind,
 } from "./auth-flow"
@@ -575,6 +575,13 @@ export async function listOwners() {
  * the durable outbox. >72-byte input is refused (bcrypt truncation).
  */
 async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext: string) {
+  // Validate before constructing the DB client: an unauthorized actor
+  // or unacceptable (>72-byte) password keeps the clean generic 403
+  // even when DATABASE_URL is unset (GPT 8290521018 P3).
+  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
+    throw new AuthError("You are not authorized for this action", 403)
+  if (!stepUpPasswordAcceptable(stepUpPassword))
+    throw new AuthError("Step-up authentication required", 403)
   const sql = database()
   const result = await verifyStepUpFlow(actor, stepUpPassword, rawContext, {
     reserve: (actorId) => dbRateLimitReserve(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS),
@@ -584,10 +591,11 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
       return rows[0]?.password_hash ?? null
     },
     comparePassword: (password, hash) => bcrypt.compare(password, hash),
+    // Audit failure propagates to the flow, which emits the
+    // workbench-stepup-audit-failed operational signal; it is never
+    // silently swallowed here.
     audit: async (actorId, action, context) => {
       await sql.query(STEP_UP_AUDIT_SQL, [randomUUID(), actorId, action, context])
-        .catch(() => console.error(JSON.stringify({
-          event: "workbench-stepup-audit-failed", actorId })))
     },
     notifyThreshold: async (_actorId, context) => {
       // Cap reached: alert every owner once (outbox-backed, non-secret).
@@ -599,6 +607,8 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
     dummyHash: DUMMY_PASSWORD_HASH,
     logFailure: (actorId, context, reason) => console.error(JSON.stringify({
       event: "workbench-stepup-failed", actorId, context, reason })),
+    logOperational: (event, actorId, context) => console.error(JSON.stringify({
+      event, actorId, context })),
   })
   if (!result.ok)
     throw new AuthError(

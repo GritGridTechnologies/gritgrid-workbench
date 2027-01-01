@@ -240,6 +240,11 @@ export type StepUpDeps = {
   notifyThreshold: (actorId: string, context: string) => Promise<void>
   dummyHash: string
   logFailure?: (actorId: string, context: string, reason: string) => void
+  /** Reliable operational signal for audit/notify/release/reserve
+   * failures (console.error event in production). Best-effort: a
+   * throwing signal must never suppress audit/notification or turn
+   * a failure into a success. */
+  logOperational?: (event: string, actorId: string, context: string) => void
 }
 export type StepUpResult =
   | { ok: true }
@@ -267,30 +272,69 @@ export async function verifyStepUpFlow(
   if (!stepUpPasswordAcceptable(stepUpPassword))
     return { ok: false, reason: "required" }
   const context = sanitizeAuditDetail(rawContext)
-  const reservation = await deps.reserve(actor.id)
-  const disposition = stepUpAttemptDisposition(reservation.count)
-  if (disposition.blocked) {
-    await deps.release(actor.id, reservation.windowStart).catch(() => undefined)
-    deps.logFailure?.(actor.id, context, "rate-limited")
-    await deps.audit(actor.id, disposition.auditAction, context).catch(() => undefined)
+  // Best-effort logging: a throwing logger/signal can never suppress
+  // durable audit or threshold notification (GPT 8290521018 P2).
+  const logFailure = (reason: string) => {
+    try { deps.logFailure?.(actor.id, context, reason) } catch { /* best-effort */ }
+  }
+  const logOperational = (event: string) => {
+    try { deps.logOperational?.(event, actor.id, context) } catch { /* best-effort */ }
+  }
+  const audit = async (action: string, detail: string) => {
+    try { await deps.audit(actor.id, action, detail) }
+    catch { logOperational("workbench-stepup-audit-failed") }
+  }
+  const release = async (windowStart: string | null) => {
+    try { await deps.release(actor.id, windowStart) }
+    catch { logOperational("workbench-stepup-release-failed") }
+  }
+  let reservation: { count: number; windowStart: string | null }
+  try {
+    reservation = await deps.reserve(actor.id)
+  } catch {
+    // No reservation was taken: nothing to release, generic 403,
+    // fault audited (best-effort if the same DB is down) + signal.
+    logFailure("reserve-fault")
+    logOperational("workbench-stepup-reserve-failed")
+    await audit("step-up-failed", `${context} fault:reserve`.trim())
     return { ok: false, reason: "required" }
   }
-  const hash = await deps.passwordHash(actor.id)
+  const disposition = stepUpAttemptDisposition(reservation.count)
+  if (disposition.blocked) {
+    await release(reservation.windowStart)
+    logFailure("rate-limited")
+    await audit(disposition.auditAction, context)
+    return { ok: false, reason: "required" }
+  }
+  let hash: string | null
   let ok = false
+  let faultStage = "password-hash"
   try {
+    hash = await deps.passwordHash(actor.id)
+    faultStage = "compare"
     ok = await deps.comparePassword(stepUpPassword, hash ?? deps.dummyHash)
   } catch {
-    await deps.release(actor.id, reservation.windowStart).catch(() => undefined)
+    // Infrastructure fault, not a mismatch: window-fenced release so
+    // the cap is not burned, durable fault audit, generic 403. No
+    // threshold notification: the released reservation never held
+    // the cap, so a later real 20th failure still notifies once.
+    await release(reservation.windowStart)
+    logFailure("fault")
+    logOperational("workbench-stepup-fault")
+    await audit("step-up-failed",
+      `${context} fault:${faultStage}`.trim())
     return { ok: false, reason: "required" }
   }
   if (hash && ok) {
-    await deps.release(actor.id, reservation.windowStart).catch(() => undefined)
+    await release(reservation.windowStart)
     return { ok: true }
   }
-  deps.logFailure?.(actor.id, context, "mismatch")
-  await deps.audit(actor.id, disposition.auditAction, context).catch(() => undefined)
-  if (disposition.notifyThreshold)
-    await deps.notifyThreshold(actor.id, context).catch(() => undefined)
+  logFailure("mismatch")
+  await audit(disposition.auditAction, context)
+  if (disposition.notifyThreshold) {
+    try { await deps.notifyThreshold(actor.id, context) }
+    catch { logOperational("workbench-stepup-notify-failed") }
+  }
   return { ok: false, reason: "required" }
 }
 
