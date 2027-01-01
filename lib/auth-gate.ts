@@ -1,3 +1,5 @@
+import { parseWorkbenchBaseUrl } from "./base-url.ts"
+
 /**
  * Pure login-first gate decisions (unit-testable, no secrets, no I/O).
  *
@@ -128,11 +130,10 @@ export function isTrustedRequestOrigin(
   nodeEnv?: string,
 ): boolean {
   if (!configuredBaseUrl?.trim()) return nodeEnv !== "production"
-  try {
-    return new URL(configuredBaseUrl).origin === requestOrigin
-  } catch {
-    return false
-  }
+  // Same shared validator as emailed token links: an invalid
+  // configured value (userinfo/http/path/garbage) fails closed.
+  const origin = parseWorkbenchBaseUrl(configuredBaseUrl, nodeEnv)
+  return origin !== null && origin === requestOrigin
 }
 
 export type SessionVerifyFetch = (

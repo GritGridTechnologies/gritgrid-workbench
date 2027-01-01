@@ -378,7 +378,15 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
     return
   }
   let links = "Open the Workbench pending-approvals queue to decide."
-  if (secret) {
+  let origin: string | null = null
+  try {
+    origin = baseUrl()
+  } catch {
+    // Fail closed: no approval token is minted for a link that
+    // cannot be built on the validated origin.
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "base-url-invalid" }))
+  }
+  if (secret && origin) {
     const sql = database()
     const exp = Date.now() + 7 * 24 * 60 * 60 * 1000
     const urls: string[] = []
@@ -386,7 +394,7 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
       const nonce = randomUUID()
       await sql`INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES (${nonce}, ${user.id}, ${action}, ${new Date(exp)})`
       const token = signApprovalToken({ userId: user.id, action, nonce, exp }, secret)
-      urls.push(`${action === "approve" ? "Approve" : "Reject"}: ${baseUrl()}/approve?token=${encodeURIComponent(token)}`)
+      urls.push(`${action === "approve" ? "Approve" : "Reject"}: ${origin}/approve?token=${encodeURIComponent(token)}`)
     }
     links = urls.join("\n") + "\nLinks expire in 7 days and work once."
   } else {
@@ -562,6 +570,17 @@ export async function changePasswordWithResetToken(
 export async function requestPasswordReset(email: string) {
   const row = await findUserByEmail(email)
   if (!forgotPasswordEligible(row ? { status: row.status, mustChangePassword: row.must_change_password } : null) || !emailConfigured()) return
+  let origin: string
+  try {
+    // Validate before invalidating/minting any reset token: a
+    // misconfigured base URL must not burn the existing token or
+    // mint one whose link points at the wrong host. Generic
+    // resolution either way (no enumeration).
+    origin = baseUrl()
+  } catch {
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "base-url-invalid" }))
+    return
+  }
   const sql = database()
   // Invalidate only prior FORGOT_PASSWORD tokens; issuance eligibility
   // (Active, not must-change) was checked above and is re-checked at
@@ -570,7 +589,7 @@ export async function requestPasswordReset(email: string) {
   const resetToken = randomBytes(32).toString("base64url")
   const resetId = randomUUID()
   await sql`INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES (${resetId}, ${row.id}, ${hashToken(resetToken)}, 'FORGOT_PASSWORD', ${new Date(Date.now() + PASSWORD_RESET_TTL_MS)})`
-  const msg = emailMessages.passwordReset(`${baseUrl()}/reset-password#token=${resetToken}`)
+  const msg = emailMessages.passwordReset(`${origin}/reset-password#token=${resetToken}`)
   const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)
   if (!result.sent) {
     // Email failed: kill exactly the token just minted, nothing else.
