@@ -241,6 +241,7 @@ async function stepUpHarness() {
   await db.query("UPDATE workbench_users SET password_hash='hash-'||id")
   const compares = new Map<string, number>()
   const notifications: Array<[string, string]> = []
+  const operational: Array<[string, string]> = []
   const keyHash = (actorId: string) =>
     createHash("sha256").update(`ratelimit:stepup:${actorId}`).digest("hex")
   const deps = {
@@ -268,6 +269,7 @@ async function stepUpHarness() {
       notifications.push([actorId, context])
     },
     dummyHash: "dummy",
+    logOperational: (event: string, actorId: string) => { operational.push([event, actorId]) },
   }
   const actor = (id: string) => ({ id, role: "OWNER", status: "Active" })
   const attempt = (id: string, password: string, ctx = "request-reject:REQ-1") =>
@@ -283,7 +285,7 @@ async function stepUpHarness() {
        WHERE actor_id=$1 ORDER BY created_at, detail`, [id])
     return r.rows as Array<{ action: string; detail: string }>
   }
-  return { db, attempt, storedCount, auditRows, compares, notifications, keyHash }
+  return { db, attempt, storedCount, auditRows, compares, notifications, operational, keyHash, deps, actor }
 }
 
 test("step-up integration: 19/20/21+ end-to-end both owners, notify once, blocked never compared", async () => {
@@ -366,5 +368,88 @@ test("step-up integration: real fixed-window rollover resets count and re-arms o
     assert.equal(h.notifications.length, 2, "exactly one new threshold notification in new window")
     await h.attempt("USR-owner1", "wrong-password")
     assert.equal(h.notifications.length, 2, "blocked in new window does not re-notify")
+  } finally { await h.db.close() }
+})
+
+
+test("step-up fault injection: reserve/hash/compare/audit/notify/log faults at counts 1 and 20, both owners", async () => {
+  const h = await stepUpHarness()
+  const faults = ["reserve", "passwordHash", "comparePassword", "audit", "notifyThreshold", "logFailure"] as const
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      for (const preset of [0, 19]) {
+        for (const fault of faults) {
+          await h.db.query("DELETE FROM workbench_rate_limits")
+          h.notifications.length = 0; h.operational.length = 0
+          for (let i = 0; i < preset; i++) await h.attempt(id, "wrong-password")
+          h.notifications.length = 0; h.operational.length = 0
+          const boom = async () => { throw new Error(`fault-${fault}`) }
+          const deps: any = { ...h.deps }
+          if (fault === "logFailure") deps.logFailure = () => { throw new Error("log boom") }
+          else deps[fault] = boom
+          const ctx = `ctx:fault-${id}-${preset}-${fault}`
+          const r = await verifyStepUpFlow(h.actor(id), "wrong-password", ctx, deps)
+          assert.deepEqual(r, { ok: false, reason: "required" }, `${id} preset=${preset} ${fault}`)
+          const stored = await h.storedCount(id)
+          const rows = (await h.auditRows(id)).filter((x) => x.detail.startsWith(ctx))
+          const notified = h.notifications.filter(([a]) => a === id).length
+          const ops = h.operational.filter(([, a]) => a === id).map(([e]) => e)
+          if (fault === "reserve") {
+            assert.equal(stored, preset, "reserve fault takes no slot")
+            assert.deepEqual(rows.map((x) => x.detail), [`${ctx} fault:reserve`])
+            assert.equal(notified, 0); assert.ok(ops.includes("workbench-stepup-reserve-failed"))
+          } else if (fault === "passwordHash" || fault === "comparePassword") {
+            assert.equal(stored, preset, `${fault} fault releases reservation, cap not burned`)
+            assert.deepEqual(rows.map((x) => x.detail),
+              [`${ctx} fault:${fault === "passwordHash" ? "password-hash" : "compare"}`])
+            assert.equal(notified, 0, "released fault never holds cap, no threshold notify")
+            assert.ok(ops.includes("workbench-stepup-fault"))
+          } else if (fault === "audit") {
+            assert.equal(stored, preset + 1); assert.equal(rows.length, 0)
+            assert.equal(notified, preset === 19 ? 1 : 0, "audit fault cannot suppress notify")
+            assert.ok(ops.includes("workbench-stepup-audit-failed"))
+          } else if (fault === "notifyThreshold") {
+            assert.equal(stored, preset + 1); assert.equal(rows.length, 1, "audit persists despite notify fault")
+            if (preset === 19) assert.ok(ops.includes("workbench-stepup-notify-failed"))
+          } else {
+            assert.equal(stored, preset + 1); assert.equal(rows.length, 1,
+              "throwing logger cannot suppress durable audit")
+            assert.equal(notified, preset === 19 ? 1 : 0,
+              "throwing logger cannot suppress threshold notification")
+          }
+        }
+      }
+      // Success-path release failure: still succeeds, operational signal restored.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      h.operational.length = 0
+      const deps: any = { ...h.deps, release: async () => { throw new Error("release boom") } }
+      assert.deepEqual(await verifyStepUpFlow(h.actor(id), "correct-password", "ctx:ok", deps), { ok: true })
+      assert.ok(h.operational.some(([e, a]) => e === "workbench-stepup-release-failed" && a === id),
+        `${id} release failure signalled`)
+    }
+  } finally { await h.db.close() }
+})
+
+test("step-up early returns reserve nothing; null hash uses dummy and fails, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      assert.deepEqual(await verifyStepUpFlow({ id, role: "MANAGER", status: "Active" },
+        "correct-password", "ctx:x", h.deps), { ok: false, reason: "unauthorized" })
+      assert.deepEqual(await h.attempt(id, "x".repeat(73)), { ok: false, reason: "required" },
+        ">72-byte password refused before reserve")
+      assert.equal(await h.storedCount(id), 0, "unauthorized/unacceptable reserve nothing")
+      // Null hash (forced rotation): dummy-hash compare, correct password still fails.
+      await h.db.query("UPDATE workbench_users SET must_change_password=TRUE WHERE id=$1", [id])
+      assert.deepEqual(await h.attempt(id, "correct-password"), { ok: false, reason: "required" })
+      assert.equal(h.compares.get("dummy"), id === "USR-owner1" ? 1 : 2, "dummy hash compared")
+      assert.equal(await h.storedCount(id), 1)
+      await h.db.query("UPDATE workbench_users SET must_change_password=FALSE WHERE id=$1", [id])
+    }
+    const server = read("lib/auth-server.ts")
+    const fn = server.slice(server.indexOf("async function verifyStepUp"))
+    assert.ok(fn.indexOf("stepUpPasswordAcceptable") < fn.indexOf("database()"),
+      "actor/password validated before DB construction")
+    assert.match(server, /workbench-stepup-release-failed|logOperational/)
   } finally { await h.db.close() }
 })
