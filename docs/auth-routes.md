@@ -29,3 +29,47 @@ accounts only. Reset tokens carry a persisted purpose
 (`FORCED_FIRST_LOGIN` vs `FORGOT_PASSWORD`, migration 0002) enforced at
 issuance and consumption with account-state re-check. No flow bypasses
 owner approval.
+
+## Login-first entry gate
+
+Dashboard pages (`/`, `/dashboard`, `/agents`, `/approvals`, `/artifacts`,
+`/ceo`, `/pending`, `/providers`, `/tasks`, `/workflows`) require a real
+server-side session before the page renders: `middleware.ts` redirects
+signed-out requests to `/login?next=<original path>`, and a presented
+`gg_session` cookie is verified against `GET /api/auth/session`
+(hashed-token DB lookup, Active account, expiry) — cookie presence alone
+never grants entry, and any verification failure fails closed to
+`/login`. Only `/login`, `/signup`, `/forgot-password`,
+`/reset-password` and `/approve` are reachable signed out; none of them
+issues a session by itself. API routes keep their own server-side
+session/role checks. There is no guest/dashboard bypass link.
+
+Auth is Workbench-server-side (Neon PostgreSQL user store, bcrypt-12
+password hashes, hashed session/OTP/reset tokens, Resend email); the
+Render backend (`https://gritgrid-ai.onrender.com`) has no user
+login/password/reset endpoints and is reached only through the
+authenticated server-side proxy with server-only bearer tokens. No
+credentials, OTPs or reset tokens are stored in GitHub, logs, or browser
+storage; reset tokens travel in the URL fragment and are single-use,
+15-minute, purpose-bound, and invalidate all sessions on use.
+
+## Owner blockers before this can go live (no code substitute)
+
+1. Production env in the hosting provider (values entered by the owner
+   there, never in GitHub/chat): `DATABASE_URL`, `WORKBENCH_AUTH_SECRET`
+   (>=32 random chars), `RESEND_API_KEY`, `WORKBENCH_EMAIL_FROM` (sender
+   on the Resend-verified `gritgrid.in` domain), `WORKBENCH_OWNER_EMAIL`,
+   `WORKBENCH_BASE_URL`, `GRITGRID_AI_API_URL=https://gritgrid-ai.onrender.com`,
+   `GRITGRID_AI_API_TOKEN`, `GRITGRID_AI_APPROVER_TOKEN`. Without the
+   Resend pair, OTP/reset email fails closed and nobody can sign in or
+   reset a password.
+2. Apply auth migrations (`npm run db:migrate`, schema v3) to the
+   production Neon database.
+3. Provision the first owner account owner-side
+   (`scripts/seed-owners.mjs` with `OWNER_SEED_EMAILS` in an
+   owner-controlled terminal; temporary password shown once there, then
+   forced set-permanent-password after emailed OTP at first login), or
+   confirm an existing Active owner row.
+4. Merge/deploy gate: this stack is draft; production deploy needs the
+   usual exact-head review + CI + owner approval. Until then the live
+   site does not have this gate or the PR #12+ auth flows.
