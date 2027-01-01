@@ -108,16 +108,15 @@ export function isAllowedAiMethodPath(method: string, path: string): boolean {
  * fails closed pre-upstream; nothing is stripped or truncated, since
  * silently widening a result set is worse than a visible 400.
  * Approvals status excludes the backend "consumed" value: the client
- * contract is pending/approved/rejected only. Limit ceiling 1000
- * (R159) vs 100 (R162) and the status vocabularies remain GPT
- * dispositions owed; the bounds here are the conservative build-core
- * choice and must be revisited if GPT rules otherwise.
+ * contract is pending/approved/rejected only. Limit ceiling is 100
+ * per GPT disposition on #50 (comment 8280015039): limit=100 is
+ * accepted, 101 and above fail closed pre-upstream.
  */
 export type ProxyQueryResult = { ok: true; search: string } | { ok: false }
 
 const MAX_RAW_SEARCH_LENGTH = 1024
 const MAX_MEMORY_QUERY_LENGTH = 256
-const MAX_LIMIT = 1000
+const MAX_LIMIT = 100
 // C0/C1 controls, DEL, bidi overrides/isolates and directional marks
 // must never ride a forwarded query value into upstream logs.
 const FORBIDDEN_QUERY_CHARS =

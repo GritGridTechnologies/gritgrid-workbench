@@ -1,7 +1,7 @@
 # Dashboard ↔ backend contract (Workbench → Render)
 
 Status: contract of record for the draft Workbench stack (stacked
-successor on gritgrid-workbench #49). This document describes what the Workbench
+successor on gritgrid-workbench #50). This document describes what the Workbench
 proxy will forward today; it is not proof of live authenticated
 integration. Authenticated/backend-linked E2E remains NOT VERIFIED
 until an owner-controlled session completes the smoke checklist at
@@ -24,7 +24,7 @@ authorised by this document.
   verbatim (`validateProxyQuery` in `lib/ceo-centre.ts`): only
   `GET tasks?status`, `GET memory?query`, `GET approvals?status`
   (pending/approved/rejected only) and `GET events|runs?limit`
-  (1-1000) may carry a parameter, each value-validated and the
+  (1-100) may carry a parameter, each value-validated and the
   forwarded search canonically rebuilt. Every other shape accepts
   no query parameters. Unknown, duplicate, malformed, encoded-key,
   oversized (raw search over 1024 chars) or control/bidi-bearing
