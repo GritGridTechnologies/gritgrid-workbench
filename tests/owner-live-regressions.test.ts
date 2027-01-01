@@ -736,7 +736,7 @@ test("dispatch seam: cleanup sync retry re-syncs UI; persistent fault signalled"
     latch: latch2, id: "ceo", ui: ui2,
     action: async () => "created",
     isOutcomeUnknown: () => true,
-    onUiSyncError: (error, phase) => { signals.push([String(error), phase]) },
+    onUiSyncError: (error: unknown, phase: string) => { signals.push([String(error), phase]) },
   }), { dispatched: true, value: "created" })
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(signals.length, 1)
@@ -1570,7 +1570,7 @@ test("#60 carry: cleanup retry generation-skip signals the fault", async () => {
     latch, id: "outer", ui,
     action: async () => "done",
     isOutcomeUnknown: () => true,
-    onUiSyncError: (error, phase) => { signals.push([String(error), phase]) },
+    onUiSyncError: (error: unknown, phase: string) => { signals.push([String(error), phase]) },
   }), { dispatched: true, value: "done" })
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.deepEqual(await sibling, { dispatched: true, value: "sibling-done" })
@@ -1613,7 +1613,7 @@ test("#60 carry: residual verdict shapes fail closed", async () => {
   const latch3 = new MutationLatch()
   await assert.rejects(dispatchWithLatch(latch3,
     async () => { throw mutated },
-    (error) => {
+    (error: unknown) => {
       ;(error as Record<string, unknown>).outcomeUnknown = true
       return false
     }),
@@ -1623,7 +1623,7 @@ test("#60 carry: residual verdict shapes fail closed", async () => {
   const latch4 = new MutationLatch()
   await assert.rejects(dispatchWithLatch(latch4,
     async () => { throw statusError },
-    (error) => {
+    (error: unknown) => {
       ;(error as Record<string, unknown>).outcomeUnknown = false
       return false
     }),
