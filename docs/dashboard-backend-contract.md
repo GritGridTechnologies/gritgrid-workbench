@@ -1,7 +1,7 @@
 # Dashboard ↔ backend contract (Workbench → Render)
 
 Status: contract of record for the draft Workbench stack (stacked
-successor on gritgrid-workbench #50). This document describes what the Workbench
+successor on gritgrid-workbench #51). This document describes what the Workbench
 proxy will forward today; it is not proof of live authenticated
 integration. Authenticated/backend-linked E2E remains NOT VERIFIED
 until an owner-controlled session completes the smoke checklist at
@@ -54,7 +54,16 @@ authorised by this document.
   (5xx/408/429, timeout, network, invalid/empty/scalar JSON 2xx,
   304) is outcome-unknown — check persisted state, do not resubmit
   blindly. Definitive 204/205 succeed with no body. Read 429 passes
-  through with a numeric Retry-After clamped to 1–300s.
+  through with a numeric Retry-After clamped to 1–300s. A definite
+  upstream 4xx (incl. read 408/429 and mutation 425) keeps its
+  status but its body is never forwarded verbatim: the proxy
+  substitutes a canonical Workbench detail, so upstream detail
+  cannot echo request data or internal diagnostics to the browser
+  (upstream 401 and approval-decision 403 keep their existing
+  backend-auth diagnostics; Workbench-generated pre-forward
+  diagnostics are unchanged). The browser client's `AiApiError`
+  carries `outcomeUnknown`, true only for ambiguous mutations, so
+  classifiers need not infer retry safety from status alone.
 
 ## Forwarded shapes and roles
 
