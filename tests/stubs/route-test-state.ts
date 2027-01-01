@@ -10,6 +10,9 @@ export interface RouteTestState {
   upstreamBody?: string
   upstreamHeaders?: Record<string, string>
   upstreamError?: string
+  /** Pending-approvals route recording (second-owner tests). */
+  promotionCalls?: Array<{ actorId: string; actorRole: string; userId: string }>
+  decideCalls?: Array<{ userId: string; action: string }>
 }
 
 const KEY = "__aiProxyRouteTestState"

@@ -11,7 +11,8 @@ import {
   verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
   OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
   validateNewPassword, forgotPasswordEligible, type AccountStatus,
-  type PasswordResetPurpose,
+  type PasswordResetPurpose, OWNER_PROMOTION_SQL, ownerPromotionOutcome,
+  type OwnerPromotionRow,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
 import {
@@ -446,6 +447,99 @@ export async function listPendingUsers() {
 export async function decidePendingUser(userId: string, action: "approve" | "reject") {
   await verifyAuthSchema()
   return applyDecision(userId, action)
+}
+
+/** Active non-owner accounts an owner may promote, plus current owners
+ *  so the queue can show exactly who already holds owner authority.
+ *  Only ever returned behind requireRole(["OWNER"]) at the route. */
+export async function listPromotableUsers() {
+  await verifyAuthSchema()
+  const sql = database()
+  return (await sql`SELECT id, name, email, role, created_at FROM workbench_users WHERE status = 'Active' AND role IN ('MANAGER', 'EMPLOYEE') AND must_change_password = FALSE ORDER BY created_at ASC LIMIT 100`) as Array<{ id: string; name: string; email: string; role: Role; created_at: string }>
+}
+
+export async function listOwners() {
+  await verifyAuthSchema()
+  const sql = database()
+  return (await sql`SELECT id, name, email, created_at FROM workbench_users WHERE status = 'Active' AND role = 'OWNER' ORDER BY created_at ASC LIMIT 100`) as Array<{ id: string; name: string; email: string; created_at: string }>
+}
+
+/**
+ * Promote an account to OWNER (second-owner path). The actor must be
+ * the session user resolved by requireRole(["OWNER"]) at the route;
+ * the SQL additionally re-verifies the actor row (Active OWNER, not in
+ * forced password change) in the same statement as the transition, so
+ * authority never rests on the in-process object alone. There is no
+ * email-token, temporary-password or self-service path to OWNER:
+ * decideByToken/applyDecision only flip Pending -> Active/Rejected and
+ * never touch role.
+ *
+ * One atomic statement (OWNER_PROMOTION_SQL in lib/auth-flow.ts):
+ * Pending -> Active+OWNER, or Active MANAGER/EMPLOYEE -> OWNER, with
+ * the target's sessions revoked and outstanding approval/OTP/reset
+ * tokens invalidated in the same commit (see auth-flow for the
+ * session/audit decisions). Already-OWNER is an idempotent no-op that
+ * revokes nothing. Rejected/Disabled/Unverified/must-change targets
+ * and non-owner actors fail closed with no state change.
+ *
+ * ownerEmail() stays singular (WORKBENCH_OWNER_EMAIL): sign-up
+ * approval-request mail still goes only to that mailbox. Notifying
+ * every owner would mean minting per-recipient single-use approval
+ * tokens for each owner row — a separate security-reviewed slice, not
+ * folded in here; the second owner decides from the pending queue.
+ */
+export async function promoteUserToOwner(actor: AuthUser, userId: string) {
+  if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
+    throw new AuthError("You are not authorized for this action", 403)
+  if (typeof userId !== "string" || !userId.trim() || userId.length > 200)
+    throw new Error("This account cannot be promoted to owner.")
+  await verifyAuthSchema()
+  const sql = database()
+  const rows = (await sql.query(OWNER_PROMOTION_SQL, [actor.id, userId])) as OwnerPromotionRow[]
+  const row = rows[0]
+  if (!row) throw new Error("This account cannot be promoted to owner.")
+  const outcome = ownerPromotionOutcome(actor.id, row)
+  // Structured audit event per attempt (ids + transition only, no
+  // email/name). No audit table exists and this slice adds no
+  // migration; durable audit is an explicit residual.
+  console.info(
+    JSON.stringify({
+      event: "workbench-owner-promotion",
+      actorId: actor.id,
+      targetId: row.target_id,
+      fromRole: row.from_role,
+      fromStatus: row.from_status,
+      outcome: outcome.kind,
+      ...(outcome.kind === "denied" ? { reason: outcome.reason } : {}),
+      revokedSessions: row.revoked_sessions,
+      invalidatedApprovalTokens: row.invalidated_approval_tokens,
+      consumedOtps: row.consumed_otps,
+      invalidatedResets: row.invalidated_resets,
+    }),
+  )
+  if (outcome.kind === "denied") {
+    if (outcome.reason === "actor-not-owner")
+      throw new AuthError("You are not authorized for this action", 403)
+    throw new Error("This account cannot be promoted to owner.")
+  }
+  if (outcome.kind === "already-owner")
+    return { status: "Active" as const, role: "OWNER" as const, promoted: false, alreadyOwner: true, emailSent: false }
+  // Promotion stands even if mail fails; report emailSent truthfully
+  // (same M5 rule as applyDecision). No token/link secret in this mail.
+  let emailSent = false
+  if (row.target_email) {
+    const name = sanitizeDisplayName(row.target_name ?? "")
+    const result = await sendEmail(
+      "acceptance",
+      row.target_email,
+      "Your GritGrid Workbench account now has owner access",
+      `Hi ${name}, an owner granted your GritGrid Workbench account owner access. ` +
+        `Sign in again with the email and password you registered; a one-time code will be emailed at sign-in. ` +
+        `If you did not expect this, tell the owner immediately.`,
+    )
+    emailSent = result.sent
+  }
+  return { status: "Active" as const, role: "OWNER" as const, promoted: true, alreadyOwner: false, emailSent }
 }
 
 export async function getSession(): Promise<AuthSession | null> {
