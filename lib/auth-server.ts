@@ -21,7 +21,7 @@ import {
   FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
-  stepUpPasswordAcceptable, STEP_UP_MAX_ATTEMPTS, STEP_UP_WINDOW_SECONDS,
+  stepUpPasswordAcceptable, stepUpAttemptDisposition, STEP_UP_WINDOW_SECONDS,
   STEP_UP_AUDIT_SQL, validId, sanitizeAuditDetail, dedupeRecipients,
   isNotificationOutboxKind,
 } from "./auth-flow"
@@ -601,15 +601,22 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
   // reservation instead of inflating the count.
   const reservation = await dbRateLimitReserve(
     `stepup:${actor.id}`, STEP_UP_WINDOW_SECONDS)
-  if (reservation.count > STEP_UP_MAX_ATTEMPTS) {
+  const disposition = stepUpAttemptDisposition(reservation.count)
+  const sql = database()
+  if (disposition.blocked) {
     await dbRateLimitRelease(`stepup:${actor.id}`, reservation.windowStart)
       .catch(() => undefined)
     console.error(JSON.stringify({
       event: "workbench-stepup-failed", actorId: actor.id, context, reason: "rate-limited",
     }))
+    // Blocked attempts are durably audited too (#83 P2), not
+    // console-only; no repeat threshold notification per window.
+    await sql.query(STEP_UP_AUDIT_SQL,
+      [randomUUID(), actor.id, disposition.auditAction, context])
+      .catch(() => console.error(JSON.stringify({
+        event: "workbench-stepup-audit-failed", actorId: actor.id })))
     throw new AuthError("Step-up authentication required", 403)
   }
-  const sql = database()
   const rows = (await sql`SELECT password_hash FROM workbench_users WHERE id = ${actor.id} AND role = 'OWNER' AND status = 'Active' AND must_change_password = FALSE LIMIT 1`) as Array<{ password_hash: string }>
   let ok = false
   try {
@@ -632,11 +639,10 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
     event: "workbench-stepup-failed", actorId: actor.id, context, reason: "mismatch",
   }))
   await sql.query(STEP_UP_AUDIT_SQL,
-    [randomUUID(), actor.id,
-     reservation.count >= STEP_UP_MAX_ATTEMPTS ? "step-up-rate-limited" : "step-up-failed",
-     context]).catch(() => console.error(JSON.stringify({
-       event: "workbench-stepup-audit-failed", actorId: actor.id })))
-  if (reservation.count >= STEP_UP_MAX_ATTEMPTS) {
+    [randomUUID(), actor.id, disposition.auditAction, context])
+    .catch(() => console.error(JSON.stringify({
+      event: "workbench-stepup-audit-failed", actorId: actor.id })))
+  if (disposition.notifyThreshold) {
     // Cap reached: alert every owner once (outbox-backed, non-secret).
     await notifyOwnersAndTarget(actor, null,
       "Workbench step-up attempts blocked",

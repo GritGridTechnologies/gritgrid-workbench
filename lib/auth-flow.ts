@@ -156,6 +156,29 @@ export function stepUpPasswordAcceptable(password: unknown): password is string 
 export const STEP_UP_MAX_ATTEMPTS = 20
 export const STEP_UP_WINDOW_SECONDS = 900
 
+/** Boundary disposition for a reserved step-up attempt (#83 P2).
+ * Reservation counts 1..MAX are EVALUATED against the password, so
+ * a mismatch there is 'step-up-failed' — including the MAXth, which
+ * was still evaluated; it merely reaches the cap, so it (and only
+ * it, once per fixed window) triggers the owner notification.
+ * Counts above MAX are BLOCKED before evaluation and audit as
+ * 'step-up-rate-limited' with no repeat notification. A new fixed
+ * window restarts the count at 1, so the threshold notification
+ * fires once per window. Identical for both owners. */
+export function stepUpAttemptDisposition(reservationCount: number): {
+  blocked: boolean
+  auditAction: "step-up-failed" | "step-up-rate-limited"
+  notifyThreshold: boolean
+} {
+  if (reservationCount > STEP_UP_MAX_ATTEMPTS)
+    return { blocked: true, auditAction: "step-up-rate-limited", notifyThreshold: false }
+  return {
+    blocked: false,
+    auditAction: "step-up-failed",
+    notifyThreshold: reservationCount === STEP_UP_MAX_ATTEMPTS,
+  }
+}
+
 /** Strict identifier shape for user/request ids (R491-1): generated
  * ids are `USR-<uuid>` / `<uuid>`; anything with whitespace, CR/LF,
  * ANSI/control characters or separators is refused before it can
