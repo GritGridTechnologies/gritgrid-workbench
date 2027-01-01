@@ -27,7 +27,7 @@ import test, { before, after } from "node:test"
 import bcrypt from "bcryptjs"
 import { PGlite } from "@electric-sql/pglite"
 // @ts-expect-error plain-JS helpers shared with the operator scripts
-import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "../../scripts/owner-provisioning.mjs"
+import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, decideBootstrapSeed } from "../../scripts/owner-provisioning.mjs"
 
 register("./module-hooks.mjs", import.meta.url)
 
@@ -119,8 +119,9 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
     "SELECT email FROM workbench_users WHERE LOWER(email) = ANY($1)",
     [emails],
   )
-  const plan = planProvisioning(emails, existing.map((r: any) => r.email))
-  assert.deepEqual(plan.map((p: any) => p.action), ["create", "create"])
+  const decision = decideBootstrapSeed(emails, existing.map((r: any) => r.email))
+  assert.equal(decision.action, "create")
+  assert.deepEqual(decision.createEmails, emails)
   const temporaryPasswords = emails.map(() => generateTemporaryPassword())
   ;(globalThis as any).__seededOwnerTempPassword = temporaryPasswords[1]
   const batch = await Promise.all(emails.map(async (email: string, i: number) => ({
@@ -142,9 +143,10 @@ test("seeded owners: initial pair atomically, bootstrap then expires, forced res
       [`USR-${randomUUID()}`, "Replacement", "replacement@example.test", "hash"])).rows
   })
   assert.equal(refused.length, 0)
-  // Rerun plan is a safe no-op for both accounts.
-  const rerun = planProvisioning(emails, emails)
-  assert.ok(rerun.every((p: any) => p.action === "skip-existing"))
+  // Rerun decision is a safe no-op for both accounts.
+  const rerun = decideBootstrapSeed(emails, emails)
+  assert.equal(rerun.action, "noop")
+  assert.deepEqual(rerun.createEmails, [])
   const seeded = await userRow("seeded-owner@example.test")
   assert.equal(seeded.role, "OWNER")
   assert.equal(seeded.status, "Active")
