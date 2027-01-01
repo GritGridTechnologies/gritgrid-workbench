@@ -162,12 +162,13 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
   assert.match(route, /isAllowedAiMethodPath\(request\.method, path\)/)
   assert.ok(route.indexOf("isAllowedAiMethodPath") < route.indexOf("await requireRole"))
   // OWNER session check precedes the upstream call, and no user-supplied
-  // auth headers are forwarded (route passes only method/body upstream).
+  // auth headers are forwarded (route passes only method/body/signal
+  // upstream; signal is the client-disconnect abort, R89).
   assert.ok(route.indexOf("await requireRole") < route.indexOf("proxyAiRequest("))
   // Header trust boundary (GPT 8275149709): the route may read ONLY
   // Origin / Sec-Fetch-Site / Content-Type, for pre-forward CSRF and
   // JSON checks. No other caller header is read, and the upstream
-  // init carries only method/body (server credential is attached by
+  // init carries only method/body/signal (server credential is attached by
   // proxyAiRequest itself) — caller Authorization/Cookie/X-* headers
   // are never copied upstream (route-level proof in
   // tests/ai-proxy-route.test.ts hostile-header regression).
@@ -175,7 +176,7 @@ test("auth gating: OWNER-only proxy + UI, exact allowlist, no approver token", (
     .map((m) => m[1]).sort()
   assert.deepEqual(headerReads, ["content-length", "content-type", "origin", "sec-fetch-site"])
   assert.doesNotMatch(route, /request\.headers(?!\.get\("(?:origin|sec-fetch-site|content-type|content-length)"\))/)
-  assert.match(route, /\{ method: request\.method, body: body \|\| undefined \}/)
+  assert.match(route, /\{ method: request\.method, body: body \|\| undefined, signal: request\.signal \}/)
   // Contract references cite #66 repository playback, never stale #65,
   // and state it is not a live API.
   for (const rel of ["../lib/workflow-events-client.ts", "../lib/ceo-centre.ts",

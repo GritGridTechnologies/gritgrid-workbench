@@ -129,7 +129,7 @@ test("failure classification never labels auth/config/contract as downtime", () 
 })
 
 import { readFileSync } from "node:fs"
-import { aiClient, AiApiError, BackendConfigError, proxyAiRequest } from "../lib/ai/client.ts"
+import { aiClient, AiApiError, BackendAbortedBeforeForwardError, BackendConfigError, MUTATION_REQUEST_TIMEOUT_MS, proxyAiRequest, REQUEST_TIMEOUT_MS } from "../lib/ai/client.ts"
 
 test("B4 contract: caller uses /workforce/status, never /workforce/metrics", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8")
@@ -971,4 +971,167 @@ test("proxy: real proxyAiRequest preserves clamped Retry-After on 429 only", asy
     globalThis.fetch = originalFetch
     process.env = saved
   }
+})
+
+// --- Astra R89 successor audit pins (gritgrid-ai Issue #70 8278349311) ---
+
+test("R89 proxy: already-aborted signal never forwards; invalid timeout budget fail-closed", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "test-token"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = (async () => { calls += 1; return new Response("{}", { headers: { "Content-Type": "application/json" } }) }) as typeof fetch
+  try {
+    const controller = new AbortController()
+    controller.abort()
+    await assert.rejects(
+      proxyAiRequest("/tasks", { method: "POST", signal: controller.signal }, "general"),
+      BackendAbortedBeforeForwardError,
+    )
+    await assert.rejects(
+      proxyAiRequest("/tasks", { signal: controller.signal }, "general"),
+      BackendAbortedBeforeForwardError,
+    )
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await assert.rejects(
+        proxyAiRequest("/tasks", { method: "POST" }, "general", bad),
+        BackendAbortedBeforeForwardError,
+        String(bad),
+      )
+    }
+    assert.equal(calls, 0, "aborted/expired-before-forward must never reach upstream")
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("R89 proxy: stalled response body hits hard deadline, cancel called and bounded", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "test-token"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  const { BackendOutcomeUnknownError } = await import("../lib/ai/client.ts")
+  try {
+    // Body stalls after a partial chunk and ignores the abort signal;
+    // cancel itself never settles. Deadline + bounded cancel must win.
+    let cancelCalls = 0
+    globalThis.fetch = (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new TextEncoder().encode('{"persisted":true')) },
+        cancel() { cancelCalls += 1; return new Promise<void>(() => undefined) },
+      }),
+      { headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    const started = Date.now()
+    await assert.rejects(
+      proxyAiRequest("/tasks/1/execute", { method: "POST" }, "general", 40),
+      BackendOutcomeUnknownError,
+    )
+    assert.ok(cancelCalls >= 1, "stalled body cancel must actually be called")
+    assert.ok(Date.now() - started < 2_000, "hard deadline + bounded cancel must not hang")
+    // Caller abort mid-flight with a signal-ignoring fetch is likewise hard.
+    globalThis.fetch = (async () => new Promise<Response>(() => undefined)) as typeof fetch
+    const controller = new AbortController()
+    const pending = proxyAiRequest("/tasks", { method: "POST", signal: controller.signal }, "general", 60_000)
+    setTimeout(() => controller.abort(), 10)
+    await assert.rejects(pending, BackendOutcomeUnknownError)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("R89 proxy: hung cancel on oversize 5xx body is bounded, outcome-unknown", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "test-token"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  const { BackendOutcomeUnknownError } = await import("../lib/ai/client.ts")
+  try {
+    let cancelCalls = 0
+    globalThis.fetch = (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new TextEncoder().encode("{}")) },
+        cancel() { cancelCalls += 1; return new Promise<void>(() => undefined) },
+      }),
+      { status: 503, headers: { "Content-Type": "application/json", "Content-Length": String(2 * 1024 * 1024) } },
+    )) as typeof fetch
+    const started = Date.now()
+    await assert.rejects(proxyAiRequest("/tasks", { method: "POST" }, "general"), BackendOutcomeUnknownError)
+    assert.equal(cancelCalls, 1)
+    assert.ok(Date.now() - started < 2_000, "awaited cancel must never hang the handler")
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("R89 pins: browser 304/scalar/status-0 mutation outcome-unknown; bare classifier unchanged", async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    // 304 behavioural (was source-regex only): mutation 504, read 502.
+    globalThis.fetch = (async () => new Response(null, { status: 304 })) as typeof fetch
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 504 && /outcome is unknown/.test(e.message))
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 502 && !/outcome is unknown/.test(e.message))
+    // Scalar JSON 2xx behavioural: mutation 504, read 502.
+    globalThis.fetch = (async () => new Response('"ok"', { status: 201, headers: { "Content-Type": "application/json" } })) as typeof fetch
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 504 && /outcome is unknown/.test(e.message))
+    globalThis.fetch = (async () => new Response('"ok"', { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch
+    await assert.rejects(aiClient.getTasks(),
+      (e: unknown) => e instanceof AiApiError && e.status === 502)
+    // Status-0 mutation (network failure after send): outcome-unknown
+    // message wins classification, never safe-to-retry unreachable.
+    globalThis.fetch = (async () => { throw new TypeError("fetch failed") }) as typeof fetch
+    await assert.rejects(aiClient.createTask({ title: "x" } as never),
+      (e: unknown) => e instanceof AiApiError && e.status === 0
+        && classifyBackendFailure(e.status, e.message).kind === "outcome-unknown")
+    // Bare classifier (no canonical detail) is read-context only and
+    // unchanged: 502/503/0 unreachable, message never says safe to retry.
+    for (const status of [502, 503, 0]) {
+      const failure = classifyBackendFailure(status)
+      assert.equal(failure.kind, "unreachable", String(status))
+      assert.doesNotMatch(failure.message, /safe to retry/i)
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("R89 pins: omitted method is fetch-default GET read; timeout slack strictly positive", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "test-token"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  try {
+    // Omitted method = GET per fetch contract: an upstream 503 read
+    // passes through as 503 (route/client mutations always pass an
+    // explicit method, so no mutation can take this path).
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "AI Workforce backend is unavailable" }),
+      { status: 503, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    const response = await proxyAiRequest("/tasks", {}, "general")
+    assert.equal(response.status, 503)
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+  const { MUTATION_UPSTREAM_TIMEOUT_MS, PROXY_REQUEST_BODY_TIMEOUT_MS, READ_UPSTREAM_TIMEOUT_MS } =
+    await import("../lib/workbench-helpers.ts")
+  assert.ok(REQUEST_TIMEOUT_MS > READ_UPSTREAM_TIMEOUT_MS, "read slack must be positive")
+  assert.ok(
+    MUTATION_REQUEST_TIMEOUT_MS > PROXY_REQUEST_BODY_TIMEOUT_MS + MUTATION_UPSTREAM_TIMEOUT_MS,
+    "mutation slack over body+upstream must be positive",
+  )
+  assert.equal(REQUEST_TIMEOUT_MS - READ_UPSTREAM_TIMEOUT_MS, 10_000)
+  assert.equal(MUTATION_REQUEST_TIMEOUT_MS - PROXY_REQUEST_BODY_TIMEOUT_MS - MUTATION_UPSTREAM_TIMEOUT_MS, 5_000)
 })
