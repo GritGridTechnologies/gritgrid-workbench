@@ -63,7 +63,11 @@
  * residual — see PR body); the generic path itself now refuses
  * (refresh not run) when the held pending intent is id-bearing,
  * so evidence binding is enforced by the seam, not caller
- * discipline. Reconcile holds seam depth across its refresh and
+ * discipline. An id-bearing intent without a non-empty
+ * `expectedStatuses` set is rejected at dispatch setup (definite
+ * not-sent, action never invoked): recording it would create an
+ * outcome-unknown no reconcile path could ever clear. Reconcile
+ * holds seam depth across its options snapshot, refresh and
  * evidence evaluation: nested/concurrent reconcile and dispatch
  * are refused while a refresh is in progress, and an
  * `already-clear` vouch is generation-bound to the exact epoch.
@@ -313,6 +317,16 @@ export class MutationLatch {
   /**
    * Acquire the latch, returning the ownership token that alone can
    * settle this acquisition, or null when dispatch is refused.
+   *
+   * @deprecated Prefer the dispatch seams (`dispatchWithLatch` /
+   * `dispatchBusyMutation`), which record an intent and classify
+   * outcomes. A manual acquisition records no intent, so an
+   * outcome-unknown settle from it can only be cleared by the
+   * legacy generic refresh — call-site audit (gritgrid-workbench
+   * #60 successor): no production component calls `acquire()` /
+   * `tryAcquire()`; the dashboard surfaces all dispatch through
+   * the seams, and manual acquire remains only for tests and
+   * legacy token-ownership checks.
    */
   acquire(): MutationLatchToken | null {
     return acquireInternal(stateOf(this))
@@ -509,6 +523,16 @@ export class BusyMutationOnSuccessTimeoutError<T> extends BusyMutationOnSuccessE
  */
 export const DEFAULT_ON_SUCCESS_TIMEOUT_MS = 30_000
 
+/**
+ * Default bound on a reconcile refresh. Reconcile holds seam
+ * depth across its refresh, so an unbounded hung refresh would
+ * refuse every dispatch/reconcile indefinitely; without an
+ * explicit `timeoutMs` the refresh is bounded by this deadline
+ * and a hung refresh returns `refresh-timeout` with the latch
+ * still held. Callers may pass a stricter/looser finite bound.
+ */
+export const DEFAULT_RECONCILE_TIMEOUT_MS = 30_000
+
 const MAX_TIMEOUT_MS = 2_147_483_647
 
 function timeoutMsValid(timeoutMs: unknown): timeoutMs is number {
@@ -668,9 +692,14 @@ function evidenceFault(
  *   stale refresh cannot clear the newer unknown it never examined.
  *   An idle-branch refresh likewise returns false if a new unknown
  *   (or any newer generation) arose during it.
- * - With `timeoutMs`, a hung refresh returns `refresh-timeout`,
- *   the latch stays held, and the late refresh result clears
- *   nothing. Without it the refresh is awaited as before.
+ * - A hung refresh returns `refresh-timeout` at `timeoutMs`
+ *   (default `DEFAULT_RECONCILE_TIMEOUT_MS`, never unbounded:
+ *   seam depth is held across the refresh), the latch stays
+ *   held, and the late refresh result clears nothing.
+ * - Options are snapshotted under seam depth before any phase
+ *   check, so a `timeoutMs` getter cannot acquire/settle/
+ *   dispatch reentrantly and have this reconcile clear the
+ *   epoch it just created.
  */
 async function reconcileCore(
   latch: MutationLatch,
@@ -683,59 +712,60 @@ async function reconcileCore(
   if (typeof fetchEvidence !== "function") {
     throw new TypeError("reconcileAfterRefresh refresh must be a function.")
   }
-  const timeoutMs = options?.timeoutMs
-  if (timeoutMs !== undefined && !timeoutMsValid(timeoutMs)) {
-    throw new TypeError("reconcileAfterRefresh timeoutMs must be a finite positive number.")
-  }
   if (state.seamDepth > 0 || state.notifyDepth > 0) {
     return { reconciled: false, reason: "dispatch-active", refreshRan: false }
   }
-  if (state.phase === "in-flight") {
-    return { reconciled: false, reason: "in-flight", refreshRan: false }
-  }
-  if (intent === null) {
-    // Generic refresh must not clear an id-bearing pending intent:
-    // that operation can only be reconciled by exact evidence.
-    // Enforced here, not by caller discipline; refresh not run.
-    if (state.phase === "outcome-unknown" &&
-        state.pendingIntent !== null && state.pendingIntent.id !== undefined) {
-      return { reconciled: false, reason: "evidence-mismatch", refreshRan: false }
-    }
-  } else {
-    // Evidence must answer for the operation actually held. It
-    // requires an outcome-unknown phase, a non-null recorded
-    // pending intent exactly equal to the caller's intent, an
-    // identifying id and a non-empty expected-status set. An idle
-    // latch, an unknown with no recorded intent, or an arbitrary
-    // caller intent is never cleared or vouched for, and the
-    // refresh is not run under a false premise.
-    if (state.phase !== "outcome-unknown" || state.pendingIntent === null ||
-        intent.id === undefined ||
-        intent.expectedStatuses === undefined || intent.expectedStatuses.length === 0 ||
-        !intentsEqual(state.pendingIntent, intent)) {
-      return { reconciled: false, reason: "evidence-mismatch", refreshRan: false }
-    }
-  }
-  const capturedGeneration = state.generation
-  const wasOutcomeUnknown = state.phase === "outcome-unknown"
-  // Hold seam depth across the refresh and the evidence
-  // evaluation: a refresh callback (or evidence getter) cannot
-  // nested-reconcile its own unknown away or dispatch/settle a
-  // newer mutation mid-refresh, and a concurrent reconcile or
-  // dispatch is refused while this refresh is in progress.
+  // Snapshot options (incl. a `timeoutMs` getter) under seam
+  // depth, before any phase check or refresh: a getter that
+  // acquires/settles/dispatches reentrantly is refused, so it
+  // cannot create an unknown epoch this same reconcile then
+  // clears, or steal the epoch it is meant to answer for. Seam
+  // depth is held from here across the phase/intent checks, the
+  // refresh and the evidence evaluation, and released in the
+  // `finally` below on every return path.
   state.seamDepth += 1
   try {
+    const requestedTimeoutMs = options?.timeoutMs
+    if (requestedTimeoutMs !== undefined && !timeoutMsValid(requestedTimeoutMs)) {
+      throw new TypeError("reconcileAfterRefresh timeoutMs must be a finite positive number.")
+    }
+    const timeoutMs = requestedTimeoutMs ?? DEFAULT_RECONCILE_TIMEOUT_MS
+    if (state.phase === "in-flight") {
+      return { reconciled: false, reason: "in-flight", refreshRan: false }
+    }
+    if (intent === null) {
+      // Generic refresh must not clear an id-bearing pending
+      // intent: that operation can only be reconciled by exact
+      // evidence. Enforced here, not by caller discipline;
+      // refresh not run.
+      if (state.phase === "outcome-unknown" &&
+          state.pendingIntent !== null && state.pendingIntent.id !== undefined) {
+        return { reconciled: false, reason: "evidence-mismatch", refreshRan: false }
+      }
+    } else {
+      // Evidence must answer for the operation actually held. It
+      // requires an outcome-unknown phase, a non-null recorded
+      // pending intent exactly equal to the caller's intent, an
+      // identifying id and a non-empty expected-status set. An
+      // idle latch, an unknown with no recorded intent, or an
+      // arbitrary caller intent is never cleared or vouched for,
+      // and the refresh is not run under a false premise.
+      if (state.phase !== "outcome-unknown" || state.pendingIntent === null ||
+          intent.id === undefined ||
+          intent.expectedStatuses === undefined || intent.expectedStatuses.length === 0 ||
+          !intentsEqual(state.pendingIntent, intent)) {
+        return { reconciled: false, reason: "evidence-mismatch", refreshRan: false }
+      }
+    }
+    const capturedGeneration = state.generation
+    const wasOutcomeUnknown = state.phase === "outcome-unknown"
     let evidence: unknown
     try {
-      if (timeoutMs === undefined) {
-        evidence = await fetchEvidence()
-      } else {
-        const outcome = await raceDeadline(fetchEvidence, timeoutMs)
-        if (outcome.timedOut) {
-          return { reconciled: false, reason: "refresh-timeout", refreshRan: true }
-        }
-        evidence = outcome.value
+      const outcome = await raceDeadline(fetchEvidence, timeoutMs)
+      if (outcome.timedOut) {
+        return { reconciled: false, reason: "refresh-timeout", refreshRan: true }
       }
+      evidence = outcome.value
     } catch {
       return { reconciled: false, reason: "refresh-failed", refreshRan: true }
     }
@@ -818,6 +848,9 @@ export async function reconcileWithEvidenceDetailed(
 ): Promise<ReconcileResult> {
   const state = tryStateOf(latch)
   if (!state) throw new TypeError("Expected a MutationLatch created by this module.")
+  if (state.seamDepth > 0 || state.notifyDepth > 0) {
+    return { reconciled: false, reason: "dispatch-active", refreshRan: false }
+  }
   let normalized: MutationIntent | null
   // Snapshot the intent under seam depth so a getter on the
   // descriptor cannot dispatch/reconcile reentrantly and steal
@@ -876,8 +909,9 @@ export class MutationResolvedOutcomeUnknownError extends Error {
  *   `false` can never de-escalate (`outcomeUnknown === true` or a
  *   non-boolean stand-in such as `"true"`, a typed unknown `kind`,
  *   abort/timeout error names, transport error codes, an
- *   error-shaped resolved `ok === false` / `success === false`),
- *   including nested under `cause` (bounded, cycle-safe).
+ *   error-shaped resolved `ok`/`success` not exactly `true`),
+ *   including nested under `cause`/`response` (depth-bounded at
+ *   16, cycle-safe; deeper chains are a stated contract limit).
  * - `statusUnknown`: a post-forward status (408/429/5xx) carried
  *   as `status`/`statusCode`, a numeric-string status, or nested
  *   under `response`. De-escalated only by an explicit typed
@@ -949,12 +983,20 @@ function verdictSignals(value: unknown): VerdictSignals {
     if (typeof code === "string" && TRANSPORT_CODES.has(code)) {
       signals.strongUnknown = true
     }
-    if (ok === false || success === false) signals.strongUnknown = true
+    // `ok`/`success` are verdict-shaped flags: only exactly
+    // `true` is a definite success verdict. `false` and every
+    // non-boolean stand-in (`"false"`, `"true"`, `0`, `1`) fail
+    // closed, so a resolved `{ ok: "false" }` never runs
+    // `onSuccess` as a success.
+    if ((ok !== undefined && ok !== true) ||
+        (success !== undefined && success !== true)) {
+      signals.strongUnknown = true
+    }
     if (status !== undefined &&
         (status === 408 || status === 429 || status >= 500)) {
       signals.statusUnknown = true
     }
-    if (depth < 4) {
+    if (depth < 16) {
       visit(record.response, depth + 1)
       visit(record.cause, depth + 1)
     }
@@ -1007,7 +1049,7 @@ function outcomeIsUnknown(
   isOutcomeUnknown: (error: unknown) => boolean,
   error: unknown,
 ): boolean {
-  const signals = verdictSignals(error)
+  const before = verdictSignals(error)
   let verdict: unknown
   try {
     verdict = isOutcomeUnknown(error)
@@ -1019,7 +1061,84 @@ function outcomeIsUnknown(
     return true
   }
   if (verdict !== false) return true
-  return signalsAreUnknown(signals)
+  // Re-snapshot after the classifier: a classifier that mutates
+  // the error (adding unknown evidence, or deleting/adding an
+  // explicit-definite flag) cannot de-escalate either snapshot.
+  // Unknown evidence from before OR after wins; an explicit
+  // typed definite verdict must be present in both.
+  const after = verdictSignals(error)
+  return signalsAreUnknown({
+    strongUnknown: before.strongUnknown || after.strongUnknown,
+    statusUnknown: before.statusUnknown || after.statusUnknown,
+    explicitDefinite: before.explicitDefinite && after.explicitDefinite,
+    status: before.status ?? after.status,
+  })
+}
+
+/**
+ * Invoke an action and assimilate its result manually so a
+ * hostile thenable is distinguishable from an ordinary action
+ * failure: a throwing `then` getter, or a `then` that throws
+ * synchronously during assimilation before settling, means the
+ * dispatch outcome is unprovable (`hostileThenable: true`) and
+ * must settle outcome-unknown regardless of the classifier —
+ * the action may or may not have been forwarded. A synchronous
+ * throw from the action body itself, and an ordinary promise /
+ * thenable rejection, are classified as before. The original
+ * error is preserved in every failure shape.
+ */
+type ActionOutcome<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: unknown; hostileThenable: boolean }
+
+async function assimilateActionResult<T>(raw: unknown): Promise<ActionOutcome<T>> {
+  if (raw === null || (typeof raw !== "object" && typeof raw !== "function")) {
+    return { ok: true, value: raw as T }
+  }
+  let then: unknown
+  try {
+    then = (raw as { then?: unknown }).then
+  } catch (error) {
+    return { ok: false, error, hostileThenable: true }
+  }
+  if (typeof then !== "function") return { ok: true, value: raw as T }
+  return new Promise<ActionOutcome<T>>((resolve) => {
+    let settled = false
+    const onFulfilled = (value: unknown) => {
+      if (settled) return
+      settled = true
+      // A thenable resolving to another thenable is assimilated
+      // recursively; a hostile nested thenable is likewise
+      // unprovable, never a definite success.
+      void assimilateActionResult<T>(value).then(resolve, (error: unknown) =>
+        resolve({ ok: false, error, hostileThenable: true }),
+      )
+    }
+    const onRejected = (error: unknown) => {
+      if (settled) return
+      settled = true
+      resolve({ ok: false, error, hostileThenable: false })
+    }
+    try {
+      ;(then as (onF: typeof onFulfilled, onR: typeof onRejected) => unknown)
+        .call(raw, onFulfilled, onRejected)
+    } catch (error) {
+      if (!settled) {
+        settled = true
+        resolve({ ok: false, error, hostileThenable: true })
+      }
+    }
+  })
+}
+
+async function runAction<T>(action: () => Promise<T>): Promise<ActionOutcome<T>> {
+  let raw: unknown
+  try {
+    raw = action()
+  } catch (error) {
+    return { ok: false, error, hostileThenable: false }
+  }
+  return assimilateActionResult<T>(raw)
 }
 
 export interface DispatchOptions<T> {
@@ -1049,6 +1168,20 @@ function validateDispatchOptions<T>(
   } catch (error) {
     throw new MutationDispatchSetupError(
       error instanceof Error ? error : new TypeError("Invalid mutation intent."),
+    )
+  }
+  if (intent !== null && intent.id !== undefined &&
+      (intent.expectedStatuses === undefined || intent.expectedStatuses.length === 0)) {
+    // Recording an id-bearing intent without expected statuses
+    // would trap an outcome-unknown settle: generic reconcile
+    // refuses id-bearing intents, evidence reconcile refuses a
+    // weak recorded intent, and a stronger caller intent cannot
+    // match the recorded one — reload would be the only exit.
+    // Reject at setup, definite not-sent, before acquisition.
+    throw new MutationDispatchSetupError(
+      new TypeError(
+        "Mutation intent with an id requires a non-empty expectedStatuses set.",
+      ),
     )
   }
   if (onSuccess !== undefined && typeof onSuccess !== "function") {
@@ -1123,17 +1256,18 @@ export async function dispatchWithLatch<T>(
   }
   state.seamDepth += 1
   try {
-    let value: T
-    try {
-      value = await action()
-    } catch (error) {
+    const outcome = await runAction(action)
+    if (!outcome.ok) {
       settleInternal(
         state,
         token,
-        outcomeIsUnknown(isOutcomeUnknown, error) ? "outcome-unknown" : "definite",
+        outcome.hostileThenable || outcomeIsUnknown(isOutcomeUnknown, outcome.error)
+          ? "outcome-unknown"
+          : "definite",
       )
-      throw error
+      throw outcome.error
     }
+    const value = outcome.value
     const resolved = resolvedOutcomeUnknown(value)
     if (resolved.unknown) {
       settleInternal(state, token, "outcome-unknown")
@@ -1226,7 +1360,14 @@ function resilientUiSync(
     return
   }
   queueMicrotask(() => {
-    if (state.generation !== generationAtSync) return
+    if (state.generation !== generationAtSync) {
+      // A newer operation superseded this cleanup before the
+      // retry could run: the retry must not clobber its UI, but
+      // the original cleanup fault must not vanish silently
+      // either — signal it so stale busy/blocked UI is visible.
+      signalUiSyncError(onUiSyncError, fault, phase)
+      return
+    }
     // The deferred retry runs before the dispatch caller resumes;
     // hold seamDepth so a retry sync cannot dispatch or reconcile
     // reentrantly and erase/duplicate before the caller sees the
@@ -1402,17 +1543,18 @@ export async function dispatchBusyMutation<T, Id>(options: {
       settleInternal(state, token, "definite")
       throw new MutationDispatchSetupError(setupFault)
     }
-    let value: T
-    try {
-      value = await action()
-    } catch (error) {
+    const outcome = await runAction(action)
+    if (!outcome.ok) {
       settleInternal(
         state,
         token,
-        outcomeIsUnknown(isOutcomeUnknown, error) ? "outcome-unknown" : "definite",
+        outcome.hostileThenable || outcomeIsUnknown(isOutcomeUnknown, outcome.error)
+          ? "outcome-unknown"
+          : "definite",
       )
-      throw error
+      throw outcome.error
     }
+    const value = outcome.value
     const resolved = resolvedOutcomeUnknown(value)
     if (resolved.unknown) {
       settleInternal(state, token, "outcome-unknown")
