@@ -8,6 +8,9 @@ import { randomBytes } from "node:crypto"
  * safe conflict/skip: its password, role, and status are never reset,
  * overwritten, promoted, or silently rotated by a seed rerun. Recovery
  * or rotation of an existing account is a separate, explicit procedure.
+ * Bootstrap authority is initial-state only and expires permanently
+ * once any OWNER row or governance history exists (see
+ * bootstrapExpiryGuardSql below); it is not a recovery path.
  */
 
 export function parseSeedEmails(raw) {
@@ -47,28 +50,76 @@ export function generateTemporaryPassword(bytes = randomBytes(24)) {
   return bytes.toString("base64url")
 }
 
-/**
- * Cap-2 as a system invariant, bootstrap included (#77): operator
- * provisioning inserts an Active OWNER only while fewer than
- * OWNER_CAP Active OWNERs exist, under the same governance advisory
- * lock as lib/auth-flow.ts (separate first transaction statement,
- * insert second, so the count snapshot is taken after the lock
- * wait). Insert-only: an existing email is a safe skip, never an
- * overwrite/promotion. Params: id,name,email,passwordHash,
- * mustChangePassword.
- */
 export const OWNER_CAP = 2
 export const OWNER_GOVERNANCE_LOCK_SQL =
   "SELECT pg_advisory_xact_lock(hashtext('workbench-owner-governance'))"
-export const BOOTSTRAP_OWNER_INSERT_SQL = `
+
+/**
+ * Bootstrap expiry guard (#79 successor; GPT 8288736148, Astra
+ * 6585476541): operator bootstrap authority exists ONLY in the
+ * initial state -- no OWNER row of any status (initial
+ * provisioning has not happened) and no governance history at all
+ * (no owner-change request, no owner audit row). Once either
+ * exists, authority has expired permanently: a second owner, a
+ * replacement after demotion/disablement, and any re-promotion
+ * must go through the Option C governance flow (initiate -> 24h
+ * cooling-off -> execute, durable audit, notify owners; demotion
+ * additionally countersigned), never an operator script minting
+ * an Active OWNER with a printed temporary password outside that
+ * flow. The cap term additionally counts pending/in-flight
+ * promotion reservations (pending/countersigned, expired-status
+ * rows included, fail closed) against cap-2, so bootstrap can
+ * never consume a slot a live governance request has reserved.
+ * `batch` is the number of owners this statement would insert.
+ * Evaluated in the insert statement itself, second after
+ * OWNER_GOVERNANCE_LOCK_SQL in the same transaction (the lock
+ * wait precedes the snapshot, as in lib/auth-flow.ts), so the
+ * guard and the insert commit or refuse atomically -- there is
+ * no check-then-insert race for a concurrent governance
+ * transition or a second seed run to slip through.
+ */
+function bootstrapExpiryGuardSql(batch) {
+  return `NOT EXISTS (SELECT 1 FROM workbench_users WHERE role = 'OWNER')
+  AND NOT EXISTS (SELECT 1 FROM workbench_owner_change_requests)
+  AND NOT EXISTS (SELECT 1 FROM workbench_owner_audit)
+  AND (SELECT COUNT(*) FROM workbench_users
+        WHERE role = 'OWNER' AND status = 'Active')
+    + (SELECT COUNT(*) FROM workbench_owner_change_requests
+        WHERE kind = 'promote' AND status IN ('pending', 'countersigned'))
+    + ${batch} <= ${OWNER_CAP}`
+}
+
+/**
+ * Initial-pair insert for scripts/seed-owners.mjs: creates 1 or 2
+ * Active OWNERs (must_change_password forced) in ONE statement,
+ * so the equal-owner pair is provisioned atomically from the
+ * zero-owner, zero-history state and bootstrap then expires --
+ * seeding one owner alone likewise expires it, and the second
+ * owner must then arrive via governance promotion. All-or-
+ * nothing: if any batch email already exists (any account) or
+ * the expiry guard refuses, zero rows are inserted and existing
+ * accounts are untouched; a refused attempt does not consume
+ * bootstrap. Params per owner, in order: id,name,email,
+ * passwordHash. Returns id,email per created owner.
+ */
+export function buildBootstrapOwnersInsertSql(count) {
+  if (count !== 1 && count !== 2)
+    throw new Error("Bootstrap seed creates 1 or 2 owners (cap-2).")
+  const values = Array.from({ length: count }, (_, i) =>
+    `(CAST($${i * 4 + 1} AS TEXT), CAST($${i * 4 + 2} AS TEXT), ` +
+    `CAST($${i * 4 + 3} AS TEXT), CAST($${i * 4 + 4} AS TEXT))`).join(", ")
+  const emails = Array.from({ length: count }, (_, i) => `LOWER($${i * 4 + 3})`)
+  return `
 INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
-SELECT $1, $2, $3, $4, 'OWNER', 'Active', $5
-WHERE (SELECT COUNT(*) FROM workbench_users
-        WHERE role = 'OWNER' AND status = 'Active') < ${OWNER_CAP}
+SELECT v.id, v.name, v.email, v.password_hash, 'OWNER', 'Active', TRUE
+FROM (VALUES ${values}) AS v(id, name, email, password_hash)
+WHERE ${bootstrapExpiryGuardSql(count)}
   AND NOT EXISTS (SELECT 1 FROM workbench_users
-                   WHERE LOWER(email) = LOWER($3))
+                   WHERE LOWER(email) IN (${emails.join(", ")}))${count === 2 ? `
+  AND LOWER($3) <> LOWER($7)` : ""}
 ON CONFLICT (LOWER(email)) DO NOTHING
-RETURNING id`
+RETURNING id, email`
+}
 
 /** Operator password policy for create-owner (#78 P2-4): same
  * 10-72-byte bound as signup/reset; bcrypt truncates past 72 bytes. */
@@ -80,18 +131,20 @@ export function validateBootstrapPassword(password) {
 }
 
 /**
- * First-owner-only insert for scripts/create-owner.mjs (#78 P2-4):
- * refuses once any Active OWNER exists, so the singular
- * operator-password path can never mint a second equal owner the
- * existing owner never hears about. Second owners go through
- * seed-owners (temporary password + forced reset) or the
- * countersigned governance flow. Params as BOOTSTRAP_OWNER_INSERT_SQL.
+ * First-owner-only insert for scripts/create-owner.mjs (#78 P2-4,
+ * expiry guard #79 successor): the same bootstrap expiry as the
+ * seed path -- refuses once any OWNER row (any status, so a
+ * disabled/demoted vacancy cannot be refilled by an operator) or
+ * any governance history exists, so the singular
+ * operator-password path can never mint a second or replacement
+ * equal owner the existing owner never hears about. Later owners
+ * go through the governance flow only. Params:
+ * id,name,email,passwordHash,mustChangePassword.
  */
 export const BOOTSTRAP_FIRST_OWNER_INSERT_SQL = `
 INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password)
 SELECT $1, $2, $3, $4, 'OWNER', 'Active', $5
-WHERE (SELECT COUNT(*) FROM workbench_users
-        WHERE role = 'OWNER' AND status = 'Active') = 0
+WHERE ${bootstrapExpiryGuardSql(1)}
   AND NOT EXISTS (SELECT 1 FROM workbench_users
                    WHERE LOWER(email) = LOWER($3))
 ON CONFLICT (LOWER(email)) DO NOTHING

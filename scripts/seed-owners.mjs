@@ -1,28 +1,46 @@
 import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
-import { BOOTSTRAP_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./owner-provisioning.mjs"
+import { OWNER_GOVERNANCE_LOCK_SQL, buildBootstrapOwnersInsertSql, generateTemporaryPassword, parseSeedEmails, planProvisioning } from "./owner-provisioning.mjs"
 import { requireMigratedSchema } from "./migration-lib.mjs"
 
 /**
- * Owner provisioning — insert-only and idempotent.
+ * Owner bootstrap — initial pair only, insert-only, atomic.
  *
  * Env (values never committed; emails only ever come from env):
  *   DATABASE_URL
  *   OWNER_SEED_EMAILS="owner-a@example.com,owner-b@example.com"
  *   OWNER_SEED_NAMES="Name A,Name B"   (optional)
  *
- * Safety contract:
- * - The existing owner account (and any other existing account) is
- *   preserved exactly: reruns never reset/overwrite password, role, or
- *   status, never promote, and never silently rotate credentials. An
- *   already-existing email is reported as a safe conflict/skip; use a
- *   separate explicit recovery/rotation procedure for it.
- * - Each NEW account gets its own cryptographically random temporary
- *   password (192 bits) generated here, stored only as a bcrypt hash,
- *   with must_change_password = TRUE. At first login (password + email
- *   OTP) the owner must set their own permanent password before any
- *   session is issued; the temporary password then stops working.
+ * Safety contract (#79 successor; GPT 8288736148, Astra
+ * 6585476541): bootstrap authority expires permanently once
+ * initial provisioning or any governance history exists. This
+ * script may therefore create the initial owner pair (1 or 2
+ * owners, one statement, all-or-nothing) ONLY from a zero-owner,
+ * zero-governance-history state, under the governance advisory
+ * lock with cap-2 counting pending/in-flight promotion
+ * reservations. Once any OWNER row (any status) or any
+ * owner-change request/audit row exists it refuses and creates
+ * nothing: a second owner, a replacement after demotion or
+ * disablement, and any re-promotion must go through the Option C
+ * governance flow (initiate -> 24h cooling-off -> execute,
+ * durable audit, notify owners; demotion additionally
+ * countersigned), never an operator-printed temporary password
+ * outside that flow. Seeding one owner alone also expires
+ * bootstrap; seed both owners in this one run.
+ * - An already-existing email is a safe conflict/skip: reruns
+ *   never reset/overwrite password, role, or status, never
+ *   promote, and never silently rotate credentials. Recovery of
+ *   an existing account is the forgot-password flow (Active
+ *   owners) or a separate explicit owner procedure, not seeding.
+ * - Each NEW account gets its own cryptographically random
+ *   temporary password (192 bits) generated here, stored only as
+ *   a bcrypt hash, with must_change_password = TRUE. At first
+ *   login (password + email OTP) the owner must set their own
+ *   permanent password before any session is issued; the
+ *   temporary password then stops working. Temporary passwords
+ *   are printed only for accounts the insert actually created;
+ *   on refusal they are discarded unprinted.
  *
  * Secure one-time handoff: run this ONLY in an owner-controlled local
  * terminal session (never CI, never a logged/shared shell):
@@ -53,37 +71,57 @@ await requireMigratedSchema(sql, "seed-owners")
 
 const existingRows = await sql`SELECT email FROM workbench_users WHERE LOWER(email) = ANY(${emails})`
 const plan = planProvisioning(emails, existingRows.map((r) => r.email))
-
-let created = 0
-for (let i = 0; i < plan.length; i++) {
-  const { email, action } = plan[i]
-  if (action === "skip-existing") {
+const creates = plan
+  .map((step, i) => ({ ...step, name: names[i] || "Owner" }))
+  .filter((step) => step.action === "create")
+for (const step of plan) {
+  if (step.action === "skip-existing")
     // Safe conflict/skip: leave the account and credential untouched.
-    console.log(`Account #${i + 1}: already exists — skipped, untouched. Use the separate recovery/rotation procedure if its credential must change.`)
-    continue
-  }
-  const temporaryPassword = generateTemporaryPassword()
-  const passwordHash = await bcrypt.hash(temporaryPassword, 12)
-  const id = `USR-${randomUUID()}`
-  // Insert-only under the governance lock with cap-2: a
-  // concurrent/existing row is never overwritten even if the
-  // pre-check raced, and bootstrap cannot mint a third Active
-  // OWNER (the temporary password is then discarded, never printed).
-  const [, inserted] = await sql.transaction([
-    sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
-    sql.query(BOOTSTRAP_OWNER_INSERT_SQL,
-      [id, names[i] || "Owner", email, passwordHash, true]),
-  ])
-  if (inserted.length === 0) {
-    console.log(`Account #${i + 1}: not created — already exists (skipped, untouched) or the cap of 2 Active OWNERs is reached.`)
-    continue
-  }
-  created += 1
-  // One-time handoff to this owner-controlled terminal only.
-  console.log(`Created OWNER account #${i + 1} (${email}). Temporary password (shown once, change required at first login): ${temporaryPassword}`)
+    console.log(`Account ${step.email}: already exists — skipped, untouched. Use the separate recovery/rotation procedure if its credential must change.`)
 }
-console.log(
-  created > 0
-    ? "Done. Hand each temporary password to its owner privately, then clear this terminal. Owners sign in with email + temporary password + emailed code, then must set a permanent password."
-    : "Done. No accounts created; existing accounts and credentials left untouched.",
-)
+if (creates.length === 0) {
+  console.log("Done. No accounts created; existing accounts and credentials left untouched.")
+  process.exit(0)
+}
+if (creates.length > 2) {
+  console.error(`Refusing: ${creates.length} new owners requested, cap is 2. Seed at most the initial pair.`)
+  process.exit(1)
+}
+
+const batch = []
+for (const step of creates) {
+  const temporaryPassword = generateTemporaryPassword()
+  batch.push({
+    ...step,
+    id: `USR-${randomUUID()}`,
+    temporaryPassword,
+    passwordHash: await bcrypt.hash(temporaryPassword, 12),
+  })
+}
+// One transaction, one insert statement: governance lock first
+// (snapshot after the lock wait), then the atomic initial-pair
+// insert whose expiry guard refuses once any owner/governance
+// history exists. All-or-nothing; a refusal creates no owner.
+const [, inserted] = await sql.transaction([
+  sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+  sql.query(buildBootstrapOwnersInsertSql(batch.length),
+    batch.flatMap((b) => [b.id, b.name, b.email, b.passwordHash])),
+])
+if (inserted.length !== batch.length) {
+  console.error(
+    "Refusing: bootstrap authority has expired or the batch conflicts — " +
+    "an OWNER account or governance history already exists, a pending " +
+    "promotion reservation holds a cap-2 slot, or a batch email was " +
+    "created concurrently. No accounts were created and no temporary " +
+    "passwords are shown. Later owners must be added through the " +
+    "owner governance flow (initiate, 24h cooling-off, execute), " +
+    "not by seeding.")
+  process.exit(1)
+}
+const createdEmails = new Set(inserted.map((r) => String(r.email).toLowerCase()))
+for (const b of batch) {
+  if (!createdEmails.has(b.email)) continue
+  // One-time handoff to this owner-controlled terminal only.
+  console.log(`Created OWNER account (${b.email}). Temporary password (shown once, change required at first login): ${b.temporaryPassword}`)
+}
+console.log("Done. Hand each temporary password to its owner privately, then clear this terminal. Owners sign in with email + temporary password + emailed code, then must set a permanent password. Bootstrap authority is now expired; later owner changes go through governance.")
