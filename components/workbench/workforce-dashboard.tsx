@@ -37,7 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
-import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, reconcileAfterRefreshDetailed, sharedMutationLatch } from "@/lib/mutation-latch"
+import { BusyMutationOnSuccessError, BusyMutationOnSuccessTimeoutError, MutationDispatchSetupError, dispatchBusyMutation, mutationLatchSnapshot, pendingMutationIntent, reconcileAfterRefreshDetailed, reconcileWithEvidenceDetailed, sharedMutationLatch, subscribeMutationLatch, type MutationIntent } from "@/lib/mutation-latch"
 import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, mergeApprovalLists, workforceStatusIsValid } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
@@ -149,10 +149,27 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   // Synced immediately on dispatch via dispatchBusyMutation (not only
   // in finally), so cross-controls disable while a mutation is in
   // flight; re-synced on settle and after Refresh reconciliation.
-  const [mutationBlocked, setMutationBlocked] = React.useState(() => mutationLatchRef.current.blocked)
+  const [mutationBlocked, setMutationBlocked] = React.useState(
+    () => mutationLatchSnapshot(mutationLatchRef.current).blocked,
+  )
   const syncMutationBlocked = React.useCallback(() => {
-    setMutationBlocked(mutationLatchRef.current.blocked)
+    setMutationBlocked(mutationLatchSnapshot(mutationLatchRef.current).blocked)
   }, [])
+  // Cross-surface propagation: subscribe to the shared latch so a
+  // dispatch/settle/reconcile on ai-workforce (or a sibling
+  // dashboard instance) updates this surface's blocked UI
+  // synchronously, without waiting for interaction or refresh.
+  // Unsubscribe on unmount; no listener leak.
+  React.useEffect(
+    () => subscribeMutationLatch(mutationLatchRef.current, (snapshot) => {
+      setMutationBlocked(snapshot.blocked)
+    }),
+    [],
+  )
+  // Last completely-refreshed persisted records, for operation-
+  // specific reconcile evidence lookup after a Refresh.
+  const lastTasksRef = React.useRef<TaskRecord[]>([])
+  const lastApprovalsRef = React.useRef<ApprovalRecord[]>([])
   const latchOutcomeUnknown = (error: unknown) =>
     !(error instanceof AiApiError) || error.outcomeUnknown
 
@@ -200,8 +217,12 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     // database not_configured is not healthy (honest status).
     setHealthOk(healthResult.status === "fulfilled" && backendHealthIsOk(healthResult.value))
     if (agentsResult.status === "fulfilled") setAgents(agentsResult.value)
-    if (tasksResult.status === "fulfilled") setTasks(tasksResult.value)
+    if (tasksResult.status === "fulfilled") {
+      setTasks(tasksResult.value)
+      lastTasksRef.current = tasksResult.value
+    }
     if (approvalsResult.status === "fulfilled") {
+      lastApprovalsRef.current = approvalsResult.value.approvals
       setAllApprovals(approvalsResult.value.approvals)
       setApprovals(approvalsResult.value.approvals.filter((approval) => approval.status === "pending"))
       setApprovalsPartial(approvalsResult.value.partial)
@@ -282,7 +303,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     }
     setNotice(errorMessage(error, fallback))
   }
-  async function mutate(id: string | number, action: () => Promise<unknown>, message: string, decision = false) {
+  async function mutate(id: string | number, action: () => Promise<unknown>, message: string, decision = false, intent?: MutationIntent) {
     if (!user) { router.push(loginPath); return }
     if (decision && !canDecideApproval(user.role)) { setNotice("Approval decisions are restricted to the owner."); return }
     if (!decision && !canMutate(user.role)) { setNotice("Your role cannot change workforce state."); return }
@@ -290,7 +311,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
       const result = await dispatchBusyMutation({
         latch: mutationLatchRef.current, id,
         ui: { setBusyId, syncMutationBlocked: setMutationBlocked },
-        action, isOutcomeUnknown: latchOutcomeUnknown,
+        action, isOutcomeUnknown: latchOutcomeUnknown, intent,
         onSuccess: async () => { setNotice(message); await loadData(true) },
       })
       if (!result.dispatched) {
@@ -301,6 +322,44 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
       }
     }
     catch (error) { await handleActionError(error, "The backend could not complete that action.") }
+  }
+  // Refresh reconciliation: when the held operation recorded an
+  // identifying intent (approval decision, task execute/cancel),
+  // only exact persisted evidence for that operation clears the
+  // latch — a generic successful refresh does not. Operations
+  // without an identifying intent (CEO create, workflow resume)
+  // keep the generic refresh path as an explicit residual.
+  async function handleRefresh() {
+    const latch = mutationLatchRef.current
+    const intent = pendingMutationIntent(latch)
+    const result = intent !== null && intent.id !== undefined
+      ? await reconcileWithEvidenceDetailed(latch, intent, async () => {
+          const refreshed = await loadData(true)
+          const record = intent.kind === "approval-decision"
+            ? lastApprovalsRef.current.find((approval) => approval.id === intent.id)
+            : lastTasksRef.current.find((task) => task.task_id === intent.id)
+          return {
+            kind: intent.kind,
+            id: intent.id,
+            status: record?.status,
+            observed: record !== undefined,
+            refreshed: refreshed === true,
+          }
+        }, { timeoutMs: 30_000 })
+      : await reconcileAfterRefreshDetailed(latch, () => loadData(true), { timeoutMs: 30_000 })
+    syncMutationBlocked()
+    if (result.reconciled) return
+    if (!result.refreshRan) {
+      setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change.")
+    } else if (mutationLatchSnapshot(latch).outcomeUnknown) {
+      setNotice(
+        result.reason === "refresh-timeout"
+          ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change."
+          : result.reason === "evidence-mismatch" || result.reason === "evidence-malformed"
+            ? "Refresh completed but did not show the exact previous change in the expected state, so it is still unreconciled and controls stay blocked. Check that record's persisted state before making another change — do not resubmit blindly."
+            : "Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.",
+      )
+    }
   }
   async function createTask(event: React.FormEvent) {
     event.preventDefault()
@@ -380,7 +439,7 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     </aside>
     {menuOpen && <button className="workbenchOverlay" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
     <section className="workbenchContent"><header className="workbenchTopbar"><button className="mobileMenuButton" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu className="size-5" /></button><div><span className="workbenchEyebrow">AI WORKFORCE / CONTROL</span><h1>{title}</h1></div><div className="topbarActions"><div className={cn("systemStatus", (backendStatus.state === "degraded" || backendStatus.state === "unavailable") && "systemStatusWarn")} role="status" aria-live="polite" title={backendStatus.detail}><span />{backendStatus.label}</div>{authLoading ? <button className="profileButton" disabled aria-label="Checking session">GG</button> : user ? <span className="profileWrap"><button className="profileButton" title="Open account menu" aria-haspopup="menu" aria-expanded={profileOpen} onClick={() => setProfileOpen((open) => !open)}>{user.name.slice(0, 2).toUpperCase()}</button>{profileOpen && <div className="profileMenu" role="menu"><strong>{user.name}</strong><span>{user.email}</span><span className="profileRole">{user.role} access</span><button role="menuitem" onClick={async () => { try { await logout(); setProfileOpen(false); router.replace(loginPath) } catch { setNotice("Unable to sign out. Please try again.") } }}>Sign out</button></div>}</span> : <button className="primaryButton signInButton" onClick={() => router.push(loginPath)}>Sign in</button>}</div></header>
-      <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefreshDetailed(mutationLatchRef.current, () => loadData(true), { timeoutMs: 30_000 }).then((result) => { syncMutationBlocked(); if (result.reconciled) return; if (!result.refreshRan) setNotice("A change is still being sent, so refresh reconciliation was not run. Wait for it to finish, then refresh before making another change."); else if (mutationLatchRef.current.outcomeUnknown) setNotice(result.reason === "refresh-timeout" ? "Refresh timed out, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change." : "Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
+      <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => void handleRefresh()} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
         {notice && <div className="actionNotice" role="status"><CheckCircle2 className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
         {error && <div className="errorBanner" role="alert"><XCircle className="size-4" /><div><strong>{bannerTitle}</strong><span>{error}</span></div></div>}
         {(view === "Dashboard" || view === "CEO") && <Dashboard ceoOnly={view === "CEO"} backendStatus={backendStatus} status={status} statusErrorStatus={resourceErrorStatuses.status ?? null} agents={agents} agentsErrorStatus={resourceErrorStatuses.agents ?? null} tasks={tasks} approvals={approvals} approvalsErrorStatus={resourceErrorStatuses.approvals ?? null} artifacts={artifacts} artifactsErrorStatus={resourceErrorStatuses.artifacts ?? null} providers={providers} providersErrorStatus={resourceErrorStatuses.providers ?? null} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo" || mutationBlocked} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={(nextView) => router.push(routeForView(nextView).path)} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}
@@ -400,9 +459,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
           </section>
         )}
         {view === "Agents" && <Agents agents={agents} loading={loading} errorStatus={resourceErrorStatuses.agents ?? null} />}
-        {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role) && !mutationBlocked} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
+        {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role) && !mutationBlocked} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`, false, action === "execute" ? { kind: "task-execute", id: task.task_id, expectedStatuses: ["running", "waiting_for_approval", "blocked", "completed", "failed"] } : { kind: "task-cancel", id: task.task_id, expectedStatuses: ["cancelled"] })} busyId={busyId} approvals={allApprovals} />}
         {view === "Workflows" && <Workflows tasks={tasks} runs={runs} events={events} loading={loading} tasksErrorStatus={resourceErrorStatuses.tasks ?? null} runsErrorStatus={resourceErrorStatuses.runs ?? null} eventsErrorStatus={resourceErrorStatuses.events ?? null} canAct={canMutate(user?.role) && !mutationBlocked} busyId={busyId} onResume={(id) => void resumeWorkflow(id)} onSelectTask={openTask} />}
-        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")} partial={approvalsPartial} loading={loading} errorStatus={resourceErrorStatuses.approvals ?? null} canDecide={canDecideApproval(user?.role) && !mutationBlocked} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true)} busyId={busyId} />}
+        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")} partial={approvalsPartial} loading={loading} errorStatus={resourceErrorStatuses.approvals ?? null} canDecide={canDecideApproval(user?.role) && !mutationBlocked} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true, { kind: "approval-decision", id: approval.id, expectedStatuses: [decision === "approve" ? "approved" : "rejected"] })} busyId={busyId} />}
         {view === "Artifacts" && <Artifacts artifacts={artifacts} loading={loading} errorStatus={resourceErrorStatuses.artifacts ?? null} />}
         {view === "Providers" && <Providers providers={providers} routing={providerRouting} loading={loading} errorStatus={resourceErrorStatuses.providers ?? null} />}
         <footer className="workbenchFooter">GritGrid Technologies · AI Workforce Control Center · <span>Server-side API gateway</span></footer>
