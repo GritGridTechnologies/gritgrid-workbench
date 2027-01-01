@@ -131,13 +131,26 @@ test("failure classification never labels auth/config/contract as downtime", () 
 import { readFileSync } from "node:fs"
 import { aiClient, AiApiError, BackendAbortedBeforeForwardError, BackendConfigError, BackendOutcomeUnknownError, MUTATION_REQUEST_TIMEOUT_MS, proxyAiRequest, REQUEST_TIMEOUT_MS } from "../lib/ai/client.ts"
 
-test("B4 contract: caller uses /workforce/status, never /workforce/metrics", () => {
+test("B4 contract: caller uses /workforce/status, never /workforce/metrics", async () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8")
   const client = read("../lib/ai/client.ts")
   const route = read("../app/api/ai/[...path]/route.ts")
   const dashboard = read("../components/workbench/workforce-dashboard.tsx")
   const allowlist = read("../lib/ceo-centre.ts")
-  assert.match(client, /getWorkforceStatus: \(\) => request<WorkforceStatus>\("\/workforce\/status"\)/)
+  // Behaviour, not source shape: the wrapper actually requests the
+  // canonical path through the shared requestAiJson seam.
+  const originalFetch = globalThis.fetch
+  const urls: string[] = []
+  globalThis.fetch = (async (url: string) => {
+    urls.push(url)
+    return new Response(JSON.stringify({ status: "ok" }), { status: 200, headers: { "Content-Type": "application/json" } })
+  }) as typeof fetch
+  try {
+    assert.deepEqual(await aiClient.getWorkforceStatus(), { status: "ok" })
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.deepEqual(urls, ["/api/ai/workforce/status"])
   for (const source of [client, route, dashboard]) {
     assert.doesNotMatch(source, /request<[^>]*>\("\/workforce\/metrics"\)|workforce\\\/metrics|getWorkforceMetrics/)
   }
@@ -497,12 +510,37 @@ test("proxy: bounded upstream body inside deadline; oversize/slow-drip classifie
   }
 })
 
-test("browser client: memory mutations use long timeout, redirect error", () => {
-  const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
-  assert.match(client, /createMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
-  assert.match(client, /updateMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
-  assert.match(client, /deleteMemory:[\s\S]*?MUTATION_REQUEST_TIMEOUT_MS/)
-  assert.equal((client.match(/redirect: "error"/g) ?? []).length, 2)
+test("browser client: memory mutations use long timeout, redirect error", async () => {
+  // Behaviour: each memory mutation dispatches once with
+  // redirect:"error" and an abort signal (the long mutation
+  // deadline), and only an identifying-field record is success.
+  const originalFetch = globalThis.fetch
+  const seen: Array<{ url: string; init: RequestInit }> = []
+  const replies: Record<string, unknown> = {
+    "POST /api/ai/memory": { id: 1, memory_key: "k" },
+    "PUT /api/ai/memory/1": { id: 1, memory_key: "k" },
+    "DELETE /api/ai/memory/1": { deleted: true, id: 1 },
+  }
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    seen.push({ url, init })
+    return new Response(JSON.stringify(replies[`${init.method} ${url}`]), {
+      status: 200, headers: { "Content-Type": "application/json" },
+    })
+  }) as typeof fetch
+  try {
+    assert.equal(MUTATION_REQUEST_TIMEOUT_MS > REQUEST_TIMEOUT_MS, true)
+    await aiClient.createMemory({ memory_key: "k", content: "c", memory_type: "company" })
+    await aiClient.updateMemory(1, { content: "c2" })
+    await aiClient.deleteMemory(1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  assert.deepEqual(seen.map(({ url, init }) => `${init.method} ${url}`),
+    ["POST /api/ai/memory", "PUT /api/ai/memory/1", "DELETE /api/ai/memory/1"])
+  for (const { init } of seen) {
+    assert.equal(init.redirect, "error")
+    assert.ok(init.signal instanceof AbortSignal)
+  }
 })
 
 import { readBoundedProxyBody } from "../lib/workbench-helpers.ts"
@@ -648,12 +686,18 @@ test("browser client: mutation 5xx detail cannot bypass outcome-unknown; pre-for
   }
 })
 
-test("browser client: 204/205 definitive no-throw; invalid/empty/null 2xx mutation outcome-unknown", async () => {
+test("browser client: 204/205 record mutation outcome-unknown; invalid/empty/null 2xx likewise", async () => {
   const originalFetch = globalThis.fetch
   try {
     for (const status of [204, 205]) {
+      // No identifying fields: never a synthesised {} success
+      // (Astra #54 P2); operator reconciles persisted state.
       globalThis.fetch = (async () => new Response(null, { status })) as typeof fetch
-      assert.deepEqual(await aiClient.deleteMemory(1), {}, String(status))
+      await assert.rejects(
+        aiClient.deleteMemory(1),
+        (error: unknown) => error instanceof AiApiError && error.status === 504 && error.outcomeUnknown,
+        String(status),
+      )
     }
     for (const body of ["", "not json{", "null"]) {
       globalThis.fetch = (async () => new Response(body, {
@@ -766,10 +810,50 @@ test("production URL guard: arbitrary port rejected, default port only", () => {
   assert.equal(backendBaseUrlAllowedForEnv("http://127.0.0.1:8000", "development"), true)
 })
 
-test("browser client: scalar JSON 2xx and 304 are never typed success", () => {
-  const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
-  assert.match(client, /typeof payload !== "object"/)
-  assert.match(client, /response\.status === 304/)
+test("browser client: scalar JSON 2xx and 304 are never typed success", async () => {
+  // Behaviour table over the expected-shape seam: scalar/null/array
+  // where a record is expected, object where a list is expected,
+  // and 304 on both — mutation 504 outcome-unknown, read 502.
+  const originalFetch = globalThis.fetch
+  const stub = (status: number, body: string | null) => {
+    globalThis.fetch = (async () => new Response(body, {
+      status, headers: { "Content-Type": "application/json" },
+    })) as typeof fetch
+  }
+  const capture = async (run: () => Promise<unknown>) => {
+    try { await run() } catch (error) {
+      assert.ok(error instanceof AiApiError, String(error))
+      return error as AiApiError
+    }
+    throw new Error("expected AiApiError")
+  }
+  try {
+    for (const body of ["null", "\"ok\"", "42", "true", "[]", "{}"]) {
+      stub(201, body)
+      const mutation = await capture(() => aiClient.createTask({ title: "t" } as never))
+      assert.equal(mutation.status, 504, body)
+      assert.equal(mutation.outcomeUnknown, true, body)
+    }
+    for (const body of ["null", "\"ok\"", "42", "{}", "[null]", "[42]"]) {
+      stub(200, body)
+      const read = await capture(() => aiClient.getTasks())
+      assert.equal(read.status, 502, body)
+      assert.equal(read.outcomeUnknown, false, body)
+    }
+    stub(304, null)
+    const mutation304 = await capture(() => aiClient.createTask({ title: "t" } as never))
+    assert.equal(mutation304.status, 504); assert.equal(mutation304.outcomeUnknown, true)
+    stub(304, null)
+    const read304 = await capture(() => aiClient.getTasks())
+    assert.equal(read304.status, 502); assert.equal(read304.outcomeUnknown, false)
+    // Positive controls still succeed.
+    stub(201, JSON.stringify({ id: 1, task_id: "t1", status: "pending" }))
+    assert.equal((await aiClient.createTask({ title: "t" } as never)).task_id, "t1")
+    stub(200, JSON.stringify([{ id: 1, task_id: "t1", status: "pending" }]))
+    assert.equal((await aiClient.getTasks()).length, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 test("classify: exact canonical diagnostics only, gritgrid_ai_ prefix spoof rejected", () => {

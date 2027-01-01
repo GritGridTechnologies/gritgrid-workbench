@@ -3,7 +3,7 @@ import { register } from "node:module"
 import test from "node:test"
 import { validateProxyQuery } from "../lib/ceo-centre.ts"
 import { aiClient, AiApiError, requestAiJson } from "../lib/ai/client.ts"
-import { MutationLatch } from "../lib/mutation-latch.ts"
+import { MutationLatch, dispatchWithLatch, reconcileAfterRefresh } from "../lib/mutation-latch.ts"
 import { submitTechieObjective, TechieSubmitError } from "../lib/techie-client.ts"
 import { classifyBackendFailure } from "../lib/workbench-helpers.ts"
 import type { WorkbenchRole } from "../lib/workbench-helpers.ts"
@@ -942,8 +942,8 @@ test("client false-success: scalar/null/invalid/wrong-shape 2xx never success (R
     }
     // Positive controls: well-shaped bodies still succeed, and every
     // request rejects redirects instead of following an auth bounce.
-    stub(201, JSON.stringify({ task_id: "t1" }))
-    assert.deepEqual(await aiClient.createTask({ title: "t" } as never), { task_id: "t1" })
+    stub(201, JSON.stringify({ task_id: "t1", status: "pending" }))
+    assert.deepEqual(await aiClient.createTask({ title: "t" } as never), { task_id: "t1", status: "pending" })
     stub(200, JSON.stringify([{ task_id: "t1" }]))
     assert.deepEqual(await aiClient.getTasks(), [{ task_id: "t1" }])
     assert.ok(seenInits.length > 0)
@@ -956,11 +956,13 @@ test("client false-success: scalar/null/invalid/wrong-shape 2xx never success (R
     stub(304, null)
     const read304 = await capture(() => aiClient.getTasks())
     assert.equal(read304.status, 502); assert.equal(read304.outcomeUnknown, false)
-    // 204/205 definitive no-content: empty object for a record
-    // endpoint, empty list for a list endpoint, never typed null.
+    // 204/205: a list read is an empty list, never typed null; a
+    // record mutation with no identifying fields is outcome-unknown
+    // (Astra #54 P2), never a synthesised {} success.
     for (const status of [204, 205]) {
       stub(status, null)
-      assert.deepEqual(await aiClient.createTask({ title: "t" } as never), {})
+      const noContent = await capture(() => aiClient.createTask({ title: "t" } as never))
+      assert.equal(noContent.status, 504); assert.equal(noContent.outcomeUnknown, true)
       stub(status, null)
       assert.deepEqual(await aiClient.getTasks(), [])
     }
@@ -1088,4 +1090,112 @@ test("techie client: redirect rejected, 304/204/205 outcome unconfirmed", async 
   })
   assert.equal(scalar.status, "unknown")
   assert.equal(scalar.actionPerformed, false)
+})
+
+
+test("latch reconcile: clears only after successful refresh, held during it", async () => {
+  const latch = new MutationLatch()
+  assert.equal(latch.tryAcquire(), true)
+  latch.settleOutcomeUnknown()
+  // Failed refresh keeps the latch.
+  assert.equal(await reconcileAfterRefresh(latch, async () => false), false)
+  assert.equal(latch.outcomeUnknown, true)
+  // Throwing refresh keeps the latch.
+  assert.equal(await reconcileAfterRefresh(latch, async () => { throw new Error("down") }), false)
+  assert.equal(latch.outcomeUnknown, true)
+  // Partial refresh (resolves false) keeps the latch; dispatch
+  // attempted while the refresh is in flight is still refused.
+  let dispatchDuringRefresh: boolean | undefined
+  assert.equal(await reconcileAfterRefresh(latch, async () => {
+    dispatchDuringRefresh = latch.tryAcquire()
+    return false
+  }), false)
+  assert.equal(dispatchDuringRefresh, false)
+  assert.equal(latch.outcomeUnknown, true)
+  // Successful reconciliation clears it; dispatch resumes.
+  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+  assert.equal(latch.blocked, false)
+  assert.equal(latch.tryAcquire(), true)
+  // Reconcile during a dispatch is a no-op and never unlocks it.
+  assert.equal(await reconcileAfterRefresh(latch, async () => true), false)
+  assert.equal(latch.inFlight, true)
+  latch.settleDefinite()
+})
+
+test("latch dispatch: action runs once, outcome-unknown blocks redispatch", async () => {
+  const latch = new MutationLatch()
+  let calls = 0
+  const slow = async () => { calls += 1; await new Promise((r) => setTimeout(r, 10)); return calls }
+  const [first, second] = await Promise.all([
+    dispatchWithLatch(latch, slow, () => true),
+    dispatchWithLatch(latch, slow, () => true),
+  ])
+  assert.equal(calls, 1)
+  assert.equal(first.dispatched, true)
+  assert.deepEqual(second, { dispatched: false, reason: "in-flight" })
+  // Outcome-unknown settle: further dispatch never invokes action.
+  await assert.rejects(dispatchWithLatch(latch, async () => {
+    calls += 1; throw new Error("ambiguous")
+  }, () => true))
+  const blocked = await dispatchWithLatch(latch, slow, () => true)
+  assert.deepEqual(blocked, { dispatched: false, reason: "outcome-unknown" })
+  assert.equal(calls, 2)
+  // Definite settle releases.
+  assert.equal(await reconcileAfterRefresh(latch, async () => true), true)
+  await assert.rejects(dispatchWithLatch(latch, async () => { throw new Error("definite") }, () => false))
+  assert.equal(latch.blocked, false)
+})
+
+test("mutation identifying fields: {} / {error} / wrong-id 2xx never success", async () => {
+  const originalFetch = globalThis.fetch
+  const stub = (status: number, body: unknown) => {
+    globalThis.fetch = (async () => new Response(
+      body === null ? null : JSON.stringify(body),
+      { status, headers: { "Content-Type": "application/json" } },
+    )) as never
+  }
+  const capture = async (run: () => Promise<unknown>): Promise<AiApiError> => {
+    try { await run() } catch (error) {
+      assert.ok(error instanceof AiApiError, String(error))
+      return error
+    }
+    throw new Error("expected AiApiError")
+  }
+  try {
+    const badMutations: Array<() => Promise<unknown>> = [
+      () => aiClient.decideApproval(7, "approve"),
+      () => aiClient.createMemory({ memory_key: "k", content: "c", memory_type: "company" }),
+      () => aiClient.deleteMemory(3),
+      () => aiClient.runObjective("goal"),
+      () => aiClient.resumeWorkflow("wf1"),
+      () => aiClient.createCeoTask({ goal: "g" }),
+    ]
+    for (const body of [{}, { error: "nope" }, { deleted: true, id: 999 }]) {
+      for (const run of badMutations) {
+        stub(200, body)
+        const error = await capture(run)
+        assert.equal(error.status, 504, JSON.stringify(body))
+        assert.equal(error.outcomeUnknown, true, JSON.stringify(body))
+      }
+    }
+    // Wrong-id records are outcome-unknown for id-bound wrappers.
+    stub(200, { id: 999, status: "approved" })
+    assert.equal((await capture(() => aiClient.decideApproval(7, "approve"))).outcomeUnknown, true)
+    stub(200, { id: 999, memory_key: "k" })
+    assert.equal((await capture(() => aiClient.updateMemory(1, { content: "c" }))).outcomeUnknown, true)
+    // Positive controls with identifying fields succeed.
+    stub(200, { id: 7, status: "approved" })
+    assert.equal((await aiClient.decideApproval(7, "approve")).status, "approved")
+    stub(201, { id: 1, memory_key: "k" })
+    assert.equal((await aiClient.createMemory({ memory_key: "k", content: "c", memory_type: "company" })).id, 1)
+    stub(200, { deleted: true, id: 3 })
+    assert.equal((await aiClient.deleteMemory(3)).deleted, true)
+    stub(200, { status: "completed", workflow_id: "wf1" })
+    assert.equal((await aiClient.runObjective("goal")).status, "completed")
+    // Empty agent name / detail mismatch never merge or cache.
+    stub(200, { agents: [{ name: "" }] })
+    assert.equal((await capture(() => aiClient.getAgents())).status, 502)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })

@@ -136,15 +136,61 @@ export function parseOrchestratorCatalog(payload: unknown): OrchestratorCatalogR
   return { state: "loaded", entries }
 }
 
-export type CatalogFetch = (input: string, init: { method: string; cache: string }) =>
-  Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>
+export type CatalogFetch = (
+  input: string,
+  init: { method: string; cache: string; redirect: string; signal: AbortSignal },
+) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; body?: ReadableStream<Uint8Array> | null }>
+
+/** Bounded body read (#54 residual): stream at most MAX bytes; an
+ * oversize or unparseable body fails closed, never a partial parse.
+ * Injected fakes without a body stream fall back to json(). */
+export const MAX_RESPONSE_BYTES = 262144
+async function readBoundedJson(res: {
+  json: () => Promise<unknown>
+  body?: ReadableStream<Uint8Array> | null
+}): Promise<unknown> {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return res.json().catch(() => null)
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        return null
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return null
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
+  try {
+    return JSON.parse(new TextDecoder().decode(merged)) as unknown
+  } catch {
+    return null
+  }
+}
 
 export async function fetchOrchestratorCatalog(fetchImpl: CatalogFetch): Promise<OrchestratorCatalogResult> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 15_000)
   try {
-    const r = await fetchImpl(ORCHESTRATOR_CATALOG_PROXY_PATH, { method: "GET", cache: "no-store" })
-    if (!r.ok) return UNAVAILABLE
-    return parseOrchestratorCatalog(await r.json())
+    const r = await fetchImpl(ORCHESTRATOR_CATALOG_PROXY_PATH, {
+      method: "GET", cache: "no-store", redirect: "error", signal: controller.signal,
+    })
+    if (!r.ok || r.status === 304 || r.status === 204 || r.status === 205) return UNAVAILABLE
+    return parseOrchestratorCatalog(await readBoundedJson(r))
   } catch {
     return UNAVAILABLE
+  } finally {
+    clearTimeout(timeout)
   }
 }

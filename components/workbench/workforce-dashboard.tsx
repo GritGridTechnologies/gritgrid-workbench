@@ -37,6 +37,7 @@ import type {
   WorkforceStatus,
 } from "@/lib/ai/types"
 import { cn } from "@/lib/utils"
+import { MutationLatch, dispatchWithLatch, reconcileAfterRefresh } from "@/lib/mutation-latch"
 import { backendHealthIsOk, canDecideApproval, canMutate, classifyBackendFailure, mergeApprovalLists, workforceStatusIsValid } from "@/lib/workbench-helpers"
 import {
   dashboardMetric,
@@ -138,13 +139,24 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
   const [healthOk, setHealthOk] = React.useState<boolean | null>(null)
   const [profileOpen, setProfileOpen] = React.useState(false)
   const loadInFlight = React.useRef(false)
+  // Dispatch latch (gritgrid-workbench #54 residual): synchronous
+  // in-flight guard + outcome-unknown hold across CEO/task/approval/
+  // resume mutations; cleared only after a successful Refresh
+  // reconciliation, never by the background interval.
+  const mutationLatchRef = React.useRef(new MutationLatch())
+  const [mutationBlocked, setMutationBlocked] = React.useState(false)
+  const syncMutationBlocked = React.useCallback(() => {
+    setMutationBlocked(mutationLatchRef.current.blocked)
+  }, [])
+  const latchOutcomeUnknown = (error: unknown) =>
+    !(error instanceof AiApiError) || error.outcomeUnknown
 
   const loadData = React.useCallback(async (quiet = false) => {
     // Overlapping interval/manual/mutation refreshes raced each other:
     // a slow older load could overwrite newer data and the fan-out
     // multiplied backend load. One load at a time; the next interval
     // tick retries.
-    if (loadInFlight.current) return
+    if (loadInFlight.current) return false
     loadInFlight.current = true
     try {
     quiet ? setRefreshing(true) : setLoading(true)
@@ -222,6 +234,10 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     }
     setLoading(false)
     setRefreshing(false)
+    // Reconciliation-grade success: tasks + approvals (the persisted
+    // mutation state) loaded completely, not partially.
+    return tasksResult.status === "fulfilled"
+      && approvalsResult.status === "fulfilled" && !approvalsResult.value.partial
     } finally {
       loadInFlight.current = false
     }
@@ -251,9 +267,18 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (decision && !canDecideApproval(user.role)) { setNotice("Approval decisions are restricted to the owner."); return }
     if (!decision && !canMutate(user.role)) { setNotice("Your role cannot change workforce state."); return }
     setBusyId(id)
-    try { await action(); setNotice(message); await loadData(true) }
+    try {
+      const result = await dispatchWithLatch(mutationLatchRef.current, action, latchOutcomeUnknown)
+      if (!result.dispatched) {
+        setNotice(result.reason === "outcome-unknown"
+          ? "A previous change may already be saved. Refresh and check the persisted state before making another change — do not resubmit blindly."
+          : "A change is already being sent. Wait for it to finish before making another.")
+        return
+      }
+      setNotice(message); await loadData(true)
+    }
     catch (error) { await handleActionError(error, "The backend could not complete that action.") }
-    finally { setBusyId(null) }
+    finally { setBusyId(null); syncMutationBlocked() }
   }
   async function createTask(event: React.FormEvent) {
     event.preventDefault()
@@ -264,23 +289,41 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     if (!submission) { setNotice("Enter a goal first (maximum 10,000 characters)."); return }
     setBusyId("ceo")
     try {
-      const result = submission.path === "/agents/ceo/tasks"
-        ? await aiClient.createCeoTask(submission.body as { goal: string })
-        : await aiClient.runObjective((submission.body as { objective: string }).objective)
+      const dispatched = await dispatchWithLatch(mutationLatchRef.current, async () =>
+        submission.path === "/agents/ceo/tasks"
+          ? await aiClient.createCeoTask(submission.body as { goal: string })
+          : await aiClient.runObjective((submission.body as { objective: string }).objective),
+        latchOutcomeUnknown)
+      if (!dispatched.dispatched) {
+        setNotice(dispatched.reason === "outcome-unknown"
+          ? "A previous change may already be saved. Refresh and check the persisted state before submitting another goal — do not resubmit blindly."
+          : "A change is already being sent. Wait for it to finish before submitting another goal.")
+        return
+      }
+      const result = dispatched.value
       setCeoResult(result); setGoal("")
       setNotice(ceoMode === "plan" ? "CEO plan created; tasks are persisted but not executed." : `CEO objective submitted; backend status: ${result.status ?? "not reported"}.`)
       await loadData(true)
     }
     catch (error) { await handleActionError(error, "AI task could not be created.") }
-    finally { setBusyId(null) }
+    finally { setBusyId(null); syncMutationBlocked() }
   }
   async function resumeWorkflow(workflowId: string) {
     if (!user) { router.push(loginPath); return }
     if (!canMutate(user.role)) { setNotice("Your role cannot resume workflows."); return }
     setBusyId(`resume:${workflowId}`)
-    try { const result = await aiClient.resumeWorkflow(workflowId); setCeoResult(result); setNotice(`Workflow ${workflowId} resume requested.`); await loadData(true) }
+    try {
+      const dispatched = await dispatchWithLatch(mutationLatchRef.current, () => aiClient.resumeWorkflow(workflowId), latchOutcomeUnknown)
+      if (!dispatched.dispatched) {
+        setNotice(dispatched.reason === "outcome-unknown"
+          ? "A previous change may already be saved. Refresh and check the persisted state before resuming — do not resubmit blindly."
+          : "A change is already being sent. Wait for it to finish before resuming.")
+        return
+      }
+      setCeoResult(dispatched.value); setNotice(`Workflow ${workflowId} resume requested.`); await loadData(true)
+    }
     catch (error) { await handleActionError(error, "Workflow could not be resumed.") }
-    finally { setBusyId(null) }
+    finally { setBusyId(null); syncMutationBlocked() }
   }
   const filteredTasks = tasks.filter((task) => {
     const text = `${task.task_id} ${task.title} ${task.assigned_agent}`.toLowerCase()
@@ -309,10 +352,10 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
     </aside>
     {menuOpen && <button className="workbenchOverlay" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
     <section className="workbenchContent"><header className="workbenchTopbar"><button className="mobileMenuButton" aria-label="Open navigation" onClick={() => setMenuOpen(true)}><Menu className="size-5" /></button><div><span className="workbenchEyebrow">AI WORKFORCE / CONTROL</span><h1>{title}</h1></div><div className="topbarActions"><div className={cn("systemStatus", (backendStatus.state === "degraded" || backendStatus.state === "unavailable") && "systemStatusWarn")} role="status" aria-live="polite" title={backendStatus.detail}><span />{backendStatus.label}</div>{authLoading ? <button className="profileButton" disabled aria-label="Checking session">GG</button> : user ? <span className="profileWrap"><button className="profileButton" title="Open account menu" aria-haspopup="menu" aria-expanded={profileOpen} onClick={() => setProfileOpen((open) => !open)}>{user.name.slice(0, 2).toUpperCase()}</button>{profileOpen && <div className="profileMenu" role="menu"><strong>{user.name}</strong><span>{user.email}</span><span className="profileRole">{user.role} access</span><button role="menuitem" onClick={async () => { try { await logout(); setProfileOpen(false); router.replace(loginPath) } catch { setNotice("Unable to sign out. Please try again.") } }}>Sign out</button></div>}</span> : <button className="primaryButton signInButton" onClick={() => router.push(loginPath)}>Sign in</button>}</div></header>
-      <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => void loadData(true)} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
+      <div className="workbenchPage"><div className="pageIntro"><div><h2>{title}</h2><p>Observe persisted workforce state and send consequential actions through the backend.</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefresh(mutationLatchRef.current, () => loadData(true)).then((reconciled) => { syncMutationBlocked(); if (!reconciled && mutationLatchRef.current.outcomeUnknown) setNotice("Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin")} /> Refresh</button></div>
         {notice && <div className="actionNotice" role="status"><CheckCircle2 className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
         {error && <div className="errorBanner" role="alert"><XCircle className="size-4" /><div><strong>{bannerTitle}</strong><span>{error}</span></div></div>}
-        {(view === "Dashboard" || view === "CEO") && <Dashboard ceoOnly={view === "CEO"} backendStatus={backendStatus} status={status} statusErrorStatus={resourceErrorStatuses.status ?? null} agents={agents} agentsErrorStatus={resourceErrorStatuses.agents ?? null} tasks={tasks} approvals={approvals} approvalsErrorStatus={resourceErrorStatuses.approvals ?? null} artifacts={artifacts} artifactsErrorStatus={resourceErrorStatuses.artifacts ?? null} providers={providers} providersErrorStatus={resourceErrorStatuses.providers ?? null} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo"} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={(nextView) => router.push(routeForView(nextView).path)} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}
+        {(view === "Dashboard" || view === "CEO") && <Dashboard ceoOnly={view === "CEO"} backendStatus={backendStatus} status={status} statusErrorStatus={resourceErrorStatuses.status ?? null} agents={agents} agentsErrorStatus={resourceErrorStatuses.agents ?? null} tasks={tasks} approvals={approvals} approvalsErrorStatus={resourceErrorStatuses.approvals ?? null} artifacts={artifacts} artifactsErrorStatus={resourceErrorStatuses.artifacts ?? null} providers={providers} providersErrorStatus={resourceErrorStatuses.providers ?? null} loading={loading} onCreate={createTask} goal={goal} setGoal={setGoal} busy={busyId === "ceo" || mutationBlocked} result={ceoResult} mode={ceoMode} setMode={setCeoMode} onResume={(id) => void resumeWorkflow(id)} resumeBusyId={busyId} onNavigate={(nextView) => router.push(routeForView(nextView).path)} canAct={canMutate(user?.role)} signedIn={Boolean(user)} />}
         {(view === "Dashboard" || view === "CEO") && (
           <section className="surfacePanel" aria-label="Techie and live map unavailable">
             <span className="workbenchEyebrow">TECHIE · LIVE WORKFORCE MAP</span>
@@ -329,9 +372,9 @@ export function WorkforceDashboard({ view = "Dashboard" }: { view?: View } = {})
           </section>
         )}
         {view === "Agents" && <Agents agents={agents} loading={loading} errorStatus={resourceErrorStatuses.agents ?? null} />}
-        {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role)} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
-        {view === "Workflows" && <Workflows tasks={tasks} runs={runs} events={events} loading={loading} tasksErrorStatus={resourceErrorStatuses.tasks ?? null} runsErrorStatus={resourceErrorStatuses.runs ?? null} eventsErrorStatus={resourceErrorStatuses.events ?? null} canAct={canMutate(user?.role)} busyId={busyId} onResume={(id) => void resumeWorkflow(id)} onSelectTask={openTask} />}
-        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")} partial={approvalsPartial} loading={loading} errorStatus={resourceErrorStatuses.approvals ?? null} canDecide={canDecideApproval(user?.role)} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true)} busyId={busyId} />}
+        {view === "Tasks" && <Tasks tasks={filteredTasks} loading={loading} errorStatus={resourceErrorStatuses.tasks ?? null} filter={taskFilter} setFilter={setTaskFilter} query={query} setQuery={setQuery} canAct={canMutate(user?.role) && !mutationBlocked} onSelect={openTask} onControl={(task, action) => void mutate(task.task_id, action === "execute" ? () => aiClient.executeTask(task.task_id) : () => aiClient.cancelTask(task.task_id), `Task ${action} request sent.`)} busyId={busyId} approvals={allApprovals} />}
+        {view === "Workflows" && <Workflows tasks={tasks} runs={runs} events={events} loading={loading} tasksErrorStatus={resourceErrorStatuses.tasks ?? null} runsErrorStatus={resourceErrorStatuses.runs ?? null} eventsErrorStatus={resourceErrorStatuses.events ?? null} canAct={canMutate(user?.role) && !mutationBlocked} busyId={busyId} onResume={(id) => void resumeWorkflow(id)} onSelectTask={openTask} />}
+        {view === "Approvals" && <Approvals approvals={approvals} history={allApprovals.filter((a) => a.status !== "pending")} partial={approvalsPartial} loading={loading} errorStatus={resourceErrorStatuses.approvals ?? null} canDecide={canDecideApproval(user?.role) && !mutationBlocked} signedIn={Boolean(user)} onDecision={(approval, decision) => void mutate(approval.id, () => aiClient.decideApproval(approval.id, decision), `Approval ${decision}d.`, true)} busyId={busyId} />}
         {view === "Artifacts" && <Artifacts artifacts={artifacts} loading={loading} errorStatus={resourceErrorStatuses.artifacts ?? null} />}
         {view === "Providers" && <Providers providers={providers} routing={providerRouting} loading={loading} errorStatus={resourceErrorStatuses.providers ?? null} />}
         <footer className="workbenchFooter">GritGrid Technologies · AI Workforce Control Center · <span>Server-side API gateway</span></footer>

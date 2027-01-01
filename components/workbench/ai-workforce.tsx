@@ -27,7 +27,7 @@ import {
 import { useAuth } from "@/lib/auth"
 import { cn } from "@/lib/utils"
 import { AiApiError, aiClient } from "@/lib/ai/client"
-import { MutationLatch } from "@/lib/mutation-latch"
+import { MutationLatch, reconcileAfterRefresh } from "@/lib/mutation-latch"
 import { canDecideApproval, classifyBackendFailure } from "@/lib/workbench-helpers"
 import type {
   AgentSummary,
@@ -217,6 +217,9 @@ export function AiWorkforce() {
     if (rejected) setError(friendlyError(rejected.reason))
     setLoading(false)
     setRefreshing(false)
+    // Authoritative reconciliation only when every persisted-state
+    // read succeeded; a partial refresh must not clear the latch.
+    return results.every((result) => result.status === "fulfilled")
   }, [])
 
   React.useEffect(() => {
@@ -244,10 +247,12 @@ export function AiWorkforce() {
       setNotice(success)
       await loadData(true)
     } catch (mutationError) {
-      if (mutationError instanceof AiApiError && mutationError.outcomeUnknown) {
-        latch.settleOutcomeUnknown()
-      } else {
+      // Only a typed definite AiApiError releases the latch; any
+      // other throw after dispatch may follow persistence.
+      if (mutationError instanceof AiApiError && !mutationError.outcomeUnknown) {
         latch.settleDefinite()
+      } else {
+        latch.settleOutcomeUnknown()
       }
       setNotice(friendlyError(mutationError))
     } finally {
@@ -278,10 +283,10 @@ export function AiWorkforce() {
       setNotice("Objective submitted to the CEO orchestrator.")
       await loadData(true)
     } catch (objectiveError) {
-      if (objectiveError instanceof AiApiError && objectiveError.outcomeUnknown) {
-        latch.settleOutcomeUnknown()
-      } else {
+      if (objectiveError instanceof AiApiError && !objectiveError.outcomeUnknown) {
         latch.settleDefinite()
+      } else {
+        latch.settleOutcomeUnknown()
       }
       setNotice(friendlyError(objectiveError))
     } finally {
@@ -356,7 +361,7 @@ export function AiWorkforce() {
         </header>
 
         <div className="workbenchPage">
-          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => { mutationLatchRef.current.reconcile(); syncMutationBlocked(); void loadData(true) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
+          <div className="pageIntro"><div><h2>{meta.title}</h2><p>{meta.description}</p></div><button className="outlineButton" onClick={() => { void reconcileAfterRefresh(mutationLatchRef.current, () => loadData(true)).then((reconciled) => { syncMutationBlocked(); if (!reconciled && mutationLatchRef.current.outcomeUnknown) setNotice("Refresh did not fully succeed, so the previous change is still unreconciled. Check the persisted state and refresh again before making another change.") }) }} disabled={refreshing}><RefreshCw className={cn("size-4", refreshing && "spin" as string)} /> Refresh</button></div>
           {notice && <div className="actionNotice"><Sparkles className="size-4" /><span>{notice}</span><button aria-label="Dismiss message" onClick={() => setNotice(null)}><X className="size-4" /></button></div>}
           {error && <div className="errorBanner"><XCircle className="size-4" /><div><strong>AI Workforce backend is unavailable or returned an error.</strong><span>{error}</span></div></div>}
 

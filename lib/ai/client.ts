@@ -459,13 +459,52 @@ function clampedQueryLimit(limit: number): number {
   return Math.min(100, Math.max(1, Math.floor(limit)))
 }
 
+
+/**
+ * Identifying-field validation (Astra #54 P2): container shape alone
+ * let `{}` / `{error:…}` / a synthesised 204 `{}` read as a created
+ * task, decided approval or saved memory. Mutation wrappers now
+ * require the record's identifying fields; anything else is
+ * outcome-unknown (the mutation may have persisted), never success.
+ * List reads require every element to be a plain object.
+ */
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v)
+const nonEmptyString = (v: unknown): v is string => typeof v === "string" && v.trim() !== ""
+const finiteId = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v)
+
+function requireMutationRecord<T>(payload: T, ok: (rec: Record<string, unknown>) => boolean): T {
+  if (!isRecord(payload) || !ok(payload)) {
+    throw new AiApiError(
+      "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly",
+      504,
+      true,
+    )
+  }
+  return payload
+}
+
+async function requestAiList<T>(path: string): Promise<T[]> {
+  const payload = await requestAiJson<unknown[]>(path, {}, REQUEST_TIMEOUT_MS, "array")
+  if (payload.some((item) => !isRecord(item))) {
+    throw new AiApiError("AI Workforce backend is unavailable", 502, false)
+  }
+  return payload as T[]
+}
+
+const taskRecordOk = (rec: Record<string, unknown>) =>
+  (finiteId(rec.id) || nonEmptyString(rec.task_id)) && nonEmptyString(rec.status)
+const objectiveRecordOk = (rec: Record<string, unknown>) =>
+  nonEmptyString(rec.status) || nonEmptyString(rec.workflow_id)
+  || nonEmptyString(rec.run_id) || finiteId(rec.run_id)
+
 export const aiClient = {
   getHealth: () => requestAiJson<AiHealth>("/health"),
   getAgents: async () => {
     const payload = await requestAiJson<{ agents: AgentSummary[] }>("/agents")
     if (!Array.isArray(payload.agents)
       || payload.agents.some((agent) => agent === null || typeof agent !== "object"
-        || Array.isArray(agent) || typeof agent.name !== "string")) {
+        || Array.isArray(agent) || typeof agent.name !== "string" || agent.name.trim() === "")) {
       // Positive shape: a 200 object without a well-formed agents
       // list is a contract violation, not an empty registry.
       throw new AiApiError("AI Workforce backend is unavailable", 502, false)
@@ -481,6 +520,12 @@ export const aiClient = {
               : await requestAiJson<Omit<AgentSummary, "available">>(
                   `/agents/${encodeURIComponent(agent.name)}`,
                 ).then((fresh) => {
+                  // A detail record that does not name this agent
+                  // (incl. a synthesised 204 {}) is never cached or
+                  // merged over the list record.
+                  if (!isRecord(fresh) || fresh.name !== agent.name) {
+                    throw new AiApiError("AI Workforce backend is unavailable", 502, false)
+                  }
                   agentDetailCache.set(agent.name, { at: Date.now(), detail: fresh })
                   return fresh
                 })
@@ -499,54 +544,75 @@ export const aiClient = {
   // B4: canonical contract is GET /workforce/status; there is no
   // /workforce/metrics backend route. Its payload carries the dashboard
   // metrics (pending_approvals, artifact_count, task counts).
-  getArtifacts: () => requestAiJson<ArtifactRecord[]>("/artifacts", {}, REQUEST_TIMEOUT_MS, "array"),
+  getArtifacts: () => requestAiList<ArtifactRecord>("/artifacts"),
   getArtifact: (artifactId: string) =>
     requestAiJson<ArtifactRecord>(`/artifacts/${encodeURIComponent(artifactId)}`),
   getProviders: () => requestAiJson<ProviderCatalog>("/providers"),
-  createTask: (input: TaskCreateInput) =>
-    requestAiJson<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+  createTask: async (input: TaskCreateInput) =>
+    requireMutationRecord(
+      await requestAiJson<TaskRecord>("/tasks", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+      taskRecordOk,
+    ),
   getTasks: (status?: string) =>
-    requestAiJson<TaskRecord[]>(status ? `/tasks?status=${encodeURIComponent(status)}` : "/tasks", {}, REQUEST_TIMEOUT_MS, "array"),
+    requestAiList<TaskRecord>(status ? `/tasks?status=${encodeURIComponent(status)}` : "/tasks"),
   getTask: (taskId: string | number) => requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}`),
-  executeTask: (taskId: string | number) =>
-    requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
-  cancelTask: (taskId: string | number) =>
-    requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
-  getRuns: (limit = 100) => requestAiJson<RunRecord[]>(`/runs?limit=${clampedQueryLimit(limit)}`, {}, REQUEST_TIMEOUT_MS, "array"),
-  getEvents: (limit = 100) => requestAiJson<EventRecord[]>(`/events?limit=${clampedQueryLimit(limit)}`, {}, REQUEST_TIMEOUT_MS, "array"),
+  executeTask: async (taskId: string | number) =>
+    requireMutationRecord(
+      await requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/execute`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+      taskRecordOk,
+    ),
+  cancelTask: async (taskId: string | number) =>
+    requireMutationRecord(
+      await requestAiJson<TaskRecord>(`/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+      taskRecordOk,
+    ),
+  getRuns: (limit = 100) => requestAiList<RunRecord>(`/runs?limit=${clampedQueryLimit(limit)}`),
+  getEvents: (limit = 100) => requestAiList<EventRecord>(`/events?limit=${clampedQueryLimit(limit)}`),
   getMemory: (query?: string) =>
-    requestAiJson<MemoryRecord[]>(query ? `/memory?query=${encodeURIComponent(query)}` : "/memory", {}, REQUEST_TIMEOUT_MS, "array"),
-  createMemory: (input: MemoryCreateInput) =>
-    requestAiJson<MemoryRecord>("/memory", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
-  updateMemory: (memoryId: number, input: MemoryUpdateInput) =>
-    requestAiJson<MemoryRecord>(`/memory/${memoryId}`, { method: "PUT", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
-  deleteMemory: (memoryId: number) =>
-    requestAiJson<{ deleted: boolean; id: number }>(`/memory/${memoryId}`, { method: "DELETE" }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiList<MemoryRecord>(query ? `/memory?query=${encodeURIComponent(query)}` : "/memory"),
+  createMemory: async (input: MemoryCreateInput) =>
+    requireMutationRecord(
+      await requestAiJson<MemoryRecord>("/memory", { method: "POST", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+      (rec) => finiteId(rec.id) && rec.memory_key === input.memory_key,
+    ),
+  updateMemory: async (memoryId: number, input: MemoryUpdateInput) =>
+    requireMutationRecord(
+      await requestAiJson<MemoryRecord>(`/memory/${memoryId}`, { method: "PUT", body: JSON.stringify(input) }, MUTATION_REQUEST_TIMEOUT_MS),
+      (rec) => rec.id === memoryId && nonEmptyString(rec.memory_key),
+    ),
+  deleteMemory: async (memoryId: number) =>
+    requireMutationRecord(
+      await requestAiJson<{ deleted: boolean; id: number }>(`/memory/${memoryId}`, { method: "DELETE" }, MUTATION_REQUEST_TIMEOUT_MS),
+      (rec) => rec.deleted === true && rec.id === memoryId,
+    ),
   getApprovals: (status?: "pending" | "approved" | "rejected") =>
-    requestAiJson<ApprovalRecord[]>(status ? `/approvals?status=${status}` : "/approvals", {}, REQUEST_TIMEOUT_MS, "array"),
-  decideApproval: (approvalId: number, decision: "approve" | "reject") =>
-    requestAiJson<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+    requestAiList<ApprovalRecord>(status ? `/approvals?status=${status}` : "/approvals"),
+  decideApproval: async (approvalId: number, decision: "approve" | "reject") =>
+    requireMutationRecord(
+      await requestAiJson<ApprovalDecision>(`/approvals/${approvalId}/${decision}`, { method: "POST" }, MUTATION_REQUEST_TIMEOUT_MS),
+      (rec) => rec.id === approvalId && nonEmptyString(rec.status),
+    ),
   // Plan + execute: POST /orchestrator/run {objective}.
-  runObjective: (objective: string) =>
-    requestAiJson<ObjectiveResult>(
+  runObjective: async (objective: string) =>
+    requireMutationRecord(await requestAiJson<ObjectiveResult>(
       "/orchestrator/run",
       { method: "POST", body: JSON.stringify({ objective }) },
       MUTATION_REQUEST_TIMEOUT_MS,
-    ),
+    ), objectiveRecordOk),
   // Resume a persisted workflow: POST /orchestrator/workflows/{id}/resume.
-  resumeWorkflow: (workflowId: string) =>
-    requestAiJson<CEOTaskResponse>(
+  resumeWorkflow: async (workflowId: string) =>
+    requireMutationRecord(await requestAiJson<CEOTaskResponse>(
       `/orchestrator/workflows/${encodeURIComponent(workflowId)}/resume`,
       { method: "POST" },
       MUTATION_REQUEST_TIMEOUT_MS,
-    ),
+    ), objectiveRecordOk),
   // Plan only: POST /api/agents/ceo/tasks {goal} (proxied as agents/ceo/tasks).
-  createCeoTask: (input: CEOTaskRequest) =>
-    requestAiJson<CEOTaskResponse>(
+  createCeoTask: async (input: CEOTaskRequest) =>
+    requireMutationRecord(await requestAiJson<CEOTaskResponse>(
       "/agents/ceo/tasks",
       { method: "POST", body: JSON.stringify(input) },
       MUTATION_REQUEST_TIMEOUT_MS,
-    ),
+    ), objectiveRecordOk),
 }
 
 /**

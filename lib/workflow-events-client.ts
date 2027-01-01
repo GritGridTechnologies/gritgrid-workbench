@@ -17,14 +17,52 @@ import {
 
 export type EventsFetch = (
   input: string,
-  init: { method: string; headers: Record<string, string>; cache: string; signal: AbortSignal },
-) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>
+  init: { method: string; headers: Record<string, string>; cache: string; redirect: string; signal: AbortSignal },
+) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown>; body?: ReadableStream<Uint8Array> | null }>
 
 export class WorkflowEventsError extends Error {
   readonly status: number
   readonly kind: "validation" | "auth" | "forbidden" | "unavailable" | "contract" | "backend"
   constructor(kind: WorkflowEventsError["kind"], status: number, message: string) {
     super(message); this.name = "WorkflowEventsError"; this.kind = kind; this.status = status
+  }
+}
+
+/** Bounded body read (#54 residual): stream at most MAX bytes; an
+ * oversize or unparseable body fails closed, never a partial parse.
+ * Injected fakes without a body stream fall back to json(). */
+export const MAX_RESPONSE_BYTES = 524288
+async function readBoundedJson(res: {
+  json: () => Promise<unknown>
+  body?: ReadableStream<Uint8Array> | null
+}): Promise<unknown> {
+  if (!res.body || typeof res.body.getReader !== "function") {
+    return res.json().catch(() => null)
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > MAX_RESPONSE_BYTES) {
+        await reader.cancel().catch(() => undefined)
+        return null
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return null
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength }
+  try {
+    return JSON.parse(new TextDecoder().decode(merged)) as unknown
+  } catch {
+    return null
   }
 }
 
@@ -48,9 +86,13 @@ async function getJson(path: string, fetchImpl?: EventsFetch): Promise<unknown> 
   try {
     const res = await impl(path, {
       method: "GET", headers: { Accept: "application/json" },
-      cache: "no-store", signal: controller.signal,
+      cache: "no-store", redirect: "error", signal: controller.signal,
     })
-    const payload: unknown = await res.json().catch(() => null)
+    if (res.status === 304 || res.status === 204 || res.status === 205) {
+      throw new WorkflowEventsError("contract", res.status,
+        "Workflow event source returned no content; nothing is displayed.")
+    }
+    const payload: unknown = await readBoundedJson(res)
     if (!res.ok) {
       if (res.status === 401) throw new WorkflowEventsError("auth", 401, "Your session has expired. Sign in again.")
       if (res.status === 403) throw new WorkflowEventsError("forbidden", 403, "Live workflow events are restricted to the owner.")
