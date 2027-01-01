@@ -143,6 +143,19 @@ export function validateNewPassword(password: string): string | null {
   return null
 }
 
+/** Step-up re-auth bound (#78 P2-3): bcrypt truncates past 72 bytes,
+ * so a longer step-up input is refused outright instead of silently
+ * comparing only its first 72 bytes. Byte length, not char length. */
+export function stepUpPasswordAcceptable(password: unknown): password is string {
+  return typeof password === "string" && password.length > 0 &&
+    Buffer.byteLength(password, "utf8") <= PASSWORD_MAX_BYTES
+}
+/** Per-actor step-up attempt bound (both owners identically),
+ * independent of source IP: distributed guessing is capped and a
+ * shared NAT cannot lock out the other owner. */
+export const STEP_UP_MAX_ATTEMPTS = 20
+export const STEP_UP_WINDOW_SECONDS = 900
+
 /**
  * Persisted purpose discriminator for workbench_password_resets rows
  * (migration 0002_password_reset_purpose). A token minted for one
@@ -376,6 +389,12 @@ counts AS (
 eligible AS (
   SELECT t.id FROM target t, actor a, counts c
   WHERE t.must_change_password = FALSE
+    -- At most one live request per target (#78 P2-1): duplicates
+    -- refuse cleanly here instead of throwing on the live-target
+    -- unique index (migration 0004). An expired-but-live-status row
+    -- also blocks until an owner rejects it (fail closed).
+    AND NOT EXISTS (SELECT 1 FROM workbench_owner_change_requests r
+      WHERE r.target_id = t.id AND r.status IN ('pending', 'countersigned'))
     AND (($5 = 'promote' AND t.id <> a.id AND t.from_status = 'Active'
           AND t.from_role IN ('MANAGER', 'EMPLOYEE')
           AND c.owner_count < ${OWNER_CAP}
@@ -440,10 +459,21 @@ req AS (
   SELECT r.id, r.initiator_id, r.target_id FROM workbench_owner_change_requests r, actor a
   WHERE r.id = $1 AND r.kind = 'demote' AND r.status = 'pending'
     AND r.initiator_id <> a.id AND r.expires_at > NOW()
+    -- Stale-request guards (#78 P2-1): initiator and target must
+    -- still be Active OWNERs (not in forced rotation) and demotion
+    -- must not strand a last owner.
+    AND EXISTS (SELECT 1 FROM workbench_users u WHERE u.id = r.initiator_id
+      AND u.role = 'OWNER' AND u.status = 'Active' AND u.must_change_password = FALSE)
+    AND EXISTS (SELECT 1 FROM workbench_users u WHERE u.id = r.target_id
+      AND u.role = 'OWNER' AND u.status = 'Active')
+    AND (SELECT COUNT(*) FROM workbench_users
+          WHERE role = 'OWNER' AND status = 'Active') >= 2
   FOR UPDATE OF r
 ),
 req_any AS (
-  SELECT target_id FROM workbench_owner_change_requests WHERE id = $1
+  SELECT r.target_id, u.name AS target_name, u.email AS target_email
+  FROM workbench_owner_change_requests r
+  LEFT JOIN workbench_users u ON u.id = r.target_id WHERE r.id = $1
 ),
 upd AS (
   UPDATE workbench_owner_change_requests r
@@ -466,7 +496,9 @@ denial_audit AS (
 )
 SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
        EXISTS (SELECT 1 FROM upd) AS countersigned,
-       (SELECT target_id FROM upd) AS target_id`
+       (SELECT target_id FROM upd) AS target_id,
+       (SELECT target_name FROM req_any) AS target_name,
+       (SELECT target_email FROM req_any) AS target_email`
 
 /**
  * Reject/cancel a live request. Params: $1 requestId, $2 auditId,
@@ -486,7 +518,9 @@ req AS (
   FOR UPDATE OF r
 ),
 req_any AS (
-  SELECT target_id FROM workbench_owner_change_requests WHERE id = $1
+  SELECT r.target_id, u.name AS target_name, u.email AS target_email
+  FROM workbench_owner_change_requests r
+  LEFT JOIN workbench_users u ON u.id = r.target_id WHERE r.id = $1
 ),
 upd AS (
   UPDATE workbench_owner_change_requests r SET status = 'rejected'
@@ -505,7 +539,9 @@ denial_audit AS (
 SELECT EXISTS (SELECT 1 FROM actor) AS actor_is_owner,
        EXISTS (SELECT 1 FROM upd) AS rejected,
        (SELECT target_id FROM upd) AS target_id,
-       (SELECT kind FROM upd) AS kind`
+       (SELECT kind FROM upd) AS kind,
+       (SELECT target_name FROM req_any) AS target_name,
+       (SELECT target_email FROM req_any) AS target_email`
 
 /**
  * Execute a cooled-off promotion. Params:
@@ -534,11 +570,19 @@ req AS (
   WHERE r.id = $3 AND r.kind = 'promote' AND r.status = 'pending'
     AND r.target_id = $2
     AND r.not_before <= NOW() AND r.expires_at > NOW()
+    AND EXISTS (SELECT 1 FROM workbench_users u WHERE u.id = r.initiator_id
+      AND u.role = 'OWNER' AND u.status = 'Active' AND u.must_change_password = FALSE)
   FOR UPDATE OF r
 ),
 promoted AS (
   UPDATE workbench_users u
-  SET role = 'OWNER', status = 'Active', updated_at = NOW()
+  -- Forced credential rotation (#78 P2-2): the pre-promotion
+  -- password never becomes a live OWNER credential. Sessions are
+  -- revoked below and getSession/step-up refuse must_change rows;
+  -- the promoted owner sets a new password via the forced-reset
+  -- login flow (password + emailed OTP) before any owner authority.
+  SET role = 'OWNER', status = 'Active', must_change_password = TRUE,
+      updated_at = NOW()
   FROM target t, actor a, req
   WHERE u.id = t.id AND t.id <> a.id AND t.from_status = 'Active'
     AND t.must_change_password = FALSE AND t.from_status = 'Active'
@@ -551,6 +595,14 @@ req_done AS (
   UPDATE workbench_owner_change_requests r
   SET status = 'executed', executed_at = NOW()
   FROM promoted WHERE r.id = $3 RETURNING r.id
+),
+siblings_rejected AS (
+  -- No sibling live request for this target survives execution
+  -- (#78 P2-1), so a stale request cannot act after re-promotion.
+  UPDATE workbench_owner_change_requests r SET status = 'rejected'
+  WHERE r.target_id = $2 AND r.id <> $3
+    AND r.status IN ('pending', 'countersigned')
+    AND EXISTS (SELECT 1 FROM promoted) RETURNING r.id
 ),
 audit AS (
   INSERT INTO workbench_owner_audit
@@ -625,6 +677,10 @@ req AS (
     AND r.countersigner_id IS NOT NULL
     AND r.countersigner_id <> r.initiator_id
     AND r.not_before <= NOW() AND r.expires_at > NOW()
+    AND EXISTS (SELECT 1 FROM workbench_users u WHERE u.id = r.initiator_id
+      AND u.role = 'OWNER' AND u.status = 'Active' AND u.must_change_password = FALSE)
+    AND EXISTS (SELECT 1 FROM workbench_users u WHERE u.id = r.countersigner_id
+      AND u.role = 'OWNER' AND u.status = 'Active' AND u.must_change_password = FALSE)
   FOR UPDATE OF r
 ),
 demoted AS (
@@ -640,6 +696,12 @@ req_done AS (
   UPDATE workbench_owner_change_requests r
   SET status = 'executed', executed_at = NOW()
   FROM demoted WHERE r.id = $3 RETURNING r.id
+),
+siblings_rejected AS (
+  UPDATE workbench_owner_change_requests r SET status = 'rejected'
+  WHERE r.target_id = $2 AND r.id <> $3
+    AND r.status IN ('pending', 'countersigned')
+    AND EXISTS (SELECT 1 FROM demoted) RETURNING r.id
 ),
 audit AS (
   INSERT INTO workbench_owner_audit
@@ -716,6 +778,31 @@ VALUES ($1, $2, $3, $4, $5) RETURNING id`
 export const NOTIFICATION_OUTBOX_MARK_SQL = `
 UPDATE workbench_notification_outbox
 SET status = $2, attempts = attempts + 1, last_reason = $3,
+    sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END,
+    updated_at = NOW()
+WHERE id = $1 RETURNING id`
+/** Retry claim (#78 P2-5): atomically lease stale pending/failed
+ * rows under the attempt cap. Claiming increments attempts and
+ * refreshes updated_at, so a concurrent/immediate second claim
+ * sees fresh rows and gets nothing (5-minute lease). SKIP LOCKED
+ * keeps concurrent workers off each other's rows. Param: $1 limit. */
+export const NOTIFICATION_OUTBOX_MAX_ATTEMPTS = 5
+export const NOTIFICATION_OUTBOX_CLAIM_SQL = `
+UPDATE workbench_notification_outbox o
+SET attempts = o.attempts + 1, updated_at = NOW()
+WHERE o.id IN (
+  SELECT id FROM workbench_notification_outbox
+  WHERE status IN ('pending', 'failed')
+    AND attempts < ${NOTIFICATION_OUTBOX_MAX_ATTEMPTS}
+    AND updated_at <= NOW() - interval '5 minutes'
+  ORDER BY created_at ASC LIMIT $1
+  FOR UPDATE SKIP LOCKED)
+RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts`
+/** Finalize a claimed retry without double-counting the attempt.
+ * Params: id,status ('sent'|'failed'),reason (nullable). */
+export const NOTIFICATION_OUTBOX_FINALIZE_SQL = `
+UPDATE workbench_notification_outbox
+SET status = $2, last_reason = $3,
     sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END,
     updated_at = NOW()
 WHERE id = $1 RETURNING id`

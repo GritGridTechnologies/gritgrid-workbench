@@ -75,3 +75,27 @@ storage; reset tokens travel in the URL fragment and are single-use,
 4. Merge/deploy gate: this stack is draft; production deploy needs the
    usual exact-head review + CI + owner approval. Until then the live
    site does not have this gate or the PR #12+ auth flows.
+
+## Equal-owner governance hardening (#78 successor, draft)
+
+Option C: both owners have identical permission. Demotion still
+requires the other owner's countersign plus 24h cooling-off, so the
+target can veto by rejecting during cooling-off; a unilateral
+kill-switch for a compromised owner is NOT implemented and remains
+a GPT/owner policy decision (G-Q2 ratification owed). Within that
+model: at most one live owner-change request per target (duplicates
+refuse cleanly), sibling live requests are rejected when one
+executes, and countersign/execute refuse if initiator/countersigner
+is no longer an Active owner. Promotion forces credential rotation
+(`must_change_password`) before any session or owner authority.
+Step-up attempts are capped per actor (20/15 min, both owners
+identically), >72-byte input is refused, failures are logged with
+actor+action context, and hitting the cap notifies every owner.
+`scripts/create-owner.mjs` is first-owner-only with password policy
+and forced rotation; second owners use seed-owners or governance.
+Non-secret notification mail uses the durable outbox with a leased,
+attempt-capped retry (`retryNotificationOutbox`, invoked
+opportunistically on the owner governance read; a dedicated
+production cron remains an owner/Buchiki manual step), and
+post-commit mail failure never misreports a committed transition.
+Legacy `/approve` reads no token and posts nothing.

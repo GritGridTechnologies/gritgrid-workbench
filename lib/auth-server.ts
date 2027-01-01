@@ -20,6 +20,8 @@ import {
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
   FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL,
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
+  NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
+  stepUpPasswordAcceptable, STEP_UP_MAX_ATTEMPTS, STEP_UP_WINDOW_SECONDS,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
@@ -122,6 +124,10 @@ const DUMMY_PASSWORD_HASH = "$2a$12$C6UzMDM.H6dfI/f/IKcEeO7ZBJkVqJzJzJzJzJzJzJzJ
 
 /** Atomic DB-backed fixed-window rate limit; true when over the limit. */
 export async function dbRateLimited(key: string, limit: number, windowSeconds: number): Promise<boolean> {
+  return (await dbRateLimitCount(key, windowSeconds)) > limit
+}
+
+async function dbRateLimitCount(key: string, windowSeconds: number): Promise<number> {
   await verifyAuthSchema()
   const sql = database()
   const keyHash = hashToken(`ratelimit:${key}`)
@@ -133,7 +139,7 @@ export async function dbRateLimited(key: string, limit: number, windowSeconds: n
       window_start = CASE WHEN workbench_rate_limits.window_start <= NOW() - make_interval(secs => ${windowSeconds})
                    THEN NOW() ELSE workbench_rate_limits.window_start END
     RETURNING count`) as Array<{ count: number }>
-  return (rows[0]?.count ?? 0) > limit
+  return rows[0]?.count ?? 0
 }
 
 function cookieOptions() {
@@ -433,9 +439,14 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
       "Either owner may approve or reject with their step-up password."
   const msg = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links)
   for (const owner of owners) {
-    const result = await sendViaOutbox("approval-request", owner.email, msg.subject, msg.text)
-    if (!result.sent) {
-      console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
+    try {
+      const result = await sendViaOutbox("approval-request", owner.email, msg.subject, msg.text)
+      if (!result.sent) {
+        console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
+      }
+    } catch {
+      // Signup already committed; mail failure must not misreport it.
+      console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request" }))
     }
   }
 }
@@ -467,11 +478,17 @@ async function applyDecision(
   const msg = action === "approve"
     ? emailMessages.acceptance(sanitizeDisplayName(user.name))
     : emailMessages.rejection(sanitizeDisplayName(user.name))
-  const result = await sendViaOutbox(
-    action === "approve" ? "acceptance" : "rejection", user.email, msg.subject, msg.text)
-  // Decision stands even if mail fails, but the caller/UI must not claim
-  // the user was emailed when they were not (M5).
-  return { status, emailSent: result.sent }
+  let emailSent = false
+  try {
+    const result = await sendViaOutbox(
+      action === "approve" ? "acceptance" : "rejection", user.email, msg.subject, msg.text)
+    emailSent = result.sent
+  } catch {
+    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: action }))
+  }
+  // Decision stands even if mail/outbox fails, but the caller/UI must
+  // not claim the user was emailed when they were not (M5, #78 P2-5).
+  return { status, emailSent }
 }
 
 export async function listPendingUsers() {
@@ -486,7 +503,7 @@ export async function decidePendingUser(
 ) {
   if (!validId(userId)) throw new Error("This request was already decided.")
   await verifyAuthSchema()
-  await verifyStepUp(actor, stepUpPassword)
+  await verifyStepUp(actor, stepUpPassword, `decide:${action}:${userId}`)
   return applyDecision(actor, userId, action)
 }
 
@@ -525,15 +542,44 @@ export async function listOwners() {
  * countersignOwnerChange (other owner) -> executeOwnerDemotion.
  * Any owner may rejectOwnerChange (cancel/veto) during cooling-off.
  */
-async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown) {
+/**
+ * Step-up re-authentication, bound to this call's action context
+ * (#78 P2-3): the password is presented fresh for exactly one
+ * action/target/request and verified against the DB row; attempts
+ * are capped per actor (STEP_UP_MAX_ATTEMPTS per window, identical
+ * for both owners) regardless of source IP, failures are logged
+ * with actor+context, and hitting the cap notifies every owner via
+ * the durable outbox. >72-byte input is refused (bcrypt truncation).
+ */
+async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, context: string) {
   if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
     throw new AuthError("You are not authorized for this action", 403)
-  if (typeof stepUpPassword !== "string" || !stepUpPassword || stepUpPassword.length > 200)
+  if (!stepUpPasswordAcceptable(stepUpPassword))
     throw new AuthError("Step-up authentication required", 403)
+  const attempts = await dbRateLimitCount(
+    `stepup:${actor.id}`, STEP_UP_WINDOW_SECONDS)
+  if (attempts > STEP_UP_MAX_ATTEMPTS) {
+    console.error(JSON.stringify({
+      event: "workbench-stepup-failed", actorId: actor.id, context, reason: "rate-limited",
+    }))
+    if (attempts === STEP_UP_MAX_ATTEMPTS + 1) {
+      // Once per window: alert every owner (outbox-backed, non-secret).
+      await notifyOwnersAndTarget(null,
+        "Workbench step-up attempts blocked",
+        `Step-up authentication for an owner account was blocked after repeated attempts (${context}). ` +
+        "If this was not you, sign in and review owner governance immediately.").catch(() => undefined)
+    }
+    throw new AuthError("Step-up authentication required", 403)
+  }
   const sql = database()
   const rows = (await sql`SELECT password_hash FROM workbench_users WHERE id = ${actor.id} AND role = 'OWNER' AND status = 'Active' AND must_change_password = FALSE LIMIT 1`) as Array<{ password_hash: string }>
   const ok = await bcrypt.compare(stepUpPassword, rows[0]?.password_hash ?? DUMMY_PASSWORD_HASH)
-  if (!rows[0] || !ok) throw new AuthError("Step-up authentication required", 403)
+  if (!rows[0] || !ok) {
+    console.error(JSON.stringify({
+      event: "workbench-stepup-failed", actorId: actor.id, context, reason: "mismatch",
+    }))
+    throw new AuthError("Step-up authentication required", 403)
+  }
 }
 
 /**
@@ -574,15 +620,55 @@ function validId(v: unknown): v is string {
  *  failure is reported, never faked, and never rolls back a
  *  committed transition (M5). No token/secret in these messages. */
 async function notifyOwnersAndTarget(targetEmail: string | null, subject: string, text: string) {
+  // Post-commit notification (#78 P2-5): a mail/outbox failure is
+  // reported in the counts and logged, never thrown -- the caller
+  // must not misreport a committed transition as failed. Unsent
+  // mail stays in the durable outbox for retryNotificationOutbox().
+  try {
+    const sql = database()
+    const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
+    const recipients = [...new Set([...owners.map((o) => o.email), ...(targetEmail ? [targetEmail] : [])])]
+    let sent = 0
+    for (const to of recipients) {
+      try {
+        const result = await sendViaOutbox("owner-change", to, subject, text)
+        if (result.sent) sent += 1
+      } catch {
+        console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "owner-change" }))
+      }
+    }
+    return { recipients: recipients.length, sent }
+  } catch {
+    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "owner-change" }))
+    return { recipients: 0, sent: 0 }
+  }
+}
+
+/**
+ * Outbox retry worker (#78 P2-5): claim stale pending/failed
+ * non-secret mail (leased, attempt-capped, SKIP LOCKED), resend,
+ * finalize. Invoked opportunistically from the owner governance
+ * read; an operator/cron may also call it. Scheduling a dedicated
+ * cron in production remains an owner/Buchiki manual step.
+ */
+export async function retryNotificationOutbox(limit = 20) {
+  await verifyAuthSchema()
   const sql = database()
-  const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
-  const recipients = [...new Set([...owners.map((o) => o.email), ...(targetEmail ? [targetEmail] : [])])]
+  const claimed = (await sql.query(NOTIFICATION_OUTBOX_CLAIM_SQL,
+    [Math.max(1, Math.min(limit, 50))])) as Array<{
+      id: string; kind: string; recipient: string; subject: string; body: string
+    }>
   let sent = 0
-  for (const to of recipients) {
-    const result = await sendViaOutbox("owner-change", to, subject, text)
+  for (const row of claimed) {
+    const kind = (["approval-request", "acceptance", "rejection", "owner-change"]
+      .includes(row.kind) ? row.kind : "owner-change") as
+      Extract<EmailKind, "approval-request" | "acceptance" | "rejection" | "owner-change">
+    const result = await sendEmail(kind, row.recipient, row.subject, row.body)
+    await sql.query(NOTIFICATION_OUTBOX_FINALIZE_SQL,
+      [row.id, result.sent ? "sent" : "failed", result.reason ?? null])
     if (result.sent) sent += 1
   }
-  return { recipients: recipients.length, sent }
+  return { claimed: claimed.length, sent }
 }
 
 async function initiateOwnerChange(
@@ -590,7 +676,7 @@ async function initiateOwnerChange(
 ) {
   if (!validId(userId)) throw new Error("This owner change cannot be initiated.")
   await verifyAuthSchema()
-  await verifyStepUp(actor, stepUpPassword)
+  await verifyStepUp(actor, stepUpPassword, `${kind}-initiate:${userId}`)
   const sql = database()
   const requestId = randomUUID()
   const rows = await runOwnerGovernance<OwnerChangeInitiateRow>(sql, OWNER_CHANGE_INITIATE_SQL,
@@ -628,36 +714,37 @@ export async function initiateOwnerDemotion(actor: AuthUser, userId: string, ste
 export async function countersignOwnerChange(actor: AuthUser, requestId: string, stepUpPassword?: unknown) {
   if (!validId(requestId)) throw new Error("This owner change cannot be countersigned.")
   await verifyAuthSchema()
-  await verifyStepUp(actor, stepUpPassword)
+  await verifyStepUp(actor, stepUpPassword, `demote-countersign:${requestId}`)
   const sql = database()
-  const rows = await runOwnerGovernance<{ actor_is_owner: boolean; countersigned: boolean; target_id: string | null }>(
+  const rows = await runOwnerGovernance<{ actor_is_owner: boolean; countersigned: boolean; target_id: string | null; target_name: string | null; target_email: string | null }>(
     sql, OWNER_CHANGE_COUNTERSIGN_SQL, [requestId, randomUUID(), actor.id, randomUUID()])
   const row = rows[0]
   if (!row?.countersigned) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This owner change cannot be countersigned.")
   }
-  const mail = await notifyOwnersAndTarget(null,
+  const mail = await notifyOwnersAndTarget(row.target_email,
     "Workbench owner demotion countersigned",
-    "The other owner countersigned a pending owner demotion. It can only execute after the 24-hour cooling-off period, and any owner may still reject it before execution.")
+    `The other owner countersigned a pending owner demotion of ${sanitizeDisplayName(row.target_name ?? "")} (request ${requestId}). ` +
+    "It can only execute after the 24-hour cooling-off period, and any owner may still reject it before execution.")
   return { requestId, status: "countersigned" as const, emailRecipients: mail.recipients, emailsSent: mail.sent }
 }
 
 export async function rejectOwnerChange(actor: AuthUser, requestId: string, stepUpPassword?: unknown) {
   if (!validId(requestId)) throw new Error("This owner change cannot be rejected.")
   await verifyAuthSchema()
-  await verifyStepUp(actor, stepUpPassword)
+  await verifyStepUp(actor, stepUpPassword, `request-reject:${requestId}`)
   const sql = database()
-  const rows = await runOwnerGovernance<{ actor_is_owner: boolean; rejected: boolean; target_id: string | null; kind: string | null }>(
+  const rows = await runOwnerGovernance<{ actor_is_owner: boolean; rejected: boolean; target_id: string | null; kind: string | null; target_name: string | null; target_email: string | null }>(
     sql, OWNER_CHANGE_REJECT_SQL, [requestId, randomUUID(), actor.id, randomUUID()])
   const row = rows[0]
   if (!row?.rejected) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
     throw new Error("This owner change cannot be rejected.")
   }
-  const mail = await notifyOwnersAndTarget(null,
+  const mail = await notifyOwnersAndTarget(row.target_email,
     "Workbench owner change rejected",
-    "A pending owner change was rejected and will not take effect.")
+    `A pending owner ${row.kind === "demote" ? "demotion" : "promotion"} of ${sanitizeDisplayName(row.target_name ?? "")} (request ${requestId}) was rejected and will not take effect.`)
   return { requestId, status: "rejected" as const, emailRecipients: mail.recipients, emailsSent: mail.sent }
 }
 
@@ -667,7 +754,7 @@ export async function executeOwnerPromotion(
   if (!validId(userId) || !validId(requestId))
     throw new Error("This account cannot be promoted to owner.")
   await verifyAuthSchema()
-  await verifyStepUp(actor, stepUpPassword)
+  await verifyStepUp(actor, stepUpPassword, `promote-execute:${requestId}:${userId}`)
   const sql = database()
   const rows = await runOwnerGovernance<OwnerPromotionRow>(sql, OWNER_PROMOTION_SQL,
     [actor.id, userId, requestId, randomUUID(), randomUUID()])
@@ -679,7 +766,8 @@ export async function executeOwnerPromotion(
   const mail = await notifyOwnersAndTarget(row.target_email,
     "Workbench owner promotion executed",
     `Hi ${sanitizeDisplayName(row.target_name ?? "")}, your Workbench account now has owner access, equal to the other owner. ` +
-      `All previous sessions were revoked; sign in again with your own password and the emailed one-time code. ` +
+      `All previous sessions were revoked. Sign in with your previous password and the emailed one-time code; ` +
+    `you must set a new password before any owner access is granted. ` +
       `If you did not expect this, tell the other owner immediately.`)
   return {
     status: "Active" as const, role: "OWNER" as const, promoted: true,
@@ -694,7 +782,7 @@ export async function executeOwnerDemotion(
   if (!validId(userId) || !validId(requestId))
     throw new Error("This account cannot be demoted from owner.")
   await verifyAuthSchema()
-  await verifyStepUp(actor, stepUpPassword)
+  await verifyStepUp(actor, stepUpPassword, `demote-execute:${requestId}:${userId}`)
   const sql = database()
   const rows = await runOwnerGovernance<OwnerPromotionRow & { demoted: boolean }>(sql, OWNER_DEMOTION_SQL,
     [actor.id, userId, requestId, randomUUID(), randomUUID()])
@@ -720,6 +808,9 @@ export async function listOwnerGovernance(
   if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
     throw new AuthError("You are not authorized for this action", 403)
   await verifyAuthSchema()
+  // Opportunistic outbox retry (bounded, failure never blocks read).
+  await retryNotificationOutbox(5).catch(() =>
+    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "outbox-retry" })))
   const sql = database()
   const requests = (await sql`SELECT id, kind, initiator_id, target_id, countersigner_id, status, not_before, expires_at, created_at FROM workbench_owner_change_requests WHERE status IN ('pending', 'countersigned') ORDER BY created_at ASC`) as unknown[]
   // Keyset pagination: fetch one extra row so truncation is never
