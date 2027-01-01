@@ -2,23 +2,17 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   canLogin, clientIp, generateOtp, hashOtp, originAllowed, otpMatches, otpRejection,
-  passwordResetRejection, rateLimited, sanitizeDisplayName, signApprovalToken, validateNewPassword, validateSignup, PASSWORD_MIN_LENGTH,
-  verifyApprovalToken, SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS, otpPurposeEligible, isOtpPurpose,
+  passwordResetRejection, rateLimited, sanitizeDisplayName, validateNewPassword, validateSignup, PASSWORD_MIN_LENGTH,
+  SIGNUP_GENERIC_MESSAGE, OTP_MAX_ATTEMPTS, otpPurposeEligible, isOtpPurpose,
 } from "../lib/auth-flow.ts"
 
 const secret = "test-secret-not-a-real-credential"
 
-test("approval token verifies, tampering and expiry fail", () => {
-  const exp = Date.now() + 60_000
-  const token = signApprovalToken({ userId: "USR-1", action: "approve", nonce: "n1", exp }, secret)
-  assert.equal(verifyApprovalToken(token, secret)?.action, "approve")
-  assert.equal(verifyApprovalToken(token, "wrong-secret"), null)
-  const [body, sig] = token.split(".")
-  const forged = Buffer.from(JSON.stringify({ userId: "USR-1", action: "reject", nonce: "n1", exp })).toString("base64url")
-  assert.equal(verifyApprovalToken(`${forged}.${sig}`, secret), null)
-  assert.equal(verifyApprovalToken(token, secret, exp + 1), null)
-  assert.equal(verifyApprovalToken("garbage", secret), null)
-  assert.ok(body.length > 0)
+test("bearer approval-token helpers are retired from auth-flow", async () => {
+  const mod = await import("../lib/auth-flow.ts") as Record<string, unknown>
+  assert.equal(mod.signApprovalToken, undefined)
+  assert.equal(mod.verifyApprovalToken, undefined)
+  assert.equal(mod.APPROVAL_TOKEN_PAIR_MINT_SQL, undefined)
 })
 
 test("only Active accounts can log in", () => {

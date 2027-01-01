@@ -33,7 +33,7 @@ function ApproveForm() {
       <section className="loginPanel">
         <span className="workbenchEyebrow">OWNER DECISION</span>
         <h1>Confirm account decision</h1>
-        <p className="loginIntro">This link works once. Confirm to apply the decision encoded in it.</p>
+        <p className="loginIntro">Approval links are retired. Sign in as an owner and decide in the pending-approvals queue with your step-up password.</p>
         {error && <div className="loginError" role="alert">{error}</div>}
         {message ? <p className="loginIntro" role="status">{message}</p> : (
           <button className="primaryButton loginButton" disabled={busy || !token} onClick={decide}>

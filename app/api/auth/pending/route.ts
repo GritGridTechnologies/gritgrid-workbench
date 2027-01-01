@@ -13,24 +13,30 @@ import { clientIp, originAllowed } from "@/lib/auth-flow"
 /**
  * Owner queue. Every method is behind requireRole(["OWNER"]) — the
  * session role is read fresh from the DB, so a second owner has
- * exactly the first owner's authority here, and MANAGER/EMPLOYEE/
+ * exactly the first owner's authority here (either owner executes
+ * a cooled-off request; approve/reject also need step-up), and MANAGER/EMPLOYEE/
  * Pending accounts are denied. This route is the ONLY promotion path:
  * there is no email-token, temporary-password or self-service claim
  * to OWNER, and any role/status fields in the request body are
  * ignored (the target role is hard-coded server-side).
  */
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const session = await requireRole(["OWNER"])
+    const params = new URL(request.url).searchParams
+    const cursorAt = params.get("auditCursorAt")
+    const cursorId = params.get("auditCursorId")
+    const cursor = cursorAt && cursorId && cursorAt.length <= 64 && cursorId.length <= 200
+      ? { createdAt: cursorAt, id: cursorId } : null
     const [pending, promotable, owners, governance] = await Promise.all([
       listPendingUsers(),
       listPromotableUsers(),
       listOwners(),
-      listOwnerGovernance(session.user),
+      listOwnerGovernance(session.user, cursor),
     ])
     // actorId is the signed-in owner's own id (already known to
-    // them), returned only so the page can hide initiator-only /
-    // other-owner controls; server checks remain authoritative.
+    // them), returned only so the page can hide other-owner
+    // countersign controls; server checks remain authoritative.
     return NextResponse.json(
       { pending, promotable, owners, governance, actorId: session.user.id },
       { headers: noStoreHeaders })
@@ -74,7 +80,7 @@ export async function POST(request: Request) {
       : action === "execute-demotion" ? await executeOwnerDemotion(session.user, userId, requestId, stepUpPassword)
       : action === "countersign-owner-change" ? await countersignOwnerChange(session.user, requestId, stepUpPassword)
       : action === "reject-owner-change" ? await rejectOwnerChange(session.user, requestId, stepUpPassword)
-      : await decidePendingUser(userId, action)
+      : await decidePendingUser(session.user, userId, action, stepUpPassword)
     return NextResponse.json(result, { headers: noStoreHeaders })
   } catch (error) {
     if (error instanceof AuthError)

@@ -2,6 +2,7 @@ import { neon } from "@neondatabase/serverless"
 import bcrypt from "bcryptjs"
 import { randomUUID } from "node:crypto"
 import { requireMigratedSchema } from "./migration-lib.mjs"
+import { BOOTSTRAP_OWNER_INSERT_SQL, OWNER_GOVERNANCE_LOCK_SQL } from "./owner-provisioning.mjs"
 
 /**
  * Create one OWNER account from env-supplied credentials.
@@ -29,11 +30,14 @@ await requireMigratedSchema(sql, "create-owner")
 
 const passwordHash = await bcrypt.hash(password, 12)
 const id = `USR-${randomUUID()}`
-const inserted = await sql`INSERT INTO workbench_users (id, name, email, password_hash, role)
-  VALUES (${id}, ${name}, ${email}, ${passwordHash}, 'OWNER')
-  ON CONFLICT (LOWER(email)) DO NOTHING RETURNING id`
+// Cap-2 under the governance lock: bootstrap cannot mint a third
+// Active OWNER, even racing a promotion or another seed run.
+const [, inserted] = await sql.transaction([
+  sql.query(OWNER_GOVERNANCE_LOCK_SQL, []),
+  sql.query(BOOTSTRAP_OWNER_INSERT_SQL, [id, name, email, passwordHash, false]),
+])
 if (inserted.length === 0) {
-  console.log("Account already exists — skipped, untouched. Use the separate recovery/rotation procedure if its credential must change.")
+  console.log("Not created — account already exists (skipped, untouched) or the cap of 2 Active OWNERs is already reached. Use the separate recovery/rotation procedure if an existing credential must change.")
 } else {
   console.log(`Created OWNER account ${email} with id ${id}`)
 }

@@ -1,6 +1,6 @@
 {
-  "version": 4,
-  "migration": "0004_owner_promotion_audit",
+  "version": 5,
+  "migration": "0005_decision_audit_outbox",
   "migrations": [
     {
       "version": 1,
@@ -17,6 +17,10 @@
     {
       "version": 4,
       "name": "0004_owner_promotion_audit"
+    },
+    {
+      "version": 5,
+      "name": "0005_decision_audit_outbox"
     }
   ],
   "requiredTables": [
@@ -28,7 +32,8 @@
     "workbench_login_otps",
     "workbench_rate_limits",
     "workbench_owner_change_requests",
-    "workbench_owner_audit"
+    "workbench_owner_audit",
+    "workbench_notification_outbox"
   ],
   "requiredColumns": {
     "workbench_users": [
@@ -81,6 +86,14 @@
       "actor_id",
       "target_id",
       "action",
+      "created_at"
+    ],
+    "workbench_notification_outbox": [
+      "id",
+      "kind",
+      "recipient",
+      "status",
+      "attempts",
       "created_at"
     ]
   }

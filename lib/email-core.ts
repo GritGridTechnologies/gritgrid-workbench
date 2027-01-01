@@ -1,13 +1,16 @@
 /**
  * Email via Resend HTTP API, server-side only (Vercel app), configured by env:
  *   RESEND_API_KEY, WORKBENCH_EMAIL_FROM (sender on the verified gritgrid.in
- *   domain in Resend), WORKBENCH_OWNER_EMAIL, WORKBENCH_BASE_URL.
+ *   domain in Resend), WORKBENCH_BASE_URL. Approval notification
+ *   recipients are the Active OWNER rows in the DB (both owners,
+ *   equal authority); there is no singular env owner mailbox.
  * Credentials never live in GitHub/Render/code. If unconfigured we fail
  * closed: structured log, sent:false, never fake-send.
  *
  * Failure semantics (M5): one bounded retry on provider 5xx/network error.
- * Secret-bearing mail (OTP, approval links) is deliberately NOT queued in a
- * DB outbox (that would store live secrets at rest); failures are surfaced to
+ * Secret-bearing mail (OTP, reset links) is deliberately NOT queued in a
+ * DB outbox (that would store live secrets at rest); non-secret mail goes
+ * through the durable outbox in lib/auth-server.ts. Failures are surfaced to
  * the caller and logged as structured events with kind/reason only — never
  * the API key, OTP, token, recipient, or body.
  */
@@ -71,10 +74,6 @@ export async function sendEmail(
   }
   logEmailFailure(kind, lastReason)
   return { sent: false, reason: lastReason }
-}
-
-export function ownerEmail(): string | null {
-  return process.env.WORKBENCH_OWNER_EMAIL?.trim().toLowerCase() || null
 }
 
 /**

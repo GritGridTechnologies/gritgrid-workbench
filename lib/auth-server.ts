@@ -7,8 +7,8 @@ import { cookies } from "next/headers"
 import type { Role } from "./types"
 import type { AuthSession, AuthUser } from "./auth-types"
 import {
-  canLogin, generateOtp, hashOtp, otpMatches, sanitizeDisplayName, signApprovalToken,
-  verifyApprovalToken, OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
+  canLogin, generateOtp, hashOtp, otpMatches, sanitizeDisplayName,
+  OTP_MAX_ATTEMPTS, OTP_MAX_RESENDS, OTP_TTL_MS,
   OTP_RESEND_COOLDOWN_MS, PASSWORD_RESET_TTL_MS, passwordResetRejection,
   validateNewPassword, forgotPasswordEligible, type AccountStatus,
   type PasswordResetPurpose, OWNER_PROMOTION_SQL, ownerPromotionOutcome,
@@ -18,9 +18,10 @@ import {
   type OwnerChangeInitiateRow,
   type OwnerPromotionRow, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
-  FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_PAIR_MINT_SQL, DECISION_APPLY_SQL,
+  FORCED_RESET_MINT_SQL, DECISION_APPLY_SQL,
+  NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
 } from "./auth-flow"
-import { baseUrl, emailConfigured, emailMessages, ownerEmail, sendEmail } from "./email"
+import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
   EXPECTED_AUTH_SCHEMA_VERSION, REQUIRED_AUTH_COLUMNS, REQUIRED_AUTH_TABLES,
   evaluateAuthSchema, missingAuthObjects,
@@ -388,77 +389,86 @@ export async function resendSignupOtp(challenge: string) {
   return { otpRequired: true as const }
 }
 
+/**
+ * Durable outbox send for NON-SECRET mail only (owner-change,
+ * approval-request, acceptance, rejection): the outbox row is
+ * written before the attempt and marked sent/failed after, so a
+ * provider failure or crash leaves a retryable record. OTP/reset
+ * secret mail never goes through here. Mail failure is reported,
+ * never faked, and never rolls back a committed transition.
+ */
+async function sendViaOutbox(
+  kind: Extract<EmailKind, "approval-request" | "acceptance" | "rejection" | "owner-change">,
+  to: string, subject: string, text: string,
+) {
+  const sql = database()
+  const id = randomUUID()
+  await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL, [id, kind, to, subject, text])
+  const result = await sendEmail(kind, to, subject, text)
+  await sql.query(NOTIFICATION_OUTBOX_MARK_SQL,
+    [id, result.sent ? "sent" : "failed", result.reason ?? null])
+  return result
+}
+
+/**
+ * Notify EVERY Active OWNER row of a pending signup (equal-owner
+ * parity: recipients come from the DB, never a singular env
+ * mailbox) with a queue link only -- bearer approval tokens are
+ * retired, so the mail carries no decision authority. Either owner
+ * decides in the authenticated queue with step-up password.
+ */
 async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {
-  const owner = ownerEmail()
-  const secret = authSecret()
-  if (!owner) {
-    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "owner-email-missing" }))
+  const sql = database()
+  const owners = (await sql`SELECT email FROM workbench_users
+    WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
+  if (owners.length === 0) {
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "no-active-owner" }))
     return
   }
-  let links = "Open the Workbench pending-approvals queue to decide."
-  let origin: string | null = null
-  try {
-    origin = baseUrl()
-  } catch {
-    // Fail closed: no approval token is minted for a link that
-    // cannot be built on the validated origin.
-    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "base-url-invalid" }))
-  }
-  if (secret && origin) {
-    const sql = database()
-    const exp = Date.now() + 7 * 24 * 60 * 60 * 1000
-    // Q1d: approve/reject pair mints in one statement, both rows or
-    // neither; no partial pair and no best-effort burn loop. If the
-    // account was decided/promoted first, fall back to queue text.
-    const approveNonce = randomUUID()
-    const rejectNonce = randomUUID()
-    const minted = (await sql.query(APPROVAL_TOKEN_PAIR_MINT_SQL,
-      [approveNonce, rejectNonce, user.id, new Date(exp)])) as unknown[]
-    if (minted.length === 2) {
-      const approve = signApprovalToken(
-        { userId: user.id, action: "approve", nonce: approveNonce, exp }, secret)
-      const reject = signApprovalToken(
-        { userId: user.id, action: "reject", nonce: rejectNonce, exp }, secret)
-      links = `Approve: ${origin}/approve?token=${approve}\n` +
-        `Reject: ${origin}/approve?token=${reject}\n` +
-        "Links expire in 7 days and work once."
-    }
-  } else {
-    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "auth-secret-missing-or-weak" }))
-  }
+  const origin = tryBaseUrl()
+  const links = origin
+    ? `Sign in and decide in the pending-approvals queue: ${origin}/pending\n` +
+      "Either owner may approve or reject with their step-up password."
+    : "Open the Workbench pending-approvals queue to decide. " +
+      "Either owner may approve or reject with their step-up password."
   const msg = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links)
-  const result = await sendEmail("approval-request", owner, msg.subject, msg.text)
-  if (!result.sent) {
-    console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
+  for (const owner of owners) {
+    const result = await sendViaOutbox("approval-request", owner.email, msg.subject, msg.text)
+    if (!result.sent) {
+      console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
+    }
   }
 }
 
-/** Decide via signed single-use email link. */
-export async function decideByToken(token: string) {
-  const secret = authSecret()
-  if (!secret) throw new Error("Approval links are not configured.")
-  const payload = verifyApprovalToken(token, secret)
-  if (!payload) throw new Error("This approval link is invalid or expired.")
-  await verifyAuthSchema()
-  const sql = database()
-  const claimed = (await sql`UPDATE workbench_approval_tokens SET used_at = NOW() WHERE nonce = ${payload.nonce} AND user_id = ${payload.userId} AND action = ${payload.action} AND used_at IS NULL AND expires_at > NOW() RETURNING nonce`) as unknown[]
-  if (claimed.length === 0) throw new Error("This approval link was already used or expired.")
-  return applyDecision(payload.userId, payload.action)
+/**
+ * Bearer approval links are RETIRED (#77): a presented legacy token
+ * decides nothing and consumes nothing. Decisions happen only in
+ * the authenticated owner queue with step-up password, identically
+ * for both owners.
+ */
+export async function decideByToken(_token: string): Promise<never> {
+  throw new Error(
+    "Approval links are retired. Sign in as an owner and decide in the pending-approvals queue.")
 }
 
-async function applyDecision(userId: string, action: "approve" | "reject") {
+async function applyDecision(
+  actor: AuthUser, userId: string, action: "approve" | "reject",
+) {
   const sql = database()
   const status = action === "approve" ? "Active" : "Rejected"
-  // Q1e: decision + approval-token invalidation in one statement
-  // gated on the Pending transition; a stale decision (promotion
-  // first) invalidates no fresh artefacts.
-  const rows = (await sql.query(DECISION_APPLY_SQL, [userId, status])) as Array<{ email: string; name: string }>
+  // Decision + legacy approval-token invalidation + actor-named
+  // append-only audit in one statement gated on the Pending
+  // transition and the actor being an Active OWNER; a denied
+  // decision by an owner is audited in the same statement.
+  const rows = (await sql.query(DECISION_APPLY_SQL,
+    [userId, status, actor.id, randomUUID()])) as Array<{ email: string; name: string }>
   if (rows.length === 0) throw new Error("This request was already decided.")
   const user = rows[0]
   const msg = action === "approve"
     ? emailMessages.acceptance(sanitizeDisplayName(user.name))
     : emailMessages.rejection(sanitizeDisplayName(user.name))
-  const result = await sendEmail(action === "approve" ? "acceptance" : "rejection", user.email, msg.subject, msg.text)
+  const result = await sendViaOutbox(
+    action === "approve" ? "acceptance" : "rejection", user.email, msg.subject, msg.text)
   // Decision stands even if mail fails, but the caller/UI must not claim
   // the user was emailed when they were not (M5).
   return { status, emailSent: result.sent }
@@ -470,9 +480,14 @@ export async function listPendingUsers() {
   return (await sql`SELECT id, name, email, created_at FROM workbench_users WHERE status = 'Pending' ORDER BY created_at ASC LIMIT 100`) as Array<{ id: string; name: string; email: string; created_at: string }>
 }
 
-export async function decidePendingUser(userId: string, action: "approve" | "reject") {
+export async function decidePendingUser(
+  actor: AuthUser, userId: string, action: "approve" | "reject",
+  stepUpPassword?: unknown,
+) {
+  if (!validId(userId)) throw new Error("This request was already decided.")
   await verifyAuthSchema()
-  return applyDecision(userId, action)
+  await verifyStepUp(actor, stepUpPassword)
+  return applyDecision(actor, userId, action)
 }
 
 /** Active non-owner accounts an owner may promote, plus current owners
@@ -560,11 +575,11 @@ function validId(v: unknown): v is string {
  *  committed transition (M5). No token/secret in these messages. */
 async function notifyOwnersAndTarget(targetEmail: string | null, subject: string, text: string) {
   const sql = database()
-  const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC LIMIT 10`) as Array<{ email: string }>
+  const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
   const recipients = [...new Set([...owners.map((o) => o.email), ...(targetEmail ? [targetEmail] : [])])]
   let sent = 0
   for (const to of recipients) {
-    const result = await sendEmail("owner-change", to, subject, text)
+    const result = await sendViaOutbox("owner-change", to, subject, text)
     if (result.sent) sent += 1
   }
   return { recipients: recipients.length, sent }
@@ -579,7 +594,7 @@ async function initiateOwnerChange(
   const sql = database()
   const requestId = randomUUID()
   const rows = await runOwnerGovernance<OwnerChangeInitiateRow>(sql, OWNER_CHANGE_INITIATE_SQL,
-    [requestId, randomUUID(), actor.id, userId, kind])
+    [requestId, randomUUID(), actor.id, userId, kind, randomUUID()])
   const row = rows[0]
   if (!row || !row.initiated) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -616,7 +631,7 @@ export async function countersignOwnerChange(actor: AuthUser, requestId: string,
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
   const rows = await runOwnerGovernance<{ actor_is_owner: boolean; countersigned: boolean; target_id: string | null }>(
-    sql, OWNER_CHANGE_COUNTERSIGN_SQL, [requestId, randomUUID(), actor.id])
+    sql, OWNER_CHANGE_COUNTERSIGN_SQL, [requestId, randomUUID(), actor.id, randomUUID()])
   const row = rows[0]
   if (!row?.countersigned) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -634,7 +649,7 @@ export async function rejectOwnerChange(actor: AuthUser, requestId: string, step
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
   const rows = await runOwnerGovernance<{ actor_is_owner: boolean; rejected: boolean; target_id: string | null; kind: string | null }>(
-    sql, OWNER_CHANGE_REJECT_SQL, [requestId, randomUUID(), actor.id])
+    sql, OWNER_CHANGE_REJECT_SQL, [requestId, randomUUID(), actor.id, randomUUID()])
   const row = rows[0]
   if (!row?.rejected) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -655,7 +670,7 @@ export async function executeOwnerPromotion(
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
   const rows = await runOwnerGovernance<OwnerPromotionRow>(sql, OWNER_PROMOTION_SQL,
-    [actor.id, userId, requestId, randomUUID()])
+    [actor.id, userId, requestId, randomUUID(), randomUUID()])
   const row = rows[0]
   if (!row?.promoted) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -682,7 +697,7 @@ export async function executeOwnerDemotion(
   await verifyStepUp(actor, stepUpPassword)
   const sql = database()
   const rows = await runOwnerGovernance<OwnerPromotionRow & { demoted: boolean }>(sql, OWNER_DEMOTION_SQL,
-    [actor.id, userId, requestId, randomUUID()])
+    [actor.id, userId, requestId, randomUUID(), randomUUID()])
   const row = rows[0]
   if (!row?.demoted) {
     if (row && !row.actor_is_owner) throw new AuthError("You are not authorized for this action", 403)
@@ -698,14 +713,25 @@ export async function executeOwnerDemotion(
 }
 
 /** Live owner-change requests + bounded audit, OWNER route only. */
-export async function listOwnerGovernance(actor: AuthUser) {
+export async function listOwnerGovernance(
+  actor: AuthUser,
+  cursor?: { createdAt: string; id: string } | null,
+) {
   if (!actor || actor.role !== "OWNER" || actor.status !== "Active")
     throw new AuthError("You are not authorized for this action", 403)
   await verifyAuthSchema()
   const sql = database()
-  const requests = (await sql`SELECT id, kind, initiator_id, target_id, countersigner_id, status, not_before, expires_at, created_at FROM workbench_owner_change_requests WHERE status IN ('pending', 'countersigned') ORDER BY created_at ASC LIMIT 20`) as unknown[]
-  const audit = (await sql.query(OWNER_AUDIT_QUERY_SQL, [actor.id, 50])) as unknown[]
-  return { requests, audit }
+  const requests = (await sql`SELECT id, kind, initiator_id, target_id, countersigner_id, status, not_before, expires_at, created_at FROM workbench_owner_change_requests WHERE status IN ('pending', 'countersigned') ORDER BY created_at ASC`) as unknown[]
+  // Keyset pagination: fetch one extra row so truncation is never
+  // silent -- nextCursor is non-null exactly when more audit exists.
+  const page = (await sql.query(OWNER_AUDIT_QUERY_SQL,
+    [actor.id, 51, cursor?.createdAt ?? null, cursor?.id ?? null])) as Array<{ id: string; created_at: string }>
+  const audit = page.slice(0, 50)
+  const last = audit[audit.length - 1]
+  const nextCursor = page.length > 50 && last
+    ? { createdAt: new Date(last.created_at).toISOString(), id: last.id }
+    : null
+  return { requests, audit, nextCursor }
 }
 
 export async function getSession(): Promise<AuthSession | null> {

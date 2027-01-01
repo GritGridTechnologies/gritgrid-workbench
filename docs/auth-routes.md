@@ -10,7 +10,7 @@ GPT re-review, migration, seed, Resend domain + email e2e, owner retest).
 |---|---|---|---|---|
 | Login (password -> emailed OTP) | `/login`, `POST /api/auth/login`, `POST /api/auth/login/otp` | Yes | No (live main has password-only login, no signup/forgot links; `/signup` 404 verified 2026-12-22) | No |
 | Sign-up + email OTP verify | `/signup`, `POST /api/auth/signup`, `POST /api/auth/signup/verify`, `POST /api/auth/signup/resend` | Yes (chosen password hashed, Unverified -> OTP -> Pending/PENDING_APPROVAL, no session pre-approval; OTP purpose persisted migration 0003) | No | No |
-| Owner approval (email links + queue) | `/approve`, `/pending`, `POST /api/auth/approve`, `GET /api/auth/pending` | Yes | No | No |
+| Owner approval (queue only; bearer email links retired #77) | `/pending`, `GET/POST /api/auth/pending` (either Active owner + step-up password, actor-audited); legacy `/approve` + `POST /api/auth/approve` fail closed with guidance | Yes | No | No |
 | OTP resend | `POST /api/auth/login/otp/resend` | Yes | No | No |
 | Forced first-login password change | `/login` reset step, `POST /api/auth/change-password` with `purpose: FORCED_FIRST_LOGIN` | Yes (purpose persisted, migration 0002; only after temp password + OTP, re-checked at consumption) | No | No |
 | Forgot password request | `/forgot-password`, `POST /api/auth/forgot-password` | Yes (2026-12-22 owner-test fix; generic anti-enumeration response, rate-limited) | No | No |
@@ -20,7 +20,8 @@ GPT re-review, migration, seed, Resend domain + email e2e, owner retest).
 Account lifecycle (owner-confirmed 2026-12-22): sign-up with user-chosen
 password (hashed at creation) creates an Unverified account -> single-use
 expiring email OTP verification -> Pending (PENDING_APPROVAL), owner
-notified only then -> owner approves (email link or `/pending` queue) ->
+notified only then (every Active OWNER row emailed, no env mailbox) ->
+either owner approves in the `/pending` queue with step-up password ->
 Active -> login with the chosen password + emailed OTP (no temporary
 password/forced change for normal signups) -> seeded owners must change
 their temporary password at first login
@@ -58,12 +59,13 @@ storage; reset tokens travel in the URL fragment and are single-use,
 1. Production env in the hosting provider (values entered by the owner
    there, never in GitHub/chat): `DATABASE_URL`, `WORKBENCH_AUTH_SECRET`
    (>=32 random chars), `RESEND_API_KEY`, `WORKBENCH_EMAIL_FROM` (sender
-   on the Resend-verified `gritgrid.in` domain), `WORKBENCH_OWNER_EMAIL`,
+   on the Resend-verified `gritgrid.in` domain),
    `WORKBENCH_BASE_URL`, `GRITGRID_AI_API_URL=https://gritgrid-ai.onrender.com`,
    `GRITGRID_AI_API_TOKEN`, `GRITGRID_AI_APPROVER_TOKEN`. Without the
    Resend pair, OTP/reset email fails closed and nobody can sign in or
    reset a password.
-2. Apply auth migrations (`npm run db:migrate`, schema v3) to the
+2. Apply auth migrations (`npm run db:migrate`, schema v5 incl.
+   0004 governance + 0005 decision-audit/outbox) to the
    production Neon database.
 3. Provision the first owner account owner-side
    (`scripts/seed-owners.mjs` with `OWNER_SEED_EMAILS` in an

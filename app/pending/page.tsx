@@ -28,6 +28,7 @@ type Queue = {
   governance?: {
     requests: GovernanceRequest[]
     audit: GovernanceAuditEntry[]
+    nextCursor?: { createdAt: string; id: string } | null
   } | null
   actorId?: string | null
 }
@@ -122,13 +123,18 @@ export default function PendingPage() {
       return (
         "The server refused this owner change. Check your step-up password and " +
         "that you are the eligible owner for this step (execution is by the " +
-        "initiating owner only; countersigning must be by the owner who did not " +
+        "either owner with step-up; countersigning must be by the owner who did not " +
         "initiate), then refresh and try again."
       )
     return "The server could not complete this owner change. Refresh before retrying."
   }
 
   async function decidePending(user: Pending, action: "approve" | "reject") {
+    if (stepUpMissing) {
+      setError("Enter your step-up password first — approving or rejecting also requires it.")
+      stepUpRef.current?.focus()
+      return
+    }
     setBusyKey(`pending:${user.id}`)
     setError(null)
     setNotice(null)
@@ -136,7 +142,7 @@ export default function PendingPage() {
       const response = await fetch("/api/auth/pending", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: user.id, action }),
+        body: JSON.stringify({ userId: user.id, action, stepUpPassword }),
       })
       const payload = (await response.json().catch(() => null)) as DecidePayload | null
       if (!response.ok) {
@@ -161,6 +167,7 @@ export default function PendingPage() {
         "The decision may or may not have been recorded. Refresh before retrying.",
       )
     } finally {
+      setStepUpPassword("")
       setBusyKey(null)
     }
   }
@@ -225,7 +232,7 @@ export default function PendingPage() {
           Owner changes are two-phase: initiating a promotion or demotion does
           not change anyone&apos;s role. There is a 24-hour cooling-off period,
           a demotion must also be countersigned by the owner who did not
-          initiate it, and only the initiating owner can execute afterwards.
+          initiate it, and either owner can execute afterwards.
           Any owner may reject a live request before execution.
         </p>
         {error && <div className="loginError" role="alert">{error}</div>}
@@ -258,7 +265,8 @@ export default function PendingPage() {
               Re-enter your own owner password to authorise one owner-change
               step. It is sent only to the server verifier, never stored, and
               cleared after each attempt — enter it again for the next step.
-              Approving or rejecting a pending account does not need it.
+              Approving or rejecting a pending account also requires it;
+              either owner may decide, identically.
             </p>
           </div>
         )}
@@ -333,7 +341,7 @@ export default function PendingPage() {
             <button
               type="button"
               className="primaryButton loginButton"
-              disabled={busy}
+              disabled={busy || stepUpMissing}
               onClick={() => void decidePending(user, "approve")}
             >
               Approve
@@ -341,7 +349,7 @@ export default function PendingPage() {
             <button
               type="button"
               className="outlineButton"
-              disabled={busy}
+              disabled={busy || stepUpMissing}
               onClick={() => void decidePending(user, "reject")}
             >
               Reject
@@ -490,13 +498,13 @@ export default function PendingPage() {
                           confirmText:
                             executeAction === "execute-promotion"
                               ? `Execute promotion of ${targetLabel} to full ` +
-                                "OWNER now? Only the initiating owner can " +
+                                "OWNER now? Either owner can " +
                                 "execute. They will have the same authority " +
                                 "as you, and their existing sessions will " +
                                 "be revoked."
                               : `Execute demotion of ${targetLabel} from ` +
-                                "OWNER to MANAGER now? Only the initiating " +
-                                "owner can execute. Their existing sessions " +
+                                "OWNER to MANAGER now? Either owner can " +
+                                "execute. Their existing sessions " +
                                 "will be revoked.",
                         })
                       }
@@ -537,6 +545,13 @@ export default function PendingPage() {
             {governanceAvailable && audit.length > 0 && (
               <details>
                 <summary>Recent owner-change audit</summary>
+                {queue?.governance?.nextCursor && (
+                  <p className="loginIntro">
+                    Showing the most recent {audit.length} audit entries; older
+                    entries exist and are available via the audit cursor
+                    (auditCursorAt/auditCursorId on the queue API).
+                  </p>
+                )}
                 {audit.map((entry) => (
                   <p key={entry.id} className="loginIntro">
                     {formatDateTime(entry.created_at)} — {entry.action}:{" "}

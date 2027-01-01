@@ -15,26 +15,29 @@ const migration = read("db/migrations/0001_auth_schema.sql")
 const migration0002 = read("db/migrations/0002_password_reset_purpose.sql")
 const migration0003 = read("db/migrations/0003_signup_email_verification.sql")
 const migration0004 = read("db/migrations/0004_owner_promotion_audit.sql")
+const migration0005 = read("db/migrations/0005_decision_audit_outbox.sql")
 
 test("manifest is the single version source for app and scripts", () => {
   assert.equal(EXPECTED_AUTH_SCHEMA_VERSION, manifest.version)
-  assert.equal(manifest.version, 4)
-  assert.equal(manifest.migration, "0004_owner_promotion_audit")
+  assert.equal(manifest.version, 5)
+  assert.equal(manifest.migration, "0005_decision_audit_outbox")
   assert.deepEqual(manifest.migrations, [
     { version: 1, name: "0001_auth_schema" },
     { version: 2, name: "0002_password_reset_purpose" },
     { version: 3, name: "0003_signup_email_verification" },
     { version: 4, name: "0004_owner_promotion_audit" },
+    { version: 5, name: "0005_decision_audit_outbox" },
   ])
   // Each migration records exactly its manifest version.
   assert.match(migration, /VALUES \(1, '0001_auth_schema'\)/)
   assert.match(migration0002, /VALUES \(2, '0002_password_reset_purpose'\)/)
   assert.match(migration0003, /VALUES \(3, '0003_signup_email_verification'\)/)
   assert.match(migration0004, /VALUES \(4, '0004_owner_promotion_audit'\)/)
+  assert.match(migration0005, /VALUES \(5, '0005_decision_audit_outbox'\)/)
 })
 
 test("canonical migration defines every required table and column", () => {
-  const allMigrations = migration + migration0002 + migration0003 + migration0004
+  const allMigrations = migration + migration0002 + migration0003 + migration0004 + migration0005
   for (const table of manifest.requiredTables) {
     assert.match(allMigrations, new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(`), table)
   }
@@ -158,7 +161,7 @@ test("SQL splitter handles DO blocks, quotes and comments", () => {
   )
 })
 
-test("disposable Postgres: 0001+0002+0003+0004 apply, purpose constraint, outstanding-token invalidation, 0002 rollback", async () => {
+test("disposable Postgres: 0001+0002+0003+0004+0005 apply, purpose constraint, outstanding-token invalidation, 0002 rollback", async () => {
   const { PGlite } = await import("@electric-sql/pglite")
   const db = new PGlite()
   try {
@@ -186,8 +189,12 @@ test("disposable Postgres: 0001+0002+0003+0004 apply, purpose constraint, outsta
     await db.query("INSERT INTO workbench_users (id, name, email, password_hash, role, status) VALUES ('USR-2','U','u@example.test','x','EMPLOYEE','Unverified')")
     await assert.rejects(db.query("INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES ('O-BAD','USR-2','h','c','BOGUS', NOW() + interval '10 minutes')"))
     await db.exec(migration0004)
+    await db.exec(migration0005)
     const versions = await db.query("SELECT version FROM workbench_schema_migrations ORDER BY version")
-    assert.deepEqual(versions.rows.map((r: any) => r.version), [1, 2, 3, 4])
+    assert.deepEqual(versions.rows.map((r: any) => r.version), [1, 2, 3, 4, 5])
+    await db.exec(read("db/migrations/0005_decision_audit_outbox.rollback.sql"))
+    const after5 = await db.query("SELECT version FROM workbench_schema_migrations ORDER BY version")
+    assert.deepEqual(after5.rows.map((r: any) => r.version), [1, 2, 3, 4])
     await db.exec(read("db/migrations/0004_owner_promotion_audit.rollback.sql"))
     await db.exec(read("db/migrations/0003_signup_email_verification.rollback.sql"))
     const u2 = await db.query("SELECT status FROM workbench_users WHERE id = 'USR-2'")
