@@ -393,3 +393,33 @@ test("route: pre-forward config 503 on mutation is marked pre-forward, not outco
   assert.equal(response.headers.get("x-workbench-pre-forward"), "backend-config")
   assert.match((await response.json() as { detail: string }).detail, /GRITGRID_AI_API_TOKEN/)
 })
+
+test("route: persisted-then-408 mutation -> 504 outcome-unknown; read 408 passes through", async () => {
+  for (const upstreamBody of [
+    JSON.stringify({ detail: "timed out after commit, safe to retry" }),
+    JSON.stringify({ detail: "" }),
+    "<html>timeout</html>",
+    "",
+  ]) {
+    const { response } = await call("POST", "tasks/1/execute", "MANAGER", 408, {
+      upstreamBody,
+      upstreamHeaders: { "Content-Type": upstreamBody.startsWith("<") ? "text/html" : "application/json" },
+    })
+    assert.equal(response.status, 504, JSON.stringify(upstreamBody))
+    const body = await response.json() as { detail: string }
+    assert.match(body.detail, /outcome is unknown/)
+    assert.match(body.detail, /do not resubmit/)
+    assert.doesNotMatch(body.detail, /safe to retry/)
+    assert.equal(response.headers.get("x-workbench-pre-forward"), null)
+  }
+  const read = await call("GET", "tasks", "EMPLOYEE", 408, {
+    upstreamBody: JSON.stringify({ detail: "read timed out" }),
+  })
+  assert.equal(read.response.status, 408)
+  assert.match((await read.response.json() as { detail: string }).detail, /read timed out/)
+  // 425 Too Early = not processed: definitive, passes through.
+  const early = await call("POST", "tasks", "OWNER", 425, {
+    upstreamBody: JSON.stringify({ detail: "too early" }),
+  })
+  assert.equal(early.response.status, 425)
+})

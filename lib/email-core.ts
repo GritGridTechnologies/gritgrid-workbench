@@ -11,6 +11,8 @@
  * the caller and logged as structured events with kind/reason only — never
  * the API key, OTP, token, recipient, or body.
  */
+import { parseWorkbenchBaseUrl } from "./base-url.ts"
+
 export type EmailKind =
   | "approval-request"
   | "acceptance"
@@ -74,8 +76,22 @@ export function ownerEmail(): string | null {
   return process.env.WORKBENCH_OWNER_EMAIL?.trim().toLowerCase() || null
 }
 
+/**
+ * Validated public origin for emailed links, or null. Shared
+ * validator with middleware (lib/base-url.ts): no silent default,
+ * so a misconfigured WORKBENCH_BASE_URL can never mint reset or
+ * approval token links on a wrong host.
+ */
+export function tryBaseUrl(): string | null {
+  return parseWorkbenchBaseUrl(process.env.WORKBENCH_BASE_URL, process.env.NODE_ENV)
+}
+
 export function baseUrl(): string {
-  return (process.env.WORKBENCH_BASE_URL?.trim() || "https://workbench.gritgrid.in").replace(/\/$/, "")
+  const origin = tryBaseUrl()
+  if (!origin) {
+    throw new Error("WORKBENCH_BASE_URL is not configured or is invalid")
+  }
+  return origin
 }
 
 /** Message builders (pure; unit-tested with mocked fetch). */
@@ -87,9 +103,14 @@ export const emailMessages = {
     }
   },
   acceptance(name: string) {
+    // No token in this mail: if the base URL is misconfigured, omit
+    // the link rather than send a wrong-host one or fail a decision
+    // that has already been recorded.
+    const origin = tryBaseUrl()
+    const where = origin ? `Sign in at ${origin}/login` : "Sign in to the Workbench"
     return {
       subject: "Your GritGrid Workbench account is approved",
-      text: `Hi ${name}, the owner approved your account. Sign in at ${baseUrl()}/login with the email and password you registered; a one-time code will be emailed at each sign-in.`,
+      text: `Hi ${name}, the owner approved your account. ${where} with the email and password you registered; a one-time code will be emailed at each sign-in.`,
     }
   },
   rejection(name: string) {

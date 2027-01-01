@@ -684,3 +684,41 @@ test("proxy: upstream 204/205 preserved without throw", async () => {
     process.env = saved
   }
 })
+
+test("browser client: mutation upstream 408 outcome-unknown; pre-forward 408 and read 408 preserved", async () => {
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "timed out after commit, safe to retry" }),
+      { status: 408, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError
+        && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
+        && !/safe to retry/.test(error.message),
+    )
+    // Route's own pre-forward body-timeout 408 keeps its diagnostic.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "Request body timed out before forwarding" }),
+      { status: 408, headers: { "Content-Type": "application/json", "X-Workbench-Pre-Forward": "body-timeout" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.createTask({ title: "x" } as never),
+      (error: unknown) => error instanceof AiApiError && error.status === 408
+        && /before forwarding/.test(error.message),
+    )
+    // Read 408 detail passes through.
+    globalThis.fetch = (async () => new Response(
+      JSON.stringify({ detail: "read timed out" }),
+      { status: 408, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    await assert.rejects(
+      aiClient.getTasks(),
+      (error: unknown) => error instanceof AiApiError && error.status === 408
+        && /read timed out/.test(error.message),
+    )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

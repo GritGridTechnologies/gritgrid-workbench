@@ -27,7 +27,8 @@ the contract:
   Tokenless local development is allowed. Public `GET /health` is exempt
   and carries no credential; a health body reporting `status: degraded`
   or `database: not_configured` is shown as degraded, not healthy.
-- Any post-forward mutation 5xx (whatever its detail), ambiguous
+- Any post-forward mutation 5xx or upstream 408 (whatever its
+  detail), ambiguous
   timeout/network failure, or invalid/empty/null JSON 2xx is reported as
   outcome-unknown — check persisted state, do not resubmit blindly.
   Definitive 204/205 no-content responses succeed without a body.
@@ -108,6 +109,11 @@ this Vercel app only):
 - `WORKBENCH_AUTH_SECRET` (at least 32 random characters; signs approval
   links and keys the OTP HMAC — rotating it invalidates outstanding links/codes)
 - `WORKBENCH_BASE_URL` (e.g. `https://workbench.gritgrid.in`)
+  Required, no default: must be a bare origin (production: https,
+  dotted hostname, no userinfo/path/query/fragment). The same
+  validator guards middleware session verification and emailed
+  reset/approval token links; an invalid value fails closed and
+  no token link is minted or sent.
 
 Email failure semantics: one bounded retry on provider 5xx/network errors;
 failures are logged as structured events (kind/reason only — never API keys,

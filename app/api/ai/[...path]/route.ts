@@ -154,11 +154,16 @@ async function handle(
         headers: { ...noStore, "X-Request-Id": requestId },
       })
     }
-    if (isMutationMethod(request.method) && response.status >= 500) {
-      // Any post-forward mutation 5xx is outcome-unknown regardless of
+    if (isMutationMethod(request.method) && (response.status >= 500 || response.status === 408)) {
+      // Any post-forward mutation 5xx — and upstream 408, which may
+      // arrive after the backend persisted (Astra 8276089174 P1) —
+      // is outcome-unknown regardless of
       // upstream detail (Astra 8275897925 P1): the backend may have
       // persisted before failing, so its detail must never invite a
-      // duplicate retry. Pre-forward config failures never reach here
+      // duplicate retry. (425 Too Early is deliberately not mapped:
+      // it means the request was not processed, so it stays a
+      // definitive retryable response.) Pre-forward config failures
+      // never reach here
       // (BackendConfigError below, explicitly marked pre-forward).
       return NextResponse.json(
         { detail: "AI Workforce backend outcome is unknown — check the persisted state before retrying, do not resubmit blindly" },
