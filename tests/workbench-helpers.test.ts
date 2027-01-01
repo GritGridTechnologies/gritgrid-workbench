@@ -201,8 +201,13 @@ test("B3 proxy route: OWNER-only decision guard runs before upstream, query reje
   assert.match(route, /await requireRole\(authRoles\)/)
   // Method+path allowlist rejects non-contract verbs before auth/upstream.
   assert.match(route, /isAllowedAiMethodPath\(request\.method, path\)/)
-  assert.ok(route.indexOf("isAllowedAiMethodPath") < route.indexOf("await requireRole"))
-  assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
+  // Call sites, not imports (Astra 8278117487 P2-3): a bare name
+  // indexOf matches the import block and proves no ordering.
+  const allowAt = route.indexOf("isAllowedAiMethodPath(request.method, path)")
+  const roleAt = route.indexOf("await requireRole(authRoles)")
+  const proxyAt = route.indexOf("await proxyAiRequest(")
+  assert.ok(allowAt > -1 && roleAt > -1 && proxyAt > -1)
+  assert.ok(allowAt < roleAt && roleAt < proxyAt)
   assert.match(route, /decision && request\.nextUrl\.search/)
   assert.match(route, /selectBackendTokenKind\(request\.method, path\)/)
 })
@@ -226,8 +231,11 @@ test("P1: protected GETs require a session; only health is public", () => {
 
 test("P1: auth guard runs before upstream proxying in route source", () => {
   const route = readFileSync(new URL("../app/api/ai/[...path]/route.ts", import.meta.url), "utf8")
-  assert.ok(route.indexOf("proxyAuthRoles") < route.indexOf("proxyAiRequest("))
-  assert.ok(route.indexOf("requireRole") < route.indexOf("proxyAiRequest("))
+  const rolesAt = route.indexOf("proxyAuthRoles(request.method, path)")
+  const roleAt = route.indexOf("await requireRole(authRoles)")
+  const proxyAt = route.indexOf("await proxyAiRequest(")
+  assert.ok(rolesAt > -1 && roleAt > -1 && proxyAt > -1)
+  assert.ok(rolesAt < proxyAt && roleAt < proxyAt)
 })
 
 test("health honesty: positive healthy shape only, incl. database", () => {
@@ -607,7 +615,7 @@ test("browser client: mutation 5xx detail cannot bypass outcome-unknown; pre-for
       )) as typeof fetch
       await assert.rejects(
         aiClient.createTask({ title: "x" } as never),
-        (error: unknown) => error instanceof AiApiError
+        (error: unknown) => error instanceof AiApiError && error.status === 504
           && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
           && !/safe to retry|persisted then/.test(error.message),
         String(status),
@@ -817,7 +825,7 @@ test("browser client: mutation upstream 429 outcome-unknown; pre-forward 429 and
       aiClient.createTask({ title: "x" } as never),
       (error: unknown) => error instanceof AiApiError && error.status === 504
         && /outcome is unknown/.test(error.message) && /do not resubmit/.test(error.message)
-        && !/safe to retry/.test(error.message),
+        && !/safe to retry/.test(error.message) && !/retry after/i.test(error.message),
     )
     // An explicitly pre-forward 429 (never forwarded) keeps its diagnostic.
     globalThis.fetch = (async () => new Response(
@@ -849,6 +857,33 @@ test("browser client: mutation upstream 429 outcome-unknown; pre-forward 429 and
       (error: unknown) => error instanceof AiApiError && error.status === 425
         && /too early/.test(error.message),
     )
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test("browser client: pre-forward empty-detail 429/408/5xx keeps status, never outcome-unknown message", async () => {
+  // Astra 8278117487 P2-1: pre-forward = never forwarded, so message
+  // and status must agree — no canonical outcome-unknown text riding
+  // a retryable status, and classification must not say outcome-unknown.
+  const originalFetch = globalThis.fetch
+  try {
+    for (const status of [429, 408, 500, 502, 503]) {
+      for (const body of [JSON.stringify({ detail: "" }), JSON.stringify({ detail: "  " }), "{}"]) {
+        globalThis.fetch = (async () => new Response(body, {
+          status,
+          headers: { "Content-Type": "application/json", "X-Workbench-Pre-Forward": "test-marker", "Retry-After": "30" },
+        })) as typeof fetch
+        await assert.rejects(
+          aiClient.createTask({ title: "x" } as never),
+          (error: unknown) => error instanceof AiApiError && error.status === status
+            && error.message === `AI backend returned ${status}`
+            && !/outcome is unknown|do not resubmit|retry after/i.test(error.message)
+            && classifyBackendFailure(error.status, error.message).kind !== "outcome-unknown",
+          `${status} ${body}`,
+        )
+      }
+    }
   } finally {
     globalThis.fetch = originalFetch
   }
