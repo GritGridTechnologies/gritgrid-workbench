@@ -101,6 +101,23 @@ export type LatchDispatchResult<T> =
  * caller classifies via `isOutcomeUnknown`, and any unclassified
  * throw must be treated as unknown by that classifier.
  */
+/**
+ * Classify a dispatch error fail-closed (gritgrid-workbench #56
+ * GPT/Astra P2): a classifier that throws, or returns anything
+ * other than an explicit `false`, settles outcome-unknown — never
+ * wedged in-flight and never released as definite on a guess.
+ */
+function outcomeIsUnknown(
+  isOutcomeUnknown: (error: unknown) => boolean,
+  error: unknown,
+): boolean {
+  try {
+    return isOutcomeUnknown(error) !== false
+  } catch {
+    return true
+  }
+}
+
 export async function dispatchWithLatch<T>(
   latch: MutationLatch,
   action: () => Promise<T>,
@@ -114,7 +131,7 @@ export async function dispatchWithLatch<T>(
     latch.settleDefinite()
     return { dispatched: true, value }
   } catch (error) {
-    if (isOutcomeUnknown(error)) latch.settleOutcomeUnknown()
+    if (outcomeIsUnknown(isOutcomeUnknown, error)) latch.settleOutcomeUnknown()
     else latch.settleDefinite()
     throw error
   }
@@ -128,24 +145,58 @@ export interface BusyMutationUi<Id> {
 }
 
 /**
- * Dashboard dispatch seam (gritgrid-workbench #55 GPT P2): the
- * mutation-blocked UI state must synchronise immediately on
- * dispatch, not only in `finally`, so cross-controls visually
- * disable while the first request is in flight — the synchronous
- * latch already refused a second dispatch, but the other controls
- * still looked enabled.
+ * The mutation itself succeeded definitely, but its `onSuccess`
+ * handler (dashboard success refresh) threw. Distinct from an
+ * action failure so callers never mistake it for a failed or
+ * ambiguous mutation and blindly resubmit; the latch settles
+ * definite, and `value` carries the successful result.
+ */
+export class BusyMutationOnSuccessError<T> extends Error {
+  readonly value: T
+  readonly handlerError: unknown
+  constructor(value: T, handlerError: unknown) {
+    super("Mutation succeeded, but its success handler failed.")
+    this.name = "BusyMutationOnSuccessError"
+    this.value = value
+    this.handlerError = handlerError
+  }
+}
+
+/**
+ * Dashboard dispatch seam (gritgrid-workbench #55 GPT P2, #56
+ * Astra/GPT P2s): the mutation-blocked UI state must synchronise
+ * immediately on dispatch, not only in `finally`, so cross-controls
+ * visually disable while the first request is in flight — the
+ * synchronous latch already refused a second dispatch, but the
+ * other controls still looked enabled.
  *
  * Order, all synchronous up to invoking `action`: acquire the
  * latch (refused dispatch touches no busy state, so it can never
- * clear another mutation's busy marker, and re-syncs blocked from
- * the latch), set busy, sync blocked=true, then invoke `action`.
- * Busy always clears in `finally`; blocked re-syncs from the
- * latch, so a definite outcome unblocks and an outcome-unknown
- * outcome stays blocked until `reconcileAfterRefresh` succeeds.
- * `onSuccess` runs after a definite settle (blocked already
- * re-synced) while busy is still set, preserving the dashboard's
- * busy-through-refresh behaviour; its errors propagate without
- * re-latching, since the mutation itself already succeeded.
+ * clear another mutation's busy marker, and best-effort re-syncs
+ * blocked from the latch), set busy, sync blocked=true, then
+ * invoke `action`. Post-acquire UI setup is inside the protected
+ * scope: if it throws, the action was definitely not sent, the
+ * latch settles definite (recoverable, not wedged in-flight),
+ * busy clears best-effort, and the setup error propagates.
+ *
+ * The latch and blocked UI state are held through `onSuccess`
+ * (the dashboard success refresh): settling definite before the
+ * refresh let a second mutation dispatch mid-refresh, whose busy
+ * marker the first operation's cleanup could then clear. Only
+ * after `onSuccess` completes does the latch settle definite; an
+ * `onSuccess` throw settles definite too (the mutation already
+ * succeeded) and propagates as `BusyMutationOnSuccessError`.
+ * A definite action failure settles definite; an ambiguous one
+ * settles outcome-unknown and stays blocked until
+ * `reconcileAfterRefresh` authoritatively succeeds — a classifier
+ * throw fails closed as outcome-unknown, never wedged.
+ *
+ * Cleanup UI syncs are best-effort and never mask the dispatch
+ * outcome: a throwing `setBusyId(null)` / blocked re-sync in
+ * cleanup must not turn a definite success into an apparent
+ * failure (inviting a duplicate resubmit) or replace the action
+ * error. The latch is authoritative; the next dispatch or refusal
+ * re-syncs the UI from it.
  */
 export async function dispatchBusyMutation<T, Id>(options: {
   latch: MutationLatch
@@ -157,26 +208,42 @@ export async function dispatchBusyMutation<T, Id>(options: {
 }): Promise<LatchDispatchResult<T>> {
   const { latch, id, ui, action, isOutcomeUnknown, onSuccess } = options
   if (!latch.tryAcquire()) {
-    ui.syncMutationBlocked(latch.blocked)
+    try { ui.syncMutationBlocked(latch.blocked) } catch { /* refused regardless; latch authoritative */ }
     return { dispatched: false, reason: latch.outcomeUnknown ? "outcome-unknown" : "in-flight" }
   }
-  ui.setBusyId(id)
-  ui.syncMutationBlocked(latch.blocked)
   try {
+    try {
+      ui.setBusyId(id)
+      ui.syncMutationBlocked(latch.blocked)
+    } catch (setupError) {
+      // Definitely not sent: release the latch so a retry can
+      // dispatch once the UI fault clears.
+      latch.settleDefinite()
+      throw setupError
+    }
     let value: T
     try {
       value = await action()
     } catch (error) {
-      if (isOutcomeUnknown(error)) latch.settleOutcomeUnknown()
+      if (outcomeIsUnknown(isOutcomeUnknown, error)) latch.settleOutcomeUnknown()
       else latch.settleDefinite()
       throw error
     }
+    // Hold latch + blocked through the success refresh; settle
+    // definite only once it completes (or throws — the mutation
+    // itself already succeeded definitely either way).
+    if (onSuccess) {
+      try {
+        await onSuccess(value)
+      } catch (handlerError) {
+        latch.settleDefinite()
+        throw new BusyMutationOnSuccessError(value, handlerError)
+      }
+    }
     latch.settleDefinite()
-    ui.syncMutationBlocked(latch.blocked)
-    if (onSuccess) await onSuccess(value)
     return { dispatched: true, value }
   } finally {
-    ui.setBusyId(null)
-    ui.syncMutationBlocked(latch.blocked)
+    try { ui.setBusyId(null) } catch { /* best-effort; must not mask outcome */ }
+    try { ui.syncMutationBlocked(latch.blocked) } catch { /* best-effort; latch authoritative */ }
   }
 }
