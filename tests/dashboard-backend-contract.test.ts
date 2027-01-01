@@ -60,7 +60,10 @@ const ROLE_LABEL_ROLES: Record<RoleLabel, readonly string[] | null> = {
 const ROW_PATTERN =
   /^\| (GET|POST|PUT|DELETE) \| `([^`]+)` \| (public|read|mutate|owner) \| (none|general|approver) \|$/
 const TABLE_HEADER = "| Method | Backend path | Role | Credential |"
-const SEPARATOR_PATTERN = /^\|[\s:|-]+\|$/
+// Exactly four separator columns, matching the four-column header:
+// a three- or five-column separator is drift, not a valid table
+// (Astra P3 on gritgrid-workbench #46).
+const SEPARATOR_PATTERN = /^\|(?:\s*:?-{3,}:?\s*\|){4}$/
 
 function parseContractRows(markdown: string): ContractRow[] {
   const rows: ContractRow[] = []
@@ -80,22 +83,34 @@ function parseContractRows(markdown: string): ContractRow[] {
 }
 
 /**
- * Every table line in the contract-table section (header through the
- * next heading) that is neither the separator nor a complete valid
+ * Every table line in the document that is neither the header, the
+ * four-column separator immediately after it, nor a complete valid
  * row. Unknown role/credential labels, missing/extra columns, a
  * repeated header, or any other pipe line in the section is drift,
  * even when all expected rows are also present and valid.
  */
 function malformedContractTableLines(markdown: string): string[] {
   const lines = markdown.split("\n")
-  const headerIndex = lines.findIndex((line) => line.trim() === TABLE_HEADER)
-  if (headerIndex === -1) return [`missing contract table header: ${TABLE_HEADER}`]
+  const headerIndexes = lines
+    .map((line, index) => (line.trim() === TABLE_HEADER ? index : -1))
+    .filter((index) => index !== -1)
+  if (headerIndexes.length === 0) return [`missing contract table header: ${TABLE_HEADER}`]
   const malformed: string[] = []
-  for (let i = headerIndex + 1; i < lines.length; i += 1) {
+  if (headerIndexes.length > 1) {
+    malformed.push(`duplicate contract table header: ${TABLE_HEADER}`)
+  }
+  const headerIndex = headerIndexes[0]!
+  // Scan the whole document, not just the contract section: this
+  // contract has exactly one table, so a malformed row or a second
+  // table after a later heading is drift too, not an escape hatch
+  // (Astra P3 on gritgrid-workbench #46). The separator is valid
+  // only immediately after the header, with exactly four columns.
+  for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i]!.trim()
-    if (/^##\s/.test(line)) break
     if (!line.startsWith("|")) continue
-    if (SEPARATOR_PATTERN.test(line) || ROW_PATTERN.test(line)) continue
+    if (i === headerIndex) continue
+    if (i === headerIndex + 1 && SEPARATOR_PATTERN.test(line)) continue
+    if (ROW_PATTERN.test(line)) continue
     malformed.push(`malformed contract table row: ${line}`)
   }
   return malformed
@@ -239,6 +254,26 @@ test("an additional malformed table row beside all valid rows fails the drift ch
   assert.notEqual(detached, doc)
   assert.ok(contractDocErrors(detached).some((e) => e.includes("malformed contract table row")))
   // Control: the unmodified document has no malformed table lines.
+  assert.deepEqual(malformedContractTableLines(doc), [])
+})
+
+test("separator width and post-heading/second-table rows fail the drift check", () => {
+  // Separator must have exactly four columns (Astra P3 on #46).
+  for (const separator of ["|---|---|---|", "|---|---|---|---|---|", "|---|---|---|---| extra |"]) {
+    const mutated = doc.replace("|---|---|---|---|", separator)
+    assert.notEqual(mutated, doc, separator)
+    assert.ok(
+      contractDocErrors(mutated).some((e) => e.includes("malformed contract table row")),
+      `${separator}: ${contractDocErrors(mutated).join("; ")}`,
+    )
+  }
+  // A malformed row after a later heading, or a whole second table,
+  // cannot escape by leaving the contract section.
+  const afterHeading = `${doc}\n## Appendix\n\n| GET | \`runs\` | everyone | general |\n`
+  assert.ok(contractDocErrors(afterHeading).some((e) => e.includes("malformed contract table row")))
+  const secondTable = `${doc}\n## Appendix\n\n${TABLE_HEADER}\n|---|---|---|---|\n| GET | \`runs\` | read | general |\n`
+  assert.ok(contractDocErrors(secondTable).some((e) => e.includes("duplicate contract table header")))
+  // Control: unmodified document still clean.
   assert.deepEqual(malformedContractTableLines(doc), [])
 })
 

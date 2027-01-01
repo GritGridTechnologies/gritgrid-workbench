@@ -445,22 +445,26 @@ test("proxy: bounded upstream body inside deadline; oversize/slow-drip classifie
   const originalFetch = globalThis.fetch
   const { BackendOutcomeUnknownError } = await import("../lib/ai/client.ts")
   try {
-    // Oversized mutation response (declared) -> outcome unknown.
+    // Oversized mutation response (declared): status preserved with
+    // discarded body (GPT P2 on #46); the route's malformed-2xx
+    // rule maps it to outcome-unknown, never a typed success.
     globalThis.fetch = (async () => new Response("{}", {
       headers: { "Content-Type": "application/json", "Content-Length": String(2 * 1024 * 1024) },
     })) as typeof fetch
-    await assert.rejects(
-      proxyAiRequest("/tasks", { method: "POST" }, "general"),
-      BackendOutcomeUnknownError,
-    )
-    // Oversized read body streamed -> unreachable 502 class, not success.
+    const oversizeMutation = await proxyAiRequest("/tasks", { method: "POST" }, "general")
+    assert.equal(oversizeMutation.status, 200)
+    assert.equal(await oversizeMutation.text(), "")
+    // Oversized read body streamed: likewise preserved empty, route
+    // maps malformed 2xx read to unavailable — not success.
     globalThis.fetch = (async () => new Response(
       new ReadableStream<Uint8Array>({
         start(c) { c.enqueue(new Uint8Array(3 * 1024 * 1024)); c.close() },
       }),
       { headers: { "Content-Type": "application/json" } },
     )) as typeof fetch
-    await assert.rejects(proxyAiRequest("/tasks", {}, "general"), /unavailable/)
+    const oversizeRead = await proxyAiRequest("/tasks", {}, "general")
+    assert.equal(oversizeRead.status, 200)
+    assert.equal(await oversizeRead.text(), "")
     // Slow drip after headers: deadline covers body read; mutation
     // timeout is outcome-unknown (persisted-then-response-lost shape).
     globalThis.fetch = (async (_url: unknown, init?: RequestInit) => new Response(
@@ -1045,7 +1049,7 @@ test("R89 proxy: stalled response body hits hard deadline, cancel called and bou
   }
 })
 
-test("R89 proxy: hung cancel on oversize 5xx body is bounded, outcome-unknown", async () => {
+test("R89 proxy: hung cancel on oversize 5xx body is bounded, status preserved for route outcome-unknown", async () => {
   const saved = { ...process.env }
   process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
   process.env.GRITGRID_AI_API_TOKEN = "test-token"
@@ -1062,7 +1066,9 @@ test("R89 proxy: hung cancel on oversize 5xx body is bounded, outcome-unknown", 
       { status: 503, headers: { "Content-Type": "application/json", "Content-Length": String(2 * 1024 * 1024) } },
     )) as typeof fetch
     const started = Date.now()
-    await assert.rejects(proxyAiRequest("/tasks", { method: "POST" }, "general"), BackendOutcomeUnknownError)
+    const oversize503 = await proxyAiRequest("/tasks", { method: "POST" }, "general")
+    assert.equal(oversize503.status, 503)
+    assert.equal(await oversize503.text(), "")
     assert.equal(cancelCalls, 1)
     assert.ok(Date.now() - started < 2_000, "awaited cancel must never hang the handler")
   } finally {
@@ -1373,5 +1379,192 @@ test("browser client: non-abort body stream errors preserve status; mutation amb
         && /outcome is unknown/.test(e.message))
   } finally {
     globalThis.fetch = originalFetch
+  }
+})
+
+test("proxy: non-abort upstream body failures preserve known status (server leg)", async () => {
+  // GPT P2 on gritgrid-workbench #46: proxyAiRequest rethrew
+  // non-abort body read errors (getReader outside try), collapsing
+  // a status-known upstream response to outcome-unknown (mutation)
+  // or unreachable (read). The browser cannot restore semantics
+  // the server proxy discarded. Now the body is discarded and the
+  // preserved status (+ clamped read 429 Retry-After) reaches the
+  // route, whose malformed-body rules decide: mutation 5xx/408/429
+  // and malformed 2xx stay outcome-unknown there, 401 stays the
+  // definite backend-auth diagnostic. Upstream headers beyond
+  // content-type / clamped Retry-After are never copied — an
+  // upstream pre-forward marker cannot spoof pre-forward.
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  const erroringBody = () =>
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('{"detail":"partial'))
+        c.error(new TypeError("stream reset"))
+      },
+    })
+  const respond = (
+    status: number,
+    headers: Record<string, string> = {},
+    locked = false,
+  ) => {
+    globalThis.fetch = (async () => {
+      const response = new Response(erroringBody(), {
+        status,
+        headers: { "Content-Type": "application/json", "Set-Cookie": "x=1", ...headers },
+      })
+      if (locked) response.body!.getReader()
+      return response
+    }) as typeof fetch
+  }
+  try {
+    for (const locked of [false, true]) {
+      const mode = locked ? "getReader-throws" : "stream-error"
+      // Definite statuses survive, body discarded, no header leakage.
+      respond(401, {}, locked)
+      let response = await proxyAiRequest("/tasks", {}, "general")
+      assert.equal(response.status, 401, mode)
+      assert.equal(await response.text(), "", mode)
+      assert.equal(response.headers.get("set-cookie"), null, mode)
+      respond(401, {}, locked)
+      response = await proxyAiRequest("/tasks", { method: "POST" }, "general")
+      assert.equal(response.status, 401, `mutation 401 ${mode}`)
+      respond(409, {}, locked)
+      response = await proxyAiRequest("/tasks/1/execute", { method: "POST" }, "general")
+      assert.equal(response.status, 409, `mutation 409 ${mode}`)
+      // Read 429 keeps clamped Retry-After; garbage is dropped.
+      respond(429, { "Retry-After": "30" }, locked)
+      response = await proxyAiRequest("/tasks", {}, "general")
+      assert.equal(response.status, 429, mode)
+      assert.equal(response.headers.get("retry-after"), "30", mode)
+      respond(429, { "Retry-After": "soon" }, locked)
+      response = await proxyAiRequest("/tasks", {}, "general")
+      assert.equal(response.headers.get("retry-after"), null, mode)
+      // Ambiguous mutation statuses are preserved at this leg so the
+      // route maps them to outcome-unknown; the upstream pre-forward
+      // marker is dropped, never copied.
+      for (const status of [429, 503]) {
+        respond(status, { "Retry-After": "30", "X-Workbench-Pre-Forward": "backend-config" }, locked)
+        response = await proxyAiRequest("/tasks", { method: "POST" }, "general")
+        assert.equal(response.status, status, `mutation ${status} ${mode}`)
+        assert.equal(response.headers.get("x-workbench-pre-forward"), null, mode)
+        assert.equal(await response.text(), "", mode)
+      }
+      respond(503, { "X-Workbench-Pre-Forward": "backend-config" }, locked)
+      response = await proxyAiRequest("/tasks", {}, "general")
+      assert.equal(response.status, 503, mode)
+      assert.equal(response.headers.get("x-workbench-pre-forward"), null, mode)
+      // Malformed 2xx: preserved empty body, route decides
+      // (mutation outcome-unknown, read unavailable).
+      respond(201, {}, locked)
+      response = await proxyAiRequest("/tasks", { method: "POST" }, "general")
+      assert.equal(response.status, 201, mode)
+      assert.equal(await response.text(), "", mode)
+      respond(200, {}, locked)
+      response = await proxyAiRequest("/tasks", {}, "general")
+      assert.equal(response.status, 200, mode)
+      assert.equal(await response.text(), "", mode)
+    }
+    // Oversize bodies (declared or actual) preserve status the same
+    // way instead of collapsing to outcome-unknown/unreachable.
+    globalThis.fetch = (async () => new Response("{}", {
+      status: 401,
+      headers: { "Content-Type": "application/json", "Content-Length": String(2 * 1024 * 1024) },
+    })) as typeof fetch
+    let response = await proxyAiRequest("/tasks", { method: "POST" }, "general")
+    assert.equal(response.status, 401, "declared oversize mutation 401")
+    globalThis.fetch = (async () => new Response("{}", {
+      status: 429,
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(3 * 1024 * 1024),
+        "Retry-After": "45",
+      },
+    })) as typeof fetch
+    response = await proxyAiRequest("/tasks", {}, "general")
+    assert.equal(response.status, 429, "declared oversize read 429")
+    assert.equal(response.headers.get("retry-after"), "45")
+    globalThis.fetch = (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new Uint8Array(1024 * 1024 + 1)) },
+      }),
+      { status: 409, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    response = await proxyAiRequest("/tasks/1/execute", { method: "POST" }, "general")
+    assert.equal(response.status, 409, "actual oversize mutation 409")
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
+  }
+})
+
+test("proxy: deadline/caller abort on body still timeout/ambiguity; abort during cancel does not collapse status", async () => {
+  const saved = { ...process.env }
+  process.env.GRITGRID_AI_API_URL = "https://backend.example.com"
+  process.env.GRITGRID_AI_API_TOKEN = "general-dummy"
+  delete process.env.GRITGRID_AI_APPROVER_TOKEN
+  const originalFetch = globalThis.fetch
+  const { BackendTimeoutError } = await import("../lib/ai/client.ts")
+  try {
+    // Stalled body, deadline fires: actual abort follows the
+    // timeout/ambiguity path even though the status was known.
+    const stalled = (status: number) => {
+      globalThis.fetch = (async () => new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) { c.enqueue(new TextEncoder().encode('{"detail":"partial')) },
+        }),
+        { status, headers: { "Content-Type": "application/json" } },
+      )) as typeof fetch
+    }
+    stalled(401)
+    await assert.rejects(
+      proxyAiRequest("/tasks", { method: "POST" }, "general", 40),
+      BackendOutcomeUnknownError,
+    )
+    stalled(401)
+    await assert.rejects(
+      proxyAiRequest("/tasks", {}, "general", 40),
+      BackendTimeoutError,
+    )
+    // Caller abort mid-body likewise.
+    stalled(401)
+    const caller = new AbortController()
+    const pending = proxyAiRequest(
+      "/tasks", { method: "POST", signal: caller.signal }, "general", 60_000,
+    )
+    setTimeout(() => caller.abort(), 10)
+    await assert.rejects(pending, BackendOutcomeUnknownError)
+    // Abort race (Astra P3): abort state is captured before the
+    // bounded cancel await, so an abort landing during cancellation
+    // of an already-failed/oversize body does not retroactively
+    // collapse the known status. The stream's cancel aborts the
+    // caller; the oversize 409 must still be preserved.
+    const raceCaller = new AbortController()
+    globalThis.fetch = (async () => new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) { c.enqueue(new Uint8Array(1024 * 1024 + 1)) },
+        cancel() { raceCaller.abort() },
+      }),
+      { status: 409, headers: { "Content-Type": "application/json" } },
+    )) as typeof fetch
+    const response = await proxyAiRequest(
+      "/tasks/1/execute",
+      { method: "POST", signal: raceCaller.signal },
+      "general",
+      60_000,
+    )
+    assert.equal(response.status, 409)
+    // Browser leg pins the same capture-before-cancel ordering.
+    const client = readFileSync(new URL("../lib/ai/client.ts", import.meta.url), "utf8")
+    const browserSection = client.slice(0, client.indexOf("export async function proxyAiRequest"))
+    const captureAt = browserSection.indexOf("const abortedAtFailure = signal.aborted")
+    const cancelAt = browserSection.indexOf("await cancelBounded(() => reader.cancel())", captureAt)
+    assert.ok(captureAt > -1 && cancelAt > captureAt, "browser abort capture precedes cancel await")
+  } finally {
+    globalThis.fetch = originalFetch
+    process.env = saved
   }
 })
