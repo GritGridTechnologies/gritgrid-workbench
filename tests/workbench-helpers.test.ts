@@ -6,6 +6,7 @@ import {
   canMutate,
   classifyBackendFailure,
   isApprovalDecisionRequest,
+  mergeApprovalLists,
   normalizeBackendBaseUrl,
   proxyAuthRoles,
   safeNextPath,
@@ -870,4 +871,38 @@ test("classify: read 429 is rate-limited wait; outcome-unknown detail still wins
   // 425 is not rate-limited and not outcome-unknown.
   assert.notEqual(classifyBackendFailure(425, "too early").kind, "rate-limited")
   assert.notEqual(classifyBackendFailure(425, "too early").kind, "outcome-unknown")
+})
+
+test("mergeApprovalLists: dedupe by id, terminal wins over pending copy", () => {
+  const pending = [{ id: 1, status: "pending" }, { id: 2, status: "pending" }, { id: 2, status: "pending" }]
+  const approved = [{ id: 2, status: "approved" }, { id: 3, status: "approved" }]
+  const rejected = [{ id: 3, status: "rejected" }, { id: 4, status: "rejected" }]
+  // Concurrent lists: id 2 decided between calls (pending + approved),
+  // id 3 contradictory terminal copies (first terminal wins), id 2
+  // duplicated inside one list. One record per id, first-appearance order.
+  assert.deepEqual(mergeApprovalLists([pending, approved, rejected]), [
+    { id: 1, status: "pending" },
+    { id: 2, status: "approved" },
+    { id: 3, status: "approved" },
+    { id: 4, status: "rejected" },
+  ])
+  assert.deepEqual(mergeApprovalLists([[], [], []]), [])
+  // A pending copy never downgrades an already-terminal record.
+  assert.deepEqual(
+    mergeApprovalLists([[{ id: 5, status: "rejected" }], [{ id: 5, status: "pending" }]]),
+    [{ id: 5, status: "rejected" }],
+  )
+})
+
+test("dashboard: approval lists settle individually, partial failure labelled", () => {
+  const dashboard = readFileSync(
+    new URL("../components/workbench/workforce-dashboard.tsx", import.meta.url), "utf8")
+  // One failed list must not discard the loaded ones (no Promise.all
+  // over the three approval lists), partial state reaches the view,
+  // and total failure still rejects the approvals resource.
+  assert.match(dashboard, /Promise\.allSettled\(\[\s*aiClient\.getApprovals\("pending"\)/)
+  assert.doesNotMatch(dashboard, /Promise\.all\(\[\s*aiClient\.getApprovals/)
+  assert.match(dashboard, /mergeApprovalLists\(loaded\.map/)
+  assert.match(dashboard, /partial=\{approvalsPartial\}/)
+  assert.match(dashboard, /Some approval lists could not be loaded/)
 })

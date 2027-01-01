@@ -101,9 +101,12 @@ async function handle(
     // cap so an oversized/lying-length body is rejected while reading,
     // never fully buffered first.
     if (request.method !== "GET" && proxyContentLengthTooLarge(request.headers.get("content-length"))) {
+      // Pre-forward like the streaming-cap 413 below: never forwarded,
+      // so the marker must say so (GPT 8277730559 residual). Without
+      // it a mutation 413 is indistinguishable from an upstream one.
       return NextResponse.json(
         { detail: "Request body is too large" },
-        { status: 413, headers: noStore },
+        { status: 413, headers: { ...noStore, "X-Workbench-Pre-Forward": "body-too-large" } },
       )
     }
     let body: string | undefined

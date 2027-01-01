@@ -26,6 +26,32 @@ export function canDecideApproval(role: WorkbenchRole | null | undefined): boole
   return role === "OWNER"
 }
 
+/**
+ * Merge the pending/approved/rejected approval lists (GPT 8277730559
+ * residual). The three lists are fetched concurrently, so one approval
+ * can appear in two of them (decided between the calls) or twice in one
+ * list; rendering both copies duplicates keys/counts and can show a
+ * decided approval as still actionable. Dedupe by id: a terminal
+ * (non-pending) record wins over a pending copy of the same id, and the
+ * first copy wins otherwise. Order is first-appearance order.
+ */
+export function mergeApprovalLists<T extends { id: number; status: string }>(
+  lists: readonly (readonly T[])[],
+): T[] {
+  const byId = new Map<number, T>()
+  for (const list of lists) {
+    for (const approval of list) {
+      const existing = byId.get(approval.id)
+      if (!existing) {
+        byId.set(approval.id, approval)
+      } else if (existing.status === "pending" && approval.status !== "pending") {
+        byId.set(approval.id, approval)
+      }
+    }
+  }
+  return [...byId.values()]
+}
+
 const APPROVAL_DECISION_PATH = /^approvals\/\d+\/(?:approve|reject)$/
 
 /**

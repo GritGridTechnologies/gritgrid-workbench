@@ -316,6 +316,10 @@ test("route: streaming body cap — boundary ok, over/lying/multibyte rejected p
     bodyStream: streamOf([new TextEncoder().encode("{}")]),
   })
   assert.equal(declared.response.status, 413); assert.equal(declared.upstream.length, 0)
+  // Content-Length precheck is pre-forward and must carry the marker,
+  // exactly like the streaming-cap 413 (GPT 8277730559 residual).
+  assert.equal(declared.response.headers.get("x-workbench-pre-forward"), "body-too-large")
+  assert.equal(over.response.headers.get("x-workbench-pre-forward"), "body-too-large")
   const multibyte = new TextEncoder().encode(JSON.stringify({ t: "é".repeat(200_000) }))
   assert.ok(multibyte.byteLength > 256 * 1024)
   const multi = await call("POST", "tasks", "OWNER", 200, { bodyStream: streamOf([multibyte]) })
