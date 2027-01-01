@@ -4,6 +4,8 @@ import { register } from "node:module"
 import test from "node:test"
 import {
   OWNER_PROMOTION_SQL, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
+  LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
+  FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_MINT_SQL, DECISION_APPLY_SQL,
   ownerPromotionDecision,
   ownerPromotionOutcome,
   type OwnerPromotionRow,
@@ -320,4 +322,169 @@ test("Q1: promotion-first aborts stale-role session issue and reset completion",
       ["S-ok", "USR-race", "h-ok", new Date(Date.now() + 3600_000), "OWNER"])
     assert.equal(ok.rows.length, 1)
   } finally { await db.close() }
+})
+
+// --- Q1c-Q1f promotion-race residuals + stub P3 branch tests --------
+// Behavioural, exact production SQL against PGlite: promotion-first
+// stale snapshots must mint/invalidate/delete nothing, fresh
+// post-promotion artefacts must survive, and current-snapshot
+// controls must still succeed. Q2 remains disposition-only.
+
+const future = () => new Date(Date.now() + 3600_000)
+
+test("Q1c/Q1e: stale login-OTP mint after promotion mints nothing, fresh OTP preserved", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-a", "EMPLOYEE", "Active")
+    await promote(db, "USR-owner1", "USR-a")
+    const fresh = await db.query(LOGIN_OTP_MINT_SQL,
+      ["O-fresh", "USR-a", "ch-f", "code-f", future(), "OWNER"])
+    assert.equal(fresh.rows.length, 1)
+    const stale = await db.query(LOGIN_OTP_MINT_SQL,
+      ["O-stale", "USR-a", "ch-s", "code-s", future(), "EMPLOYEE"])
+    assert.equal(stale.rows.length, 0)
+    const rows = await db.query(
+      "SELECT id, consumed_at FROM workbench_login_otps WHERE user_id = 'USR-a'")
+    assert.deepEqual(rows.rows.map((r: any) => [r.id, r.consumed_at]), [["O-fresh", null]])
+  } finally { await db.close() }
+})
+
+test("Q1c/Q1e: stale forgot-reset mint after promotion mints nothing, fresh reset preserved", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-b", "EMPLOYEE", "Active")
+    await promote(db, "USR-owner1", "USR-b")
+    assert.equal((await db.query(FORGOT_RESET_MINT_SQL,
+      ["R-fresh", "USR-b", "rh-f", future(), "OWNER"])).rows.length, 1)
+    assert.equal((await db.query(FORGOT_RESET_MINT_SQL,
+      ["R-stale", "USR-b", "rh-s", future(), "EMPLOYEE"])).rows.length, 0)
+    const rows = await db.query(
+      "SELECT id, used_at FROM workbench_password_resets WHERE user_id = 'USR-b'")
+    assert.deepEqual(rows.rows.map((r: any) => [r.id, r.used_at]), [["R-fresh", null]])
+  } finally { await db.close() }
+})
+
+test("Q1c: forced-reset mint requires snapshot role+must-change; signup mint requires Unverified", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-c", "EMPLOYEE", "Active", true)
+    assert.equal((await db.query(FORCED_RESET_MINT_SQL,
+      ["R1", "USR-c", "h1", future(), "EMPLOYEE"])).rows.length, 1)
+    assert.equal((await db.query(FORCED_RESET_MINT_SQL,
+      ["R2", "USR-c", "h2", future(), "OWNER"])).rows.length, 0)
+    await seed("USR-d", "EMPLOYEE", "Pending")
+    assert.equal((await db.query(SIGNUP_OTP_MINT_SQL,
+      ["O1", "USR-d", "ch", "code", future()])).rows.length, 0)
+    await seed("USR-e", "EMPLOYEE", "Unverified")
+    assert.equal((await db.query(SIGNUP_OTP_MINT_SQL,
+      ["O2", "USR-e", "ch", "code", future()])).rows.length, 1)
+  } finally { await db.close() }
+})
+
+test("Q1d: approval-token mint after Pending->OWNER promotion mints nothing", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-f", "EMPLOYEE", "Pending")
+    assert.equal((await db.query(APPROVAL_TOKEN_MINT_SQL,
+      ["N-ctl", "USR-f", "approve", future()])).rows.length, 1)
+    await promote(db, "USR-owner1", "USR-f")
+    assert.equal((await db.query(APPROVAL_TOKEN_MINT_SQL,
+      ["N-stale", "USR-f", "approve", future()])).rows.length, 0)
+    const rows = await db.query(
+      "SELECT nonce, used_at IS NOT NULL AS used FROM workbench_approval_tokens WHERE user_id = 'USR-f'")
+    assert.deepEqual(rows.rows, [{ nonce: "N-ctl", used: true }])
+  } finally { await db.close() }
+})
+
+test("Q1e: stale decision after promotion invalidates no fresh approval token", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-g", "EMPLOYEE", "Pending")
+    await promote(db, "USR-owner1", "USR-g")
+    await db.query("INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES ('N-fresh', 'USR-g', 'approve', NOW() + interval '1 day')")
+    assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-g", "Active"])).rows.length, 0)
+    const fresh = await db.query("SELECT used_at FROM workbench_approval_tokens WHERE nonce = 'N-fresh'")
+    assert.equal((fresh.rows[0] as any).used_at, null)
+    await seed("USR-h", "EMPLOYEE", "Pending")
+    await db.query("INSERT INTO workbench_approval_tokens (nonce, user_id, action, expires_at) VALUES ('N-h', 'USR-h', 'reject', NOW() + interval '1 day')")
+    assert.equal((await db.query(DECISION_APPLY_SQL, ["USR-h", "Active"])).rows.length, 1)
+    const decided = await db.query("SELECT used_at FROM workbench_approval_tokens WHERE nonce = 'N-h'")
+    assert.notEqual((decided.rows[0] as any).used_at, null)
+  } finally { await db.close() }
+})
+
+test("Q1f: stale reset completion deletes no fresh OWNER session/OTP/reset; control cleans up", async () => {
+  const { db, seed } = await promotionDb()
+  try {
+    await seed("USR-i", "EMPLOYEE", "Active")
+    await promote(db, "USR-owner1", "USR-i")
+    await db.query("INSERT INTO workbench_sessions (id, user_id, token_hash, expires_at) VALUES ('S-fresh', 'USR-i', 'h', NOW() + interval '1 hour')")
+    await db.query("INSERT INTO workbench_login_otps (id, user_id, challenge_hash, code_hash, purpose, expires_at) VALUES ('O-fresh', 'USR-i', 'ch', 'code', 'LOGIN', NOW() + interval '10 minutes')")
+    await db.query("INSERT INTO workbench_password_resets (id, user_id, token_hash, purpose, expires_at) VALUES ('R-fresh', 'USR-i', 'rh', 'FORGOT_PASSWORD', NOW() + interval '15 minutes')")
+    assert.equal((await db.query(PASSWORD_RESET_COMPLETION_SQL,
+      ["new-hash", "USR-i", false, "EMPLOYEE"])).rows.length, 0)
+    assert.equal(((await db.query(
+      "SELECT COUNT(*)::int AS n FROM workbench_sessions WHERE user_id = 'USR-i'")).rows[0] as any).n, 1)
+    assert.equal(((await db.query(
+      "SELECT consumed_at FROM workbench_login_otps WHERE id = 'O-fresh'")).rows[0] as any).consumed_at, null)
+    assert.equal(((await db.query(
+      "SELECT used_at FROM workbench_password_resets WHERE id = 'R-fresh'")).rows[0] as any).used_at, null)
+    assert.equal((await db.query(PASSWORD_RESET_COMPLETION_SQL,
+      ["new-hash", "USR-i", false, "OWNER"])).rows.length, 1)
+    assert.equal(((await db.query(
+      "SELECT COUNT(*)::int AS n FROM workbench_sessions WHERE user_id = 'USR-i'")).rows[0] as any).n, 0)
+    assert.notEqual(((await db.query(
+      "SELECT consumed_at FROM workbench_login_otps WHERE id = 'O-fresh'")).rows[0] as any).consumed_at, null)
+    assert.notEqual(((await db.query(
+      "SELECT used_at FROM workbench_password_resets WHERE id = 'R-fresh'")).rows[0] as any).used_at, null)
+  } finally { await db.close() }
+})
+
+test("stub P3: sql.query branch hardening (4th arg, sparse, extra props, element types)", async () => {
+  const specifier = "./e2e/stubs/neon-serverless.mjs"
+  const { neon } = await import(specifier) as any
+  const calls: unknown[] = []
+  ;(globalThis as any).__e2eDb = {
+    query: async (text: string, values: unknown[]) => { calls.push([text, values]); return { rows: [{ ok: 1 }] } },
+  }
+  try {
+    const sql = neon("postgres://unused")
+    assert.deepEqual(await sql.query("SELECT $1", ["a"]), [{ ok: 1 }])
+    await assert.rejects(() => sql.query("SELECT 1", [], undefined, "extra"), /E2E harness/)
+    await assert.rejects(() => sql.query("SELECT $1", [], {}), /options/)
+    await assert.rejects(() => sql.query(42, []), /requires/)
+    await assert.rejects(() => sql.query("SELECT $1", "x"), /requires/)
+    const sparse: unknown[] = []
+    sparse.length = 2
+    sparse[1] = "b"
+    await assert.rejects(() => sql.query("SELECT $1, $2", sparse), /E2E harness/)
+    const extra: any = ["a"]
+    extra.foo = "bar"
+    await assert.rejects(() => sql.query("SELECT $1", extra), /E2E harness/)
+    await assert.rejects(() => sql.query("SELECT $1", [Symbol("s")]), /E2E harness/)
+    await assert.rejects(() => sql.query("SELECT $1", [10n]), /E2E harness/)
+    await assert.rejects(() => sql.query("SELECT $1", [new Date(NaN)]), /E2E harness/)
+    await assert.rejects(() => sql.query("SELECT $1", [undefined]), /E2E harness/)
+    assert.equal(calls.length, 1)
+  } finally { delete (globalThis as any).__e2eDb }
+})
+
+test("stub P3: tagged-template hardening (plain string, count mismatch, element types)", async () => {
+  const specifier = "./e2e/stubs/neon-serverless.mjs"
+  const { neon } = await import(specifier) as any
+  const calls: unknown[] = []
+  ;(globalThis as any).__e2eDb = {
+    query: async (text: string, values: unknown[]) => { calls.push([text, values]); return { rows: [{ ok: 1 }] } },
+  }
+  try {
+    const sql = neon("postgres://unused")
+    assert.deepEqual(await sql`SELECT ${"a"}`, [{ ok: 1 }])
+    assert.deepEqual(calls[0], ["SELECT $1", ["a"]])
+    await assert.rejects(() => sql("SELECT 1"), /E2E harness/)
+    await assert.rejects(() => sql(["SELECT ", " AND ", ""], "a"), /E2E harness/)
+    await assert.rejects(() => sql`SELECT ${Symbol("s")}`, /E2E harness/)
+    await assert.rejects(() => sql`SELECT ${10n}`, /E2E harness/)
+    await assert.rejects(() => sql`SELECT ${new Date(NaN)}`, /E2E harness/)
+    assert.equal(calls.length, 1)
+  } finally { delete (globalThis as any).__e2eDb }
 })
