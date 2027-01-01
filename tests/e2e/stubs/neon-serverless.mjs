@@ -10,7 +10,7 @@
 // transport (Neon HTTP vs local WASM) is substituted. The DATABASE_URL
 // value is never used to open a network connection.
 export function neon(_url) {
-  return async function sql(strings, ...params) {
+  async function sql(strings, ...params) {
     const db = globalThis.__e2eDb
     if (!db) throw new Error("E2E harness: disposable Postgres not initialised")
     let text = strings[0]
@@ -22,4 +22,16 @@ export function neon(_url) {
     const result = await db.query(text, values)
     return result.rows
   }
+  // Parity with @neondatabase/serverless: sql.query(text, params)
+  // returns the rows array (used for the shared guarded-completion
+  // and owner-promotion SQL constants in lib/auth-flow.ts).
+  sql.query = async function query(text, params = []) {
+    const db = globalThis.__e2eDb
+    if (!db) throw new Error("E2E harness: disposable Postgres not initialised")
+    const values = params.map((param) =>
+      param instanceof Date ? param.toISOString() : param)
+    const result = await db.query(text, values)
+    return result.rows
+  }
+  return sql
 }
