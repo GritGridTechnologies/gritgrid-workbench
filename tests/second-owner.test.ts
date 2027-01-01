@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs"
 import { register } from "node:module"
 import test from "node:test"
 import {
-  OWNER_PROMOTION_SQL, OWNER_CHANGE_INITIATE_SQL, SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
+  OWNER_PROMOTION_SQL, OWNER_CHANGE_INITIATE_SQL, OWNER_GOVERNANCE_LOCK_SQL,
+  SESSION_ISSUE_SQL, PASSWORD_RESET_COMPLETION_SQL,
   LOGIN_OTP_MINT_SQL, SIGNUP_OTP_MINT_SQL, FORGOT_RESET_MINT_SQL,
   FORCED_RESET_MINT_SQL, APPROVAL_TOKEN_MINT_SQL, DECISION_APPLY_SQL,
   ownerPromotionDecision,
@@ -112,14 +113,22 @@ let reqSeq = 0
 async function promote(db: any, actorId: string, targetId: string): Promise<OwnerPromotionRow> {
   reqSeq += 1
   const reqId = `REQ-${reqSeq}`
-  const init = (await db.query(OWNER_CHANGE_INITIATE_SQL,
+  // Mirror runOwnerGovernance(): advisory lock as a separate first
+  // transaction statement, governance statement second, so its
+  // counts snapshot is taken after the lock wait (GPT P1, PR #74).
+  const gov = (text: string, params: unknown[]) =>
+    db.transaction(async (tx: any) => {
+      await tx.query(OWNER_GOVERNANCE_LOCK_SQL)
+      return tx.query(text, params)
+    })
+  const init = (await gov(OWNER_CHANGE_INITIATE_SQL,
     [reqId, `AUD-i${reqSeq}`, actorId, targetId, "promote"])).rows[0] as any
   if (!init.initiated) {
     return { ...init, promoted: false, revoked_sessions: 0,
       invalidated_approval_tokens: 0, consumed_otps: 0, invalidated_resets: 0 }
   }
   await db.query("UPDATE workbench_owner_change_requests SET not_before = NOW() - interval '1 minute' WHERE id = $1", [reqId])
-  const result = await db.query(OWNER_PROMOTION_SQL, [actorId, targetId, reqId, `AUD-e${reqSeq}`])
+  const result = await gov(OWNER_PROMOTION_SQL, [actorId, targetId, reqId, `AUD-e${reqSeq}`])
   return result.rows[0] as OwnerPromotionRow
 }
 
