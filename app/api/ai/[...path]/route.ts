@@ -262,7 +262,7 @@ async function handle(
       )
     }
     // Read 429 passes through (mutations were converted above). Forward
-    // a strictly numeric Retry-After (delta-seconds) so the UI can wait;
+    // a strictly numeric Retry-After (delta-seconds, clamped 1-300s) so the UI can wait;
     // any other upstream header/value is dropped, never copied verbatim.
     const retryAfter = response.status === 429 ? response.headers.get("Retry-After") : null
     return new NextResponse(payload, {
@@ -270,7 +270,7 @@ async function handle(
       headers: {
         ...noStore,
         ...(retryAfter !== null && /^\d{1,6}$/.test(retryAfter.trim())
-          ? { "Retry-After": retryAfter.trim() }
+          ? { "Retry-After": String(Math.min(300, Math.max(1, Number(retryAfter.trim())))) }
           : {}),
         // Deliberately no X-Workbench-Pre-Forward: upstream headers are
         // never copied, so a forwarded response cannot spoof pre-forward.
