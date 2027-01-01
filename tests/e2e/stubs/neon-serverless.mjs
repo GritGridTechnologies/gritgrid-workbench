@@ -25,9 +25,18 @@ export function neon(_url) {
   // Parity with @neondatabase/serverless: sql.query(text, params)
   // returns the rows array (used for the shared guarded-completion
   // and owner-promotion SQL constants in lib/auth-flow.ts).
-  sql.query = async function query(text, params = []) {
+  // Fail closed on shapes this harness cannot faithfully reproduce:
+  // a third options argument (real Neon query options would otherwise
+  // be silently dropped, masking divergence) and non-array params.
+  sql.query = async function query(text, params = [], options) {
     const db = globalThis.__e2eDb
     if (!db) throw new Error("E2E harness: disposable Postgres not initialised")
+    if (options !== undefined) {
+      throw new Error("E2E harness: sql.query options are not supported by the PGlite stub")
+    }
+    if (typeof text !== "string" || !Array.isArray(params)) {
+      throw new Error("E2E harness: sql.query requires (text: string, params: array)")
+    }
     const values = params.map((param) =>
       param instanceof Date ? param.toISOString() : param)
     const result = await db.query(text, values)
