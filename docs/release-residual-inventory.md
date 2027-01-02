@@ -52,11 +52,24 @@ checksum, idempotent reapply, stepwise rollback, dump restore)
 and unit regressions including superseded-0005 checksum refusal.
 Not proven: see §2.
 
-## 2. Two-connection PostgreSQL proof (owed)
+## 2. Two-connection PostgreSQL proof (harness WB112)
 
 PGlite is single-connection WASM; it does not prove true
-two-connection behaviour. Still owed on a disposable real
-PostgreSQL (never production):
+two-connection behaviour. WB112 adds
+`scripts/two-connection-pg-proof.mjs`
+(`npm run test:pg-two-connection`): disposable-only (loopback
+host, disposable/proof/test database name, explicit
+`WB_DISPOSABLE_PG_CONFIRM=disposable-only`, refuses a database
+already holding `workbench_*` tables, never `DATABASE_URL`),
+applies migrations 0001–0009 to the fresh disposable database,
+then runs the production SQL constants over two real connections:
+governance advisory-lock blocking/release, outbox `SKIP LOCKED`
+claim exactly-one-of-two, and 25 concurrent step-up reserves
+yielding counts exactly 1..25. It is not part of `test:unit`/CI;
+CI green does not claim the proof ran — only a recorded harness
+run against a disposable PostgreSQL counts. Still owed beyond
+the harness scenarios, on a disposable real PostgreSQL (never
+production):
 
 - Concurrent governance transitions under the advisory lock
   (promotion/demotion races, cap-2 reservation).
