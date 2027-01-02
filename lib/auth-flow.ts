@@ -2037,30 +2037,26 @@ export function outboxRowIdForEventRecipient(
 export function providerIdempotencyKeyForOutboxRow(rowId: string): string {
   return `wb-outbox-${createHash("sha256").update(rowId, "utf8").digest("hex")}`
 }
-/** WB103/WB107 reset fallback kill, scoped to the failed reset's
- * issuance boundary: only FORGOT_PASSWORD resets issued no later
- * than the failed one are killed, plus the failed row itself --
- * a concurrently minted, mailed newer token is never revoked.
- * WB107 same-timestamp tie-breaker: at exactly the failed
- * created_at, expires_at (mint time + fixed TTL) orders issuance,
- * so an earlier-expiring same-timestamp token is killed and a
- * later-expiring one preserved. A token identical in BOTH
- * created_at and expires_at is indistinguishable from a concurrent
- * newer token and is preserved -- that is the stated bound of
- * this fallback, not broader-kill completeness; such a token
- * still dies at its short expiry or on next mint invalidation.
- * Params: userId,failedResetId. */
+/** WB103/WB107/WB108 reset fallback kill, scoped to the failed
+ * reset's issuance boundary: only FORGOT_PASSWORD resets issued
+ * no later than the failed one are killed, plus the failed row
+ * itself -- a concurrently minted, mailed newer token is never
+ * revoked. WB108 (GPT 8305361980 P2): ordering is the durable
+ * issuance_seq identity (migration 0009), never timestamps, so
+ * an older sibling with identical created_at AND expires_at is
+ * killed and a newer identical sibling preserved. Pre-0009
+ * unused resets were invalidated by the migration itself, so no
+ * live row lacks a trustworthy order. Params: userId,failedResetId. */
 export const RESET_KILL_FALLBACK_SQL = `
 WITH boundary AS (
-  SELECT created_at, expires_at FROM workbench_password_resets
+  SELECT issuance_seq FROM workbench_password_resets
   WHERE id = $2
 )
 UPDATE workbench_password_resets r SET used_at = NOW()
 FROM boundary b
 WHERE r.user_id = $1 AND r.purpose = 'FORGOT_PASSWORD'
   AND r.used_at IS NULL
-  AND (r.id = $2 OR r.created_at < b.created_at
-       OR (r.created_at = b.created_at AND r.expires_at < b.expires_at))
+  AND r.issuance_seq <= b.issuance_seq
 RETURNING r.id`
 /** WB107 existing deterministic outbox row (Astra #103 blocker 3):
  * a conflict on insert must not blanket-report sent:false. The

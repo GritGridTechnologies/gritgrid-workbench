@@ -90,7 +90,7 @@ async function userRow(email: string) {
 before(async () => {
   db = new PGlite()
   ;(globalThis as any).__e2eDb = db
-  for (const name of ["0001_auth_schema", "0002_password_reset_purpose", "0003_signup_email_verification", "0004_owner_promotion_audit", "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity", "0008_event_identity_check"]) {
+  for (const name of ["0001_auth_schema", "0002_password_reset_purpose", "0003_signup_email_verification", "0004_owner_promotion_audit", "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity", "0008_event_identity_check", "0009_reset_issuance_order"]) {
     await db.exec(
       readFileSync(new URL(`../../db/migrations/${name}.sql`, import.meta.url), "utf8"),
     )

@@ -670,7 +670,8 @@ test("WB103 reset fallback kill preserves newer token", async () => {
     await db.exec(`CREATE TABLE workbench_password_resets (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL,
       used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL,
-      expires_at TIMESTAMPTZ NOT NULL)`)
+      expires_at TIMESTAMPTZ NOT NULL,
+      issuance_seq BIGINT GENERATED ALWAYS AS IDENTITY)`)
     await db.query(`INSERT INTO workbench_password_resets
       (id,user_id,purpose,used_at,created_at,expires_at) VALUES
       ('old','u1','FORGOT_PASSWORD',NULL,NOW()-interval '2 hours',NOW()-interval '105 minutes'),
@@ -728,7 +729,7 @@ test("WB104 provider idempotency key identical initial and retry, bounded digest
   assert.doesNotMatch(server, /idempotencyKey: row\.id/)
 })
 
-test("WB107 reset fallback same-timestamp expires_at tie-breaker", async () => {
+test("WB107/WB108 reset fallback issuance order at identical timestamps", async () => {
   const flow = await import("../lib/auth-flow.ts") as any
   const { PGlite } = await import("@electric-sql/pglite")
   const db = new PGlite()
@@ -736,18 +737,23 @@ test("WB107 reset fallback same-timestamp expires_at tie-breaker", async () => {
     await db.exec(`CREATE TABLE workbench_password_resets (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL,
       used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL,
-      expires_at TIMESTAMPTZ NOT NULL)`)
-    // All same created_at as failed: earlier expiry = minted earlier
-    // (kill), later expiry = concurrent newer (preserve), identical
-    // created+expires = indistinguishable accepted residual (preserve,
-    // never claim broader-kill completeness for it).
+      expires_at TIMESTAMPTZ NOT NULL,
+      issuance_seq BIGINT GENERATED ALWAYS AS IDENTITY)`)
+    // WB108: issuance_seq (insertion order here) is the durable
+    // discriminator. Rows inserted before 'failed' are older and
+    // killed even at identical created+expires; rows inserted after
+    // are newer and preserved. Insert failed first among equals is
+    // NOT the order below: same-earlier/same-equal precede it via
+    // explicit seq values in the INSERT column list.
+    // Insertion order = issuance_seq order: older/same-earlier/
+    // same-equal issued before failed; same-later/newer after it.
     await db.query(`INSERT INTO workbench_password_resets
       (id,user_id,purpose,used_at,created_at,expires_at) VALUES
-      ('failed','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
-      ('same-earlier','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z'),
-      ('same-later','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:16:00Z'),
-      ('same-equal','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
       ('older','u1','FORGOT_PASSWORD',NULL,'2027-01-01T23:00:00Z','2027-01-01T23:15:00Z'),
+      ('same-earlier','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z'),
+      ('same-equal','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
+      ('failed','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
+      ('same-later','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:16:00Z'),
       ('newer','u1','FORGOT_PASSWORD',NULL,'2027-01-02T01:00:00Z','2027-01-02T01:15:00Z'),
       ('forced','u1','FORCED_FIRST_LOGIN',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z'),
       ('other-user','u2','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z')`)
@@ -756,7 +762,7 @@ test("WB107 reset fallback same-timestamp expires_at tie-breaker", async () => {
       "SELECT id, used_at IS NOT NULL AS dead FROM workbench_password_resets ORDER BY id")).rows as any[]
     assert.deepEqual(Object.fromEntries(rows.map((r) => [r.id, r.dead])), {
       failed: true, forced: false, newer: false, older: true,
-      "other-user": false, "same-earlier": true, "same-equal": false,
+      "other-user": false, "same-earlier": true, "same-equal": true,
       "same-later": false,
     })
   } finally { await db.close() }
@@ -833,5 +839,90 @@ test("WB107 dead outbox resurrect SQL fenced to dead rows only", async () => {
       "SELECT id,status,attempts FROM workbench_notification_outbox ORDER BY id")).rows as any[]
     assert.deepEqual(rows.map((r) => [r.id, r.status, r.attempts]),
       [["dead1", "pending", 0], ["pend1", "pending", 0], ["sent1", "sent", 1]])
+  } finally { await db.close() }
+})
+
+test("WB108 durable issuance_seq orders identical-timestamp resets", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const { readFileSync } = await import("node:fs")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE public.workbench_schema_migrations (
+        version INT PRIMARY KEY, name TEXT NOT NULL);
+      CREATE TABLE public.workbench_password_resets (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL,
+        purpose TEXT NOT NULL, used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL);
+      INSERT INTO public.workbench_password_resets
+        (id,user_id,token_hash,purpose,used_at,created_at,expires_at) VALUES
+        ('legacy-live','u1','h1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
+        ('legacy-used','u1','h2','FORGOT_PASSWORD','2027-01-02T00:05:00Z','2027-01-02T00:00:00Z','2027-01-02T00:15:00Z')`)
+    await db.exec(readFileSync(new URL(
+      "../db/migrations/0009_reset_issuance_order.sql", import.meta.url), "utf8"))
+    // Legacy unused reset: issuance order unknowable -> invalidated
+    // fail-closed by the migration, never guessed.
+    const legacy = (await db.query(
+      "SELECT id, used_at IS NOT NULL AS dead, issuance_seq FROM public.workbench_password_resets ORDER BY id")).rows as any[]
+    assert.deepEqual(legacy.map((r) => [r.id, r.dead]), [
+      ["legacy-live", true], ["legacy-used", true]])
+    assert.ok(legacy.every((r) => r.issuance_seq !== null))
+    // Identical created_at AND expires_at: only issuance_seq orders
+    // them. Insert older, failed, newer in issuance order.
+    for (const [id, user, purpose] of [
+      ["same-older", "u1", "FORGOT_PASSWORD"],
+      ["failed", "u1", "FORGOT_PASSWORD"],
+      ["same-newer", "u1", "FORGOT_PASSWORD"],
+      ["forced", "u1", "FORCED_FIRST_LOGIN"],
+      ["other-user", "u2", "FORGOT_PASSWORD"],
+    ] as const)
+      await db.query(`INSERT INTO public.workbench_password_resets
+        (id,user_id,token_hash,purpose,created_at,expires_at)
+        VALUES ($1,$2,'h',$3,'2027-01-02T01:00:00Z','2027-01-02T01:15:00Z')`,
+        [id, user, purpose])
+    const seqs = (await db.query(
+      "SELECT id, issuance_seq FROM public.workbench_password_resets WHERE id LIKE 'same-%' OR id='failed' ORDER BY issuance_seq")).rows as any[]
+    assert.deepEqual(seqs.map((r) => r.id), ["same-older", "failed", "same-newer"])
+    await db.query(flow.RESET_KILL_FALLBACK_SQL, ["u1", "failed"])
+    const rows = (await db.query(
+      "SELECT id, used_at IS NOT NULL AS dead FROM public.workbench_password_resets ORDER BY id")).rows as any[]
+    assert.deepEqual(Object.fromEntries(rows.map((r) => [r.id, r.dead])), {
+      failed: true, forced: false, "legacy-live": true,
+      "legacy-used": true, "other-user": false,
+      "same-newer": false, "same-older": true,
+    })
+  } finally { await db.close() }
+})
+
+test("WB108 resurrected outbox row claimable only after retry delay", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_notification_outbox (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+      attempts INT NOT NULL DEFAULT 0, claim_token TEXT,
+      claimed_at TIMESTAMPTZ, last_reason TEXT, event_id TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      next_attempt_at TIMESTAMPTZ)`)
+    await db.query(`INSERT INTO workbench_notification_outbox
+      (id,kind,recipient,subject,body,status,attempts,event_id)
+      VALUES ('dead1','owner-change','o@example.test','s','b','dead',5,'evt-1')`)
+    const resurrected = await db.query(
+      flow.NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, ["dead1"])
+    assert.equal(resurrected.rows.length, 1)
+    // Crash-before-resend window: not claimable before the delay.
+    const early = await db.query(flow.NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-early"])
+    assert.equal(early.rows.length, 0, "unclaimable before retry delay")
+    // Delay elapsed: claimable exactly once.
+    await db.query(`UPDATE workbench_notification_outbox
+      SET next_attempt_at = NOW() - interval '1 second' WHERE id = 'dead1'`)
+    const due = await db.query(flow.NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-due"])
+    assert.deepEqual(due.rows.map((r: any) => r.id), ["dead1"])
+    const again = await db.query(flow.NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-again"])
+    assert.equal(again.rows.length, 0, "claimed row not re-claimable inside lease")
   } finally { await db.close() }
 })

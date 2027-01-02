@@ -1,6 +1,6 @@
 {
-  "version": 8,
-  "migration": "0008_event_identity_check",
+  "version": 9,
+  "migration": "0009_reset_issuance_order",
   "migrations": [
     {
       "version": 1,
@@ -33,6 +33,10 @@
     {
       "version": 8,
       "name": "0008_event_identity_check"
+    },
+    {
+      "version": 9,
+      "name": "0009_reset_issuance_order"
     }
   ],
   "requiredTables": [
@@ -63,7 +67,8 @@
       "token_hash",
       "purpose",
       "expires_at",
-      "used_at"
+      "used_at",
+      "issuance_seq"
     ],
     "workbench_login_otps": [
       "id",

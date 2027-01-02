@@ -20,11 +20,12 @@ const migration0005 = read("db/migrations/0005_decision_audit_outbox.sql")
 const migration0006 = read("db/migrations/0006_outbox_stepup_audit.sql")
 const migration0007 = read("db/migrations/0007_outbox_event_identity.sql")
 const migration0008 = read("db/migrations/0008_event_identity_check.sql")
+const migration0009 = read("db/migrations/0009_reset_issuance_order.sql")
 
 test("manifest is the single version source for app and scripts", () => {
   assert.equal(EXPECTED_AUTH_SCHEMA_VERSION, manifest.version)
-  assert.equal(manifest.version, 8)
-  assert.equal(manifest.migration, "0008_event_identity_check")
+  assert.equal(manifest.version, 9)
+  assert.equal(manifest.migration, "0009_reset_issuance_order")
   assert.deepEqual(manifest.migrations, [
     { version: 1, name: "0001_auth_schema" },
     { version: 2, name: "0002_password_reset_purpose" },
@@ -34,6 +35,7 @@ test("manifest is the single version source for app and scripts", () => {
     { version: 6, name: "0006_outbox_stepup_audit" },
     { version: 7, name: "0007_outbox_event_identity" },
     { version: 8, name: "0008_event_identity_check" },
+    { version: 9, name: "0009_reset_issuance_order" },
   ])
   // Each migration records exactly its manifest version.
   assert.match(migration, /VALUES \(1, '0001_auth_schema'\)/)
@@ -47,11 +49,14 @@ test("manifest is the single version source for app and scripts", () => {
   assert.match(migration0008, /VALUES \(8, '0008_event_identity_check'\)/)
   assert.match(migration0008, /workbench_notification_outbox_event_id_check/)
   assert.match(migration0008, /SET event_id = NULL/)
+  assert.match(migration0009, /VALUES \(9, '0009_reset_issuance_order'\)/)
+  assert.match(migration0009, /issuance_seq BIGINT GENERATED ALWAYS AS IDENTITY/)
+  assert.ok(manifest.requiredColumns.workbench_password_resets.includes("issuance_seq"))
   assert.ok(manifest.requiredColumns.workbench_notification_outbox.includes("event_id"))
 })
 
 test("canonical migration defines every required table and column", () => {
-  const allMigrations = migration + migration0002 + migration0003 + migration0004 + migration0005 + migration0006 + migration0007 + migration0008
+  const allMigrations = migration + migration0002 + migration0003 + migration0004 + migration0005 + migration0006 + migration0007 + migration0008 + migration0009
   for (const table of manifest.requiredTables) {
     assert.match(allMigrations, new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(`), table)
   }
@@ -254,7 +259,7 @@ test("WB105 repair reapply: 0005 reapply on v8 DB with step-up audit rows does n
   const { PGlite } = await import("@electric-sql/pglite")
   const db = new PGlite()
   try {
-    for (const m of [migration, migration0002, migration0003, migration0004, migration0005, migration0006, migration0007, migration0008])
+    for (const m of [migration, migration0002, migration0003, migration0004, migration0005, migration0006, migration0007, migration0008, migration0009])
       await db.exec(m)
     await db.query(
       `INSERT INTO workbench_owner_audit (id, actor_id, target_id, action, detail) VALUES
@@ -291,7 +296,7 @@ test("WB106 disposable DB with superseded 0005 checksum: runner ledger check ref
   const db = new PGlite()
   try {
     const files = [migration, migration0002, migration0003, migration0004,
-      migration0005, migration0006, migration0007, migration0008]
+      migration0005, migration0006, migration0007, migration0008, migration0009]
     for (const m of files) await db.exec(m)
     // Record checksums exactly as the runner does (sha256 of file
     // text), except version 5 carries the superseded pre-WB105
@@ -313,7 +318,7 @@ test("WB106 disposable DB with superseded 0005 checksum: runner ledger check ref
       return (await db.query(text, values)).rows
     }
     const state = await readAuthSchemaState(sql)
-    assert.equal(state.appliedVersion, 8)
+    assert.equal(state.appliedVersion, 9)
     assert.deepEqual(state.missingObjects, [])
     for (const forApply of [true, false])
       assert.match(
@@ -335,11 +340,11 @@ test("WB106 disposable DB with superseded 0005 checksum: runner ledger check ref
     assert.equal(migrationLedgerError(currentRows,
       { checksums: fileChecksums, forApply: true }), null)
     // Refusal edited nothing: ledger still records the superseded
-    // checksum, all 8 rows, and the final (0006) audit vocabulary
+    // checksum, all 9 rows, and the final (0006) audit vocabulary
     // still governs existing/new rows.
     const ledger = await db.query(
       "SELECT version, checksum FROM public.workbench_schema_migrations ORDER BY version")
-    assert.equal(ledger.rows.length, 8)
+    assert.equal(ledger.rows.length, 9)
     assert.equal((ledger.rows[4] as any).checksum, SUPERSEDED_0005_CHECKSUM)
     await db.query(
       "INSERT INTO workbench_owner_audit (id, actor_id, target_id, action) VALUES ('A-SU','o1','o1','step-up-failed')")
