@@ -6,7 +6,13 @@ export const revalidate = 0
 export const maxDuration = 60
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0", "Referrer-Policy": "no-referrer" }
 import { retryNotificationOutbox } from "@/lib/auth-server"
-import { handleOutboxRetryCron } from "@/lib/cron-outbox-retry"
+import {
+  createOutboxRetryCronRateLimiter, handleOutboxRetryCron,
+} from "@/lib/cron-outbox-retry"
+
+// WB118: per-instance rate-limit/lockout state (see lib docs;
+// not a durable/distributed limiter).
+const cronRateLimiter = createOutboxRetryCronRateLimiter()
 
 /**
  * WB114/WB115: authenticated outbox-retry cron endpoint, DISABLED
@@ -22,6 +28,7 @@ export async function GET(request: Request) {
     secret: process.env.CRON_SECRET,
     enabled: process.env.WORKBENCH_OUTBOX_RETRY_CRON_ENABLED,
     retry: retryNotificationOutbox,
+    limiter: cronRateLimiter,
     // WB116: dead-letter alerting disabled unless exactly "true";
     // default sink is one structured counts-only server log line.
     alertEnabled: process.env.WORKBENCH_DEAD_LETTER_ALERT_ENABLED,

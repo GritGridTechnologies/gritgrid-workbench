@@ -105,13 +105,19 @@ identical 401 (no secret/configuration oracle), the handler is
 integration-tested with injected env/retry, `maxDuration` is
 declared (60; provider plan limit to verify before scheduling),
 and the two-connection proof harness refuses PG environment
-fallback. Rate-limit/lockout for the route remains owed before
-scheduling.
+fallback.
+WB118 adds per-instance route rate-limit/lockout: 10 gate
+failures in 5 minutes lock the route for 5 minutes (identical
+401 for correct and incorrect secrets during lockout), a gate
+pass clears failures, and authorized runs are limited to one
+per 30 seconds. This is in-memory per server instance, not a
+durable/distributed limiter, and must not be claimed as one.
 WB116 adds dead-letter alerting (disabled by default, counts-only
 structured log, `WORKBENCH_DEAD_LETTER_ALERT_ENABLED` exactly
 `true` to enable) and `docs/outbox-dead-letter-runbook.md`.
 External paging/email alerting is not wired. Still owed before
-release: route rate-limit/lockout and the schedule itself —
+release: the schedule itself and a durable/distributed limiter
+if multi-instance guarantees are required —
 scheduling and any external alert channel are provider changes
 needing owner approval; this inventory does not schedule
 anything and no secret value belongs in GitHub or chat.

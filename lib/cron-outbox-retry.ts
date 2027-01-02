@@ -45,6 +45,68 @@ export function evaluateOutboxRetryCron(input: {
   return { ok: true }
 }
 
+
+/**
+ * WB118: route rate-limit/lockout (GPT/Astra #114/#115 residual).
+ * In-memory per server instance -- defence in depth only, NOT a
+ * durable/distributed limiter: serverless instances each hold
+ * their own state, so this bounds guessing/hammering per instance
+ * and must not be claimed as a global guarantee. The route stays
+ * disabled/unscheduled; enabling/scheduling remains owner-gated.
+ *
+ * - 10 gate failures inside 5 minutes lock the route for
+ *   5 minutes. During lockout EVERY request, correct secret or
+ *   not, gets the identical 401 (no secret-validity oracle), and
+ *   attempts during lockout do not extend it.
+ * - A successful gate pass clears the failure count.
+ * - Authorized runs are limited to one per 30 seconds (429 only
+ *   after the gate passes, so unauthenticated callers learn
+ *   nothing new); a failed retry still consumes the slot so a
+ *   broken database cannot be hammered.
+ * Trade-off, accepted for a disabled/manual route: an attacker
+ * who can reach the route can keep it locked by failing 10x per
+ * lockout period, delaying retries (rows stay queued/dead for
+ * the runbook). Availability of this route is worth less than
+ * bounding secret guessing.
+ */
+export const OUTBOX_RETRY_CRON_MAX_FAILURES = 10
+export const OUTBOX_RETRY_CRON_FAILURE_WINDOW_MS = 5 * 60_000
+export const OUTBOX_RETRY_CRON_LOCKOUT_MS = 5 * 60_000
+export const OUTBOX_RETRY_CRON_MIN_RUN_INTERVAL_MS = 30_000
+
+export type OutboxRetryCronRateLimiter = {
+  isLocked: (nowMs: number) => boolean
+  recordFailure: (nowMs: number) => void
+  recordGatePass: () => void
+  tryAcquireRun: (nowMs: number) => boolean
+}
+
+export function createOutboxRetryCronRateLimiter(): OutboxRetryCronRateLimiter {
+  let failures: number[] = []
+  let lockedUntilMs = 0
+  let lastRunMs = Number.NEGATIVE_INFINITY
+  return {
+    isLocked: (nowMs) => nowMs < lockedUntilMs,
+    recordFailure: (nowMs) => {
+      if (nowMs < lockedUntilMs) return
+      failures = failures.filter(
+        (t) => nowMs - t < OUTBOX_RETRY_CRON_FAILURE_WINDOW_MS)
+      failures.push(nowMs)
+      if (failures.length >= OUTBOX_RETRY_CRON_MAX_FAILURES) {
+        lockedUntilMs = nowMs + OUTBOX_RETRY_CRON_LOCKOUT_MS
+        failures = []
+      }
+    },
+    recordGatePass: () => { failures = [] },
+    tryAcquireRun: (nowMs) => {
+      if (nowMs - lastRunMs < OUTBOX_RETRY_CRON_MIN_RUN_INTERVAL_MS)
+        return false
+      lastRunMs = nowMs
+      return true
+    },
+  }
+}
+
 export type OutboxRetryCounts = { claimed: number; sent: number; dead: number }
 
 /**
@@ -89,6 +151,8 @@ export async function handleOutboxRetryCron(input: {
   enabled: string | undefined
   retry: (batch: number) => Promise<OutboxRetryCounts>
   alertEnabled?: string | undefined
+  limiter?: OutboxRetryCronRateLimiter
+  nowMs?: number
   onDeadLetter?: (alert: DeadLetterAlert) => void | Promise<void>
 }): Promise<{
   status: number
@@ -96,9 +160,19 @@ export async function handleOutboxRetryCron(input: {
     | { ok: true; claimed: number; sent: number; dead: number; alerted: boolean }
     | { ok: false; reason: string }
 }> {
+  const nowMs = input.nowMs ?? Date.now()
   const verdict = evaluateOutboxRetryCron(input)
-  if (!verdict.ok)
+  // WB118: lockout denial is identical for correct and incorrect
+  // secrets; gate failures feed the limiter, a pass clears it.
+  if (input.limiter?.isLocked(nowMs))
+    return { status: 401, body: { ok: false, reason: "unauthorized" } }
+  if (!verdict.ok) {
+    input.limiter?.recordFailure(nowMs)
     return { status: verdict.status, body: { ok: false, reason: verdict.reason } }
+  }
+  input.limiter?.recordGatePass()
+  if (input.limiter && !input.limiter.tryAcquireRun(nowMs))
+    return { status: 429, body: { ok: false, reason: "rate-limited" } }
   try {
     const result = await input.retry(OUTBOX_RETRY_CRON_BATCH)
     let alerted = false
