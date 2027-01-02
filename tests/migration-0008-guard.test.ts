@@ -76,7 +76,7 @@ async function migratedDb(upto0008 = false) {
     "0003_signup_email_verification", "0004_owner_promotion_audit",
     "0005_decision_audit_outbox", "0006_outbox_stepup_audit",
     "0007_outbox_event_identity"]
-  if (upto0008) names.push("0008_event_identity_check")
+  if (upto0008) names.push("0008_event_identity_check", "0009_reset_issuance_order")
   for (const m of names) await db.exec(read(`db/migrations/${m}.sql`))
   return db
 }
@@ -210,7 +210,7 @@ test("R585-2 readAuthSchemaState pins public under shadow search_path", async ()
       return r.rows
     }
     const state = await readAuthSchemaState(sql)
-    assert.equal(state.appliedVersion, 8,
+    assert.equal(state.appliedVersion, 9,
       "public ledger read, not shadow version 99")
     assert.ok(state.tables.has("workbench_notification_outbox"),
       "public tables visible under shadow search_path")
@@ -260,7 +260,7 @@ test("R581-1146-3 migration ledger contiguity/name/duplicate/checksum guards", a
     rows([[1, "0001_auth_schema", null]]), { checksums }), null)
   // Unknown/future version: structural read tolerates a contiguous
   // newer ledger, but apply from this checkout must refuse it.
-  const future = [...good, { version: 9, name: "0009_future", checksum: null }]
+  const future = [...good, { version: 10, name: "0010_future", checksum: null }]
   assert.equal(lib.migrationLedgerError(future), null)
   assert.match(lib.migrationLedgerError(future, { forApply: true }),
     /unknown|newer|future/i)
@@ -278,7 +278,7 @@ test("R581-1146-3 readAuthSchemaState surfaces ledger error; checksum write is e
     }
     let state = await lib.readAuthSchemaState(sql)
     assert.equal(state.ledgerError, null)
-    assert.equal(state.ledgerRows.length, 8)
+    assert.equal(state.ledgerRows.length, 9)
     // Hole in the ledger: state must fail closed, not read as v8 ok.
     await db.query("DELETE FROM public.workbench_schema_migrations WHERE version=5")
     state = await lib.readAuthSchemaState(sql)
