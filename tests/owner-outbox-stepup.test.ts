@@ -1060,7 +1060,7 @@ test("R551J-1/K-2 recovery: malformed owner or failed send keeps obligation inco
       coveredRecipients: async () => [],
       sendToRecipient: async () => ({ sent: true }),
     })
-    assert.deepEqual(dup, { complete: true, recovered: 1 }, `${healthy} duplicates complete`)
+    assert.deepEqual(dup, { complete: false, recovered: 1 }, `${healthy} duplicate owner identities never falsely complete (R581-1130-3)`)
     // Send throw / sent:false must not finalise (R551K-2).
     for (const send of [
       async () => { throw new Error("outbox down") },
@@ -1076,7 +1076,7 @@ test("R551J-1/K-2 recovery: malformed owner or failed send keeps obligation inco
   }
 })
 
-test("R551J-3 recipient accounting: duplicates complete, malformed target flagged, both directions", async () => {
+test("R551J-3/R581-1130-3 recipient accounting: duplicate owners incomplete, malformed target flagged, both directions", async () => {
   assert.deepEqual(
     classifyRecipients(["A@Example.test", "a@example.test", "bad", null, "b@example.test"]),
     { recipients: ["A@Example.test", "b@example.test"], malformed: 2, duplicates: 1 })
@@ -1088,7 +1088,7 @@ test("R551J-3 recipient accounting: duplicates complete, malformed target flagge
       sendToRecipient: async () => ({ sent: true }),
       sleep: async () => {},
     }, healthy.toUpperCase())
-    assert.equal(dup.incomplete, undefined, `${healthy} duplicates not incomplete`)
+    assert.equal(dup.incomplete, true, `${healthy} duplicate owner identities incomplete (R581-1130-3)`)
     assert.equal(dup.recipients, 2, healthy)
     const sentTo: string[] = []
     const badTarget = await notifyOwnersAndTargetFlow({
@@ -1547,17 +1547,88 @@ test("R585-1 boundary grace requires successor/null current window, both owners"
       }
       // Null current (no live successor row yet) within grace and
       // genuine successor both still notify.
-      for (const currentWindowStart of [
-        null, new Date(windowStart + 900_000).toISOString(),
-      ]) {
+      for (const [currentWindowStart, currentCount] of [
+        [null, null],
+        [new Date(windowStart + 900_000).toISOString(), 1],
+      ] as const) {
         h.notifications.length = 0; h.operational.length = 0
         const deps: any = { ...h.deps,
           reserve: async () => { throw new Error("response lost") },
-          attemptEvidence: async () => ({ ...base, currentWindowStart }) }
+          attemptEvidence: async () => ({ ...base, currentWindowStart, currentCount }) }
         await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r585-1b", deps)
         assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
           `${id} genuine boundary evidence current=${currentWindowStart} notifies`)
       }
     }
   } finally { await h.db.close() }
+})
+
+test("R581-1133 parser invalid-vs-null + currentCount pairing, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      const windowStart = Date.now() - 905_000
+      const marker = { count: 20,
+        window_start: new Date(windowStart).toISOString() }
+      const successor = new Date(windowStart + 900_000).toISOString()
+      const rejectedRows: any[] = [
+        { ...marker, current_count: null, current_window_start: undefined },
+        { ...marker, current_count: null, current_window_start: "" },
+        { ...marker, current_count: null, current_window_start: 42 },
+        { ...marker, current_count: 20, current_window_start: null },
+        { ...marker, current_count: 999, current_window_start: successor },
+        { ...marker, current_count: "1", current_window_start: successor },
+        { ...marker, current_count: undefined, current_window_start: successor },
+      ]
+      for (const row of rejectedRows) {
+        h.notifications.length = 0; h.operational.length = 0
+        const deps: any = { ...h.deps,
+          reserve: async () => { throw new Error("response lost") },
+          attemptEvidence: async () => parseAttemptEvidenceRow(row) }
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r581-1133", deps)
+        assert.equal(h.notifications.length, 0,
+          `${id} malformed evidence row ${JSON.stringify(row)} no alert`)
+        assert.ok(h.operational.some(
+          ([e]) => e === "workbench-stepup-reserve-reconcile-failed"), id)
+      }
+      for (const row of [
+        { ...marker, current_count: null, current_window_start: null },
+        { ...marker, current_count: 1, current_window_start: successor },
+      ]) {
+        h.notifications.length = 0; h.operational.length = 0
+        const deps: any = { ...h.deps,
+          reserve: async () => { throw new Error("response lost") },
+          attemptEvidence: async () => parseAttemptEvidenceRow(row) }
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r581-1133b", deps)
+        assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+          `${id} genuine evidence ${JSON.stringify(row)} notifies`)
+      }
+    }
+  } finally { await h.db.close() }
+})
+
+test("R581-1130-3 shared owner mailbox cannot falsely complete, both directions", async () => {
+  for (const owners of [
+    ["shared@example.test", "SHARED@example.test"],
+    ["SHARED@example.test", "shared@example.test"],
+  ]) {
+    let obligation = false
+    const delivery = await notifyOwnersAndTargetFlow({
+      listOwnerEmails: async () => owners,
+      sendToRecipient: async () => ({ sent: true }),
+      persistIncompleteObligation: async () => { obligation = true; return true },
+      completeIncompleteObligation: async () => true,
+    }, null)
+    assert.equal(delivery.incomplete, true,
+      "duplicate distinct owner rows flagged incomplete, not deduped silently")
+    assert.equal(obligation, true, "durable obligation persisted")
+    const recovery = await recoverOwnerObligationFlow({
+      listOwnerEmails: async () => owners,
+      coveredRecipients: async () => ["shared@example.test"],
+      inFlightRecipients: async () => [],
+      sendToRecipient: async () => ({ sent: true }),
+    })
+    assert.equal(recovery.complete, false,
+      "one shared-address send cannot complete for two owner identities")
+  }
 })

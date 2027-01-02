@@ -252,6 +252,12 @@ export async function notifyOwnersAndTargetFlow(
       // Only malformed rows flag incomplete (R551J-3); duplicate /
       // case-variant rows are ordinary dedupe.
       if (classified.malformed > 0) incomplete = true
+      // R581-1130-3: duplicate owner rows are distinct OWNER
+      // identities sharing one mailbox (DB unique-lower(email)
+      // should prevent this; if it ever appears, one send cannot
+      // prove both owners covered) -- flag incomplete and persist
+      // the durable obligation instead of silently deduping.
+      if (classified.duplicates > 0) incomplete = true
       if (classified.recipients.length === 0)
         throw new Error("no valid owner recipients")
       recipients = dedupeRecipients(
@@ -411,15 +417,19 @@ export async function recoverOwnerObligationFlow(
 ): Promise<{ complete: boolean; recovered: number }> {
   let owners: string[]
   let malformedOwners = 0
+  let duplicateOwners = 0
   try {
     const classified = classifyRecipients(await deps.listOwnerEmails())
     owners = classified.recipients
     malformedOwners = classified.malformed
+    // R581-1130-3: shared-mailbox duplicate owner identities can
+    // never be proven covered by one address send.
+    duplicateOwners = classified.duplicates
   } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
   if (owners.length === 0) {
     deps.onFailure?.(); return { complete: false, recovered: 0 }
   }
-  if (malformedOwners > 0) deps.onFailure?.()
+  if (malformedOwners > 0 || duplicateOwners > 0) deps.onFailure?.()
   // R576F-3: read in-flight BEFORE covered. A row transitioning
   // pending->sent between the two snapshots then appears in at
   // least one set (in-flight first, covered second), so recovery
@@ -447,7 +457,7 @@ export async function recoverOwnerObligationFlow(
   }))
   const sent = results.filter(Boolean).length
   if (sent < missing.length) deps.onFailure?.()
-  return { complete: malformedOwners === 0 &&
+  return { complete: malformedOwners === 0 && duplicateOwners === 0 &&
       awaitingInFlight.length === 0 && sent === missing.length,
     recovered: sent }
 }
@@ -682,14 +692,21 @@ export function parseAttemptEvidenceRow(
   row: { count?: unknown; window_start?: unknown;
          current_count?: unknown; current_window_start?: unknown },
 ): AttemptEvidence {
-  const iso = (v: unknown) => v instanceof Date ? v.toISOString()
-    : typeof v === "string" && v ? v : null
+  // R581-1133-1: preserve SQL NULL vs invalid. Only an exact null
+  // is null (legitimate no-live-successor); undefined/empty/
+  // non-string/unparseable becomes undefined, which grace rejects
+  // as shape-invalid instead of reading as no successor.
+  const iso = (v: unknown): string | null | undefined =>
+    v === null ? null
+    : v instanceof Date && Number.isFinite(v.getTime()) ? v.toISOString()
+    : typeof v === "string" && v && Number.isFinite(Date.parse(v)) ? v
+    : undefined
   return {
     count: row.count as number,
-    windowStart: iso(row.window_start),
-    currentCount: row.current_count === null ||
-        row.current_count === undefined
-      ? null : row.current_count as number,
+    windowStart: iso(row.window_start) ?? null,
+    // Exact null pairs with null window; undefined stays invalid.
+    currentCount: row.current_count === undefined
+      ? undefined : row.current_count as number | null,
     currentWindowStart: iso(row.current_window_start),
   }
 }
@@ -851,10 +868,22 @@ export async function verifyStepUpFlow(
         // not future-dated beyond clock skew. An overlapping
         // current window, a future current window, or an
         // undefined current window is mismatched/stale evidence.
+        // R581-1130-2: currentCount must pair with the current
+        // window shape -- null window requires SQL NULL count; a
+        // successor requires an integer count in the valid
+        // fixed-window range (1..cap; blocked reserves release, so
+        // a settled successor count above cap is bogus evidence).
+        const currentCountValid =
+          evidence.currentWindowStart === null
+            ? evidence.currentCount === null
+            : Number.isInteger(evidence.currentCount) &&
+              (evidence.currentCount as number) >= 1 &&
+              (evidence.currentCount as number) <= STEP_UP_MAX_ATTEMPTS
         const boundaryGrace =
           evidence.count === STEP_UP_MAX_ATTEMPTS &&
           ageMs >= STEP_UP_WINDOW_SECONDS * 1000 &&
           ageMs < STEP_UP_WINDOW_SECONDS * 1000 + GRACE_MS &&
+          currentCountValid &&
           (evidence.currentWindowStart === null ||
            (Number.isFinite(currentMs) &&
             currentMs >= windowMs + STEP_UP_WINDOW_SECONDS * 1000 &&
