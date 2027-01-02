@@ -176,6 +176,52 @@ test("demotion: countersign by other owner + cooling + rotation; promoted owner 
   } finally { await db.close() }
 })
 
+test("R581-1146-2 third owner cannot countersign demote-other without target consent", async () => {
+  const { db, seed, gov, initiate, cool, state } = await govDb()
+  try {
+    // Legacy/direct-DB third owner (cap bypassed outside governance):
+    // initiator owner1 demotes owner2; owner3 is neither initiator
+    // nor target, so owner3 countersigning must not substitute for
+    // target owner2 consent, in either direction.
+    await seed("USR-owner2", "OWNER"); await seed("USR-owner3", "OWNER")
+    for (const [initiator, target, third] of [
+      ["USR-owner1", "USR-owner2", "USR-owner3"],
+      ["USR-owner2", "USR-owner1", "USR-owner3"],
+    ]) {
+      const { reqId, row } = await initiate(initiator, target, "demote")
+      assert.equal(row.initiated, true)
+      const byThird = await gov(OWNER_CHANGE_COUNTERSIGN_SQL,
+        [reqId, id("AUD"), third, id("AUD")])
+      assert.equal(byThird.countersigned, false,
+        `${third} cannot countersign demotion of ${target}`)
+      await cool(reqId)
+      // Even a directly-seeded countersigned row naming the third
+      // owner must not execute without target consent.
+      await db.query(
+        "UPDATE workbench_owner_change_requests SET status='countersigned', countersigner_id=$1 WHERE id=$2",
+        [third, reqId])
+      const done = await gov(OWNER_DEMOTION_SQL,
+        [initiator, target, reqId, id("AUD"), id("AUD")])
+      assert.equal(done.demoted, false,
+        `third-owner countersign cannot execute demotion of ${target}`)
+      assert.equal((await state(target)).role, "OWNER")
+      await gov(OWNER_CHANGE_REJECT_SQL, [reqId, id("AUD"), target, id("AUD")])
+    }
+    // Target consent still works with a third owner present, and
+    // self-demotion countersigned by another owner still works.
+    const consent = await initiate("USR-owner1", "USR-owner2", "demote")
+    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL,
+      [consent.reqId, id("AUD"), "USR-owner2", id("AUD")])).countersigned, true)
+    await cool(consent.reqId)
+    assert.equal((await gov(OWNER_DEMOTION_SQL,
+      ["USR-owner1", "USR-owner2", consent.reqId, id("AUD"), id("AUD")])).demoted, true)
+    const selfReq = await initiate("USR-owner3", "USR-owner3", "demote")
+    assert.equal(selfReq.row.initiated, true)
+    assert.equal((await gov(OWNER_CHANGE_COUNTERSIGN_SQL,
+      [selfReq.reqId, id("AUD"), "USR-owner1", id("AUD")])).countersigned, true)
+  } finally { await db.close() }
+})
+
 test("self-demotion requires other owner countersign; veto/reject during cooling works", async () => {
   const { db, seed, gov, initiate, cool, promoteFully, state } = await govDb()
   try {

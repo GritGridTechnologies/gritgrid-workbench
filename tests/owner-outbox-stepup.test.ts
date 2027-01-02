@@ -1576,7 +1576,8 @@ test("R581-1133 parser invalid-vs-null + currentCount pairing, both owners", asy
         { ...marker, current_count: null, current_window_start: "" },
         { ...marker, current_count: null, current_window_start: 42 },
         { ...marker, current_count: 20, current_window_start: null },
-        { ...marker, current_count: 999, current_window_start: successor },
+        { ...marker, current_count: -1, current_window_start: successor },
+        { ...marker, current_count: 1.5, current_window_start: successor },
         { ...marker, current_count: "1", current_window_start: successor },
         { ...marker, current_count: undefined, current_window_start: successor },
       ]
@@ -1594,6 +1595,13 @@ test("R581-1133 parser invalid-vs-null + currentCount pairing, both owners", asy
       for (const row of [
         { ...marker, current_count: null, current_window_start: null },
         { ...marker, current_count: 1, current_window_start: successor },
+        // R581-1146-1: post-release 0 and transient concurrent-
+        // reserve counts above cap are genuine successor shapes;
+        // the marker count=20 is the alert authority, currentCount
+        // is pairing sanity only (integer >= 0).
+        { ...marker, current_count: 0, current_window_start: successor },
+        { ...marker, current_count: 21, current_window_start: successor },
+        { ...marker, current_count: 999, current_window_start: successor },
       ]) {
         h.notifications.length = 0; h.operational.length = 0
         const deps: any = { ...h.deps,

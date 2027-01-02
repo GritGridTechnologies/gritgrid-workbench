@@ -40,7 +40,7 @@ import {
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
   EXPECTED_AUTH_SCHEMA_VERSION, REQUIRED_AUTH_COLUMNS, REQUIRED_AUTH_TABLES,
-  evaluateAuthSchema, missingAuthObjects,
+  evaluateAuthSchema, migrationLedgerError, missingAuthObjects,
 } from "./auth-schema"
 
 export const SESSION_COOKIE = "gg_session"
@@ -91,15 +91,19 @@ export function verifyAuthSchema() {
       }>
       const columns = new Set(columnRows.map((r) => `${r.table_name}.${r.column_name}`))
       let appliedVersion: number | null = null
+      let ledgerError: string | null = null
       if (tables.has("workbench_schema_migrations")) {
         const rows = (await sql`
-          SELECT version FROM public.workbench_schema_migrations
-          ORDER BY version DESC LIMIT 1`) as Array<{ version: number }>
-        if (rows.length > 0) appliedVersion = Number(rows[0].version)
+          SELECT version, name FROM public.workbench_schema_migrations
+          ORDER BY version ASC`) as Array<{ version: number; name: string }>
+        if (rows.length > 0)
+          appliedVersion = Number(rows[rows.length - 1].version)
+        ledgerError = migrationLedgerError(rows)
       }
       const verdict = evaluateAuthSchema({
         appliedVersion,
         missingObjects: missingAuthObjects(tables, columns),
+        ledgerError,
       })
       if (!verdict.ok) {
         console.error(

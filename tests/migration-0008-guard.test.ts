@@ -217,3 +217,81 @@ test("R585-2 readAuthSchemaState pins public under shadow search_path", async ()
     assert.deepEqual(state.missingObjects, [])
   } finally { await db.close() }
 })
+
+// Astra R581-1146-3 (P4, migration-apply gate): the apply() ledger
+// must be contiguous, single-row per version, name-exact and
+// checksum-consistent before any DDL, and the checksum write must
+// affect exactly one ledger row inside the migration transaction.
+test("R581-1146-3 migration ledger contiguity/name/duplicate/checksum guards", async () => {
+  // @ts-expect-error plain-JS helpers shared with the operator scripts
+  const lib = await import("../scripts/migration-lib.mjs")
+  const rows = (spec: Array<[number, string, string | null]>) =>
+    spec.map(([version, name, checksum]) => ({ version, name, checksum }))
+  const good = rows(lib.AUTH_SCHEMA_MIGRATIONS.map(
+    (m: any) => [m.version, m.name, "a".repeat(64)]))
+  assert.equal(lib.migrationLedgerError(good), null)
+  assert.equal(lib.migrationLedgerError(good.slice(0, 3)), null,
+    "contiguous prefix is a legitimate partial apply")
+  assert.equal(lib.migrationLedgerError([]), null, "fresh database")
+  // Gap: version 8 recorded without 1..7 (or a hole mid-chain).
+  assert.match(lib.migrationLedgerError([good[7]]), /contiguous|gap|missing/i)
+  assert.match(lib.migrationLedgerError(
+    [...good.slice(0, 3), good[4]]), /contiguous|gap|missing/i)
+  // Duplicate row for one version (row-count).
+  assert.match(lib.migrationLedgerError(
+    [...good.slice(0, 2), good[1]]), /duplicate|row/i)
+  // Wrong name for a known version; non-integer version.
+  assert.match(lib.migrationLedgerError(
+    rows([[1, "bogus", null]])), /name/i)
+  assert.match(lib.migrationLedgerError(
+    [{ version: "x", name: "0001_auth_schema", checksum: null }]),
+    /version/i)
+  // Checksum mismatch against the file checksum refuses; a missing
+  // (legacy/manual) checksum is tolerated, a present wrong one is not.
+  const checksums = new Map(lib.AUTH_SCHEMA_MIGRATIONS.map(
+    (m: any) => [m.version, "b".repeat(64)]))
+  assert.match(lib.migrationLedgerError(good, { checksums }), /checksum/i)
+  assert.equal(lib.migrationLedgerError(
+    rows([[1, "0001_auth_schema", null]]), { checksums }), null)
+  // Unknown/future version: structural read tolerates a contiguous
+  // newer ledger, but apply from this checkout must refuse it.
+  const future = [...good, { version: 9, name: "0009_future", checksum: null }]
+  assert.equal(lib.migrationLedgerError(future), null)
+  assert.match(lib.migrationLedgerError(future, { forApply: true }),
+    /unknown|newer|future/i)
+})
+
+test("R581-1146-3 readAuthSchemaState surfaces ledger error; checksum write is exactly-one-row", async () => {
+  // @ts-expect-error plain-JS helpers shared with the operator scripts
+  const lib = await import("../scripts/migration-lib.mjs")
+  const db = await migratedDb(true)
+  try {
+    const sql = async (strings: any, ...values: any[]) => {
+      let text = strings[0]
+      values.forEach((_: any, i: number) => { text += `$${i + 1}` + strings[i + 1] })
+      return (await db.query(text, values)).rows
+    }
+    let state = await lib.readAuthSchemaState(sql)
+    assert.equal(state.ledgerError, null)
+    assert.equal(state.ledgerRows.length, 8)
+    // Hole in the ledger: state must fail closed, not read as v8 ok.
+    await db.query("DELETE FROM public.workbench_schema_migrations WHERE version=5")
+    state = await lib.readAuthSchemaState(sql)
+    assert.match(state.ledgerError, /contiguous|gap|missing/i)
+    assert.equal(lib.evaluateAuthSchema(state).ok, false)
+    await db.query(
+      "INSERT INTO public.workbench_schema_migrations (version,name) VALUES (5,'0005_decision_audit_outbox')")
+    // Checksum write: exactly one matching row updates; a missing
+    // row or duplicate rows raise inside the transaction (rollback).
+    const stmt = lib.checksumLedgerStatement(
+      { version: 5, name: "0005_decision_audit_outbox", checksum: "c".repeat(64) })
+    await db.query(stmt)
+    const written = await db.query(
+      "SELECT checksum FROM public.workbench_schema_migrations WHERE version=5")
+    assert.equal((written.rows[0] as any).checksum, "c".repeat(64))
+    await assert.rejects(db.query(lib.checksumLedgerStatement(
+      { version: 42, name: "0042_nope", checksum: "c".repeat(64) })))
+    assert.throws(() => lib.checksumLedgerStatement(
+      { version: 5, name: "0005_decision_audit_outbox", checksum: "not-hex" }))
+  } finally { await db.close() }
+})

@@ -75,7 +75,13 @@ outstanding reset tokens of either purpose.
    after a successful apply is a checksum-verified no-op. If the
    migration file was edited after being applied, the runner refuses
    on checksum drift — ship schema changes as a new versioned
-   migration, never by editing an applied one.
+   migration, never by editing an applied one. Before any DDL the
+   runner also validates the ledger itself (R581-1146-3): recorded
+   versions must be a contiguous prefix with exactly one row each,
+   manifest-exact names and matching checksums, and no version this
+   checkout does not know; the checksum write must affect exactly
+   one ledger row inside the migration transaction or it rolls
+   back. A corrupt ledger is resolved manually, never auto-repaired.
 4. **Verify**: `npm run db:migrate:check` must exit 0.
 5. **Deploy the application build** that expects this version. Until
    step 3 has run, that build fails closed on auth routes with a clear
