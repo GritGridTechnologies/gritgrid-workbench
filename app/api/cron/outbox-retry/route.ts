@@ -22,6 +22,10 @@ export async function GET(request: Request) {
     secret: process.env.CRON_SECRET,
     enabled: process.env.WORKBENCH_OUTBOX_RETRY_CRON_ENABLED,
     retry: retryNotificationOutbox,
+    // WB116: dead-letter alerting disabled unless exactly "true";
+    // default sink is one structured counts-only server log line.
+    alertEnabled: process.env.WORKBENCH_DEAD_LETTER_ALERT_ENABLED,
+    onDeadLetter: (alert) => console.error(JSON.stringify(alert)),
   })
   if (result.status === 500)
     console.error(JSON.stringify({

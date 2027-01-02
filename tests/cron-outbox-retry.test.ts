@@ -59,7 +59,7 @@ test("WB115 handler integration: injected env/retry, counts only", async () => {
     enabled: "true", retry,
   })
   assert.deepEqual(ok, {
-    status: 200, body: { ok: true, claimed: 3, sent: 2, dead: 1 },
+    status: 200, body: { ok: true, claimed: 3, sent: 2, dead: 1, alerted: false },
   })
   assert.deepEqual(calls, [20])
   // Denials never invoke retry and are indistinguishable.
@@ -101,4 +101,48 @@ test("WB115 route wires handler, bounded, unscheduled", () => {
   assert.match(doc, /retry cron[^.]*manual/i)
   assert.match(doc, /WORKBENCH_OUTBOX_RETRY_CRON_ENABLED/)
   assert.match(doc, /CRON_SECRET/)
+})
+
+test("WB116 dead-letter alert: disabled by default, counts only", async () => {
+  const alerts: unknown[] = []
+  const base = { authorization: `Bearer ${SECRET}`, secret: SECRET,
+    enabled: "true", onDeadLetter: (a: unknown) => { alerts.push(a) } }
+  // Disabled (unset / not exactly "true"): sink never called.
+  for (const alertEnabled of [undefined, "", "false", "TRUE", "1"]) {
+    const r = await handleOutboxRetryCron({ ...base, alertEnabled,
+      retry: async () => ({ claimed: 3, sent: 2, dead: 1 }) })
+    assert.deepEqual(r.body, { ok: true, claimed: 3, sent: 2, dead: 1, alerted: false })
+  }
+  assert.deepEqual(alerts, [])
+  // Enabled + dead>0: exactly one counts-only alert, no content fields.
+  const r = await handleOutboxRetryCron({ ...base, alertEnabled: "true",
+    retry: async () => ({ claimed: 3, sent: 2, dead: 1 }) })
+  assert.deepEqual(r.body, { ok: true, claimed: 3, sent: 2, dead: 1, alerted: true })
+  assert.deepEqual(alerts, [{ event: "workbench-outbox-dead-letter-alert",
+    claimed: 3, sent: 2, dead: 1 }])
+  // Enabled but nothing dead: no alert.
+  const r2 = await handleOutboxRetryCron({ ...base, alertEnabled: "true",
+    retry: async () => ({ claimed: 2, sent: 2, dead: 0 }) })
+  assert.deepEqual(r2.body, { ok: true, claimed: 2, sent: 2, dead: 0, alerted: false })
+  assert.equal(alerts.length, 1)
+  // Alert sink failure never masks a successful retry.
+  const r3 = await handleOutboxRetryCron({ ...base, alertEnabled: "true",
+    onDeadLetter: () => { throw new Error("sink down") },
+    retry: async () => ({ claimed: 1, sent: 0, dead: 1 }) })
+  assert.deepEqual(r3, { status: 200,
+    body: { ok: true, claimed: 1, sent: 0, dead: 1, alerted: false } })
+})
+
+test("WB116 route + runbook: alert env wired, disabled, documented", () => {
+  const route = read("app/api/cron/outbox-retry/route.ts")
+  assert.match(route, /WORKBENCH_DEAD_LETTER_ALERT_ENABLED/)
+  assert.match(route, /onDeadLetter/)
+  const runbook = read("docs/outbox-dead-letter-runbook.md")
+  assert.match(runbook, /disabled by default/i)
+  assert.match(runbook, /WORKBENCH_DEAD_LETTER_ALERT_ENABLED/)
+  assert.match(runbook, /counts only/i)
+  assert.match(runbook, /owner approval/i)
+  const doc = read("docs/release-residual-inventory.md")
+  assert.match(doc, /dead-letter alerting[^.]*disabled/i)
+  assert.match(doc, /outbox-dead-letter-runbook/)
 })
