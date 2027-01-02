@@ -246,6 +246,11 @@ test("R581-1146-3 migration ledger contiguity/name/duplicate/checksum guards", a
   assert.match(lib.migrationLedgerError(
     [{ version: "x", name: "0001_auth_schema", checksum: null }]),
     /version/i)
+  // Exact-type: numeric strings / booleans are not coerced (GPT #96).
+  for (const bad of ["1", true, 1.5, Number.NaN, null, undefined])
+    assert.match(lib.migrationLedgerError(
+      [{ version: bad, name: "0001_auth_schema", checksum: null }]),
+      /version/i, `version ${String(bad)} must refuse`)
   // Checksum mismatch against the file checksum refuses; a missing
   // (legacy/manual) checksum is tolerated, a present wrong one is not.
   const checksums = new Map(lib.AUTH_SCHEMA_MIGRATIONS.map(

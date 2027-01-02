@@ -45,8 +45,8 @@ export function migrationLedgerError(
   const seen = new Set<number>()
   const versions: number[] = []
   for (const row of rows) {
-    const version = Number(row?.version)
-    if (!Number.isInteger(version) || version < 1)
+    const version = row?.version
+    if (typeof version !== "number" || !Number.isInteger(version) || version < 1)
       return `migration ledger has a non-integer version row (${row?.version})`
     if (seen.has(version))
       return `migration ledger has duplicate rows for version ${version}`
