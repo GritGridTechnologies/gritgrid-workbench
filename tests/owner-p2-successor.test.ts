@@ -203,7 +203,7 @@ test("P2-5 outbox claim: only stale pending/failed under attempt cap, leased onc
     // Lease: an immediate second claim gets nothing (claim fenced).
     assert.equal((await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-p2-b"])).rows.length, 0)
     const server = read("lib/auth-server.ts")
-    assert.match(server, /export async function retryNotificationOutbox/)
+    assert.match(server, /export const retryNotificationOutbox/)
     // Post-commit notify failure must not throw/misreport: the
     // notify helpers catch per-recipient failures.
     assert.match(server, /workbench-notify-failed/)

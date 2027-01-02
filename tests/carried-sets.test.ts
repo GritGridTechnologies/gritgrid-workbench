@@ -261,7 +261,10 @@ test("R571O-3 hung owner query is bounded by deadline seam", async () => {
 test("R571U-2/U-3 signup notify persists durable obligation on query failure/breach", () => {
   const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
   assert.match(server, /persistSignupNotifyObligation/)
-  assert.match(server, /OWNER_OBLIGATION_RECIPIENT/)
+  // WB110: obligation recipient handling lives in the entrypoints.
+  assert.match(readFileSync(
+    new URL("../lib/outbox-entrypoints.ts", import.meta.url), "utf8"),
+    /OWNER_OBLIGATION_RECIPIENT/)
 })
 
 test("R571V-3 reset send throw kills minted token, generic return", () => {
@@ -639,7 +642,9 @@ test("WB103 production email honours external AbortSignal; late row fences dupli
   const result = await pending
   assert.equal(result.sent, false); assert.equal(fetchAborted, true)
   const { readFileSync } = await import("node:fs")
-  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  // WB110: sendViaOutbox entrypoint moved to outbox-entrypoints.
+  const server = readFileSync(
+    new URL("../lib/outbox-entrypoints.ts", import.meta.url), "utf8")
   assert.match(server, /sendToRecipient: \(to, signal\)/)
   assert.match(server, /signal\?: AbortSignal/)
   // Late landing after reconcile: next recovery sees in-flight, sends nothing.
@@ -722,9 +727,9 @@ test("WB104 provider idempotency key identical initial and retry, bounded digest
   assert.equal(headers[1]["Idempotency-Key"], initialKey)
   // Both production paths must use the central derivation.
   const { readFileSync } = await import("node:fs")
-  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
-  // WB109: both production paths derive centrally inside the
-  // shared flows (proven end to end in the WB109 test below).
+  const server = readFileSync(new URL("../lib/outbox-entrypoints.ts", import.meta.url), "utf8")
+  // WB109/WB110: both production paths derive centrally inside the
+  // shared flows (proven end to end in the WB109/WB110 tests).
   assert.match(server, /sendViaOutboxFlow\(/)
   assert.match(server, /retryOutboxRowFlow\(/)
   assert.doesNotMatch(server, /id\.replace\(\/\[\^A-Za-z0-9_-\]/)
@@ -809,7 +814,7 @@ test("WB107 existing outbox row sent/pending/failed/dead semantics", async () =>
   // Production wiring: sendViaOutbox resolves existing rows through
   // the seam instead of blanket sent:false.
   const { readFileSync } = await import("node:fs")
-  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  const server = readFileSync(new URL("../lib/outbox-entrypoints.ts", import.meta.url), "utf8")
   assert.match(server, /sendViaOutboxFlow\(/)
   assert.doesNotMatch(server, /reason: "outbox-row-exists"/)
 })
@@ -1014,7 +1019,7 @@ test("WB109 production-path initial+retry+resurrect emit same provider key", asy
     // Wiring: production server uses both flows, no raw-key path;
     // email-core docs no longer claim the raw row id is the key.
     const server = readFileSync(
-      new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+      new URL("../lib/outbox-entrypoints.ts", import.meta.url), "utf8")
     assert.match(server, /sendViaOutboxFlow\(/)
     assert.match(server, /retryOutboxRowFlow\(/)
     assert.doesNotMatch(server, /idempotencyKey: row\.id/)
@@ -1022,5 +1027,90 @@ test("WB109 production-path initial+retry+resurrect emit same provider key", asy
       new URL("../lib/email-core.ts", import.meta.url), "utf8")
     assert.doesNotMatch(emailCore, /Idempotency-Key \(the outbox row id\)/)
     assert.match(emailCore, /providerIdempotencyKeyForOutboxRow/)
+  } finally { await db.close() }
+})
+
+test("WB110 actual server entrypoints initial+retry+resurrect same key", async () => {
+  // GPT 8306270964: invoke the ACTUAL sendViaOutbox /
+  // retryNotificationOutbox entrypoint implementations (the same
+  // factory production auth-server instantiates) with injected
+  // DB/provider boundaries -- not the shared flows directly.
+  const entry = await import("../lib/outbox-entrypoints.ts") as any
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { readFileSync } = await import("node:fs")
+  assert.equal(typeof entry.createOutboxEntrypoints, "function")
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_notification_outbox (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INT NOT NULL DEFAULT 0,
+      claim_token TEXT, claimed_at TIMESTAMPTZ, last_reason TEXT,
+      event_id TEXT, sent_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      next_attempt_at TIMESTAMPTZ)`)
+    const keys: string[] = []
+    let providerOk = false
+    let schemaVerified = 0
+    let cleaned = 0
+    const { sendViaOutbox, retryNotificationOutbox } =
+      entry.createOutboxEntrypoints({
+        database: () => ({
+          query: async (text: string, params: unknown[]) =>
+            (await db.query(text, params as never[])).rows,
+        }),
+        sendEmail: async (_k: string, _to: string, _s: string,
+          _t: string, opts: any) => {
+          keys.push(opts.idempotencyKey)
+          return providerOk ? { sent: true }
+            : { sent: false, reason: "provider-500" }
+        },
+        listOwnerEmails: async () => [],
+        verifySchema: async () => { schemaVerified += 1 },
+        cleanup: async () => { cleaned += 1 },
+        randomUUID: () => crypto.randomUUID(),
+      })
+    const eventId = crypto.randomUUID()
+    const to = `${"b".repeat(120)}@example.test`
+    const id = flow.outboxRowIdForEventRecipient(eventId, to)
+    // Actual initial entrypoint: provider failure, row failed.
+    const initial = await sendViaOutbox(
+      "owner-change", to, "s", "b", eventId)
+    assert.equal(initial.sent, false)
+    assert.deepEqual(keys, [flow.providerIdempotencyKeyForOutboxRow(id)])
+    // Actual retry entrypoint claims due row and resends: same key,
+    // schema verify + cleanup seams exercised, row sent.
+    await db.query(`UPDATE workbench_notification_outbox
+      SET next_attempt_at = NOW() - interval '1 second' WHERE id = $1`, [id])
+    providerOk = true
+    const retry = await retryNotificationOutbox(20)
+    assert.deepEqual(retry, { claimed: 1, sent: 1, dead: 0 })
+    assert.equal(schemaVerified, 1)
+    assert.equal(cleaned, 1)
+    assert.equal(keys.length, 2)
+    assert.equal(keys[1], keys[0], "retry entrypoint same provider key")
+    // Dead-row resurrection through actual initial entrypoint again.
+    await db.query(`UPDATE workbench_notification_outbox
+      SET status='dead', attempts=5, claim_token=NULL WHERE id=$1`, [id])
+    const resurrect = await sendViaOutbox(
+      "owner-change", to, "s", "b", eventId)
+    assert.equal(resurrect.sent, true)
+    assert.equal(keys.length, 3)
+    assert.equal(keys[2], keys[0], "resurrect entrypoint same provider key")
+    const row = (await db.query(
+      "SELECT status FROM workbench_notification_outbox WHERE id=$1",
+      [id])).rows as any[]
+    assert.equal(row[0].status, "sent")
+    // Production auth-server instantiates this factory with the real
+    // Neon database()/sendEmail/verifyAuthSchema seams and exports
+    // the retry entrypoint; no parallel implementation remains.
+    const server = readFileSync(
+      new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+    assert.match(server, /createOutboxEntrypoints\(/)
+    assert.match(server, /export const retryNotificationOutbox/)
+    assert.doesNotMatch(server, /async function sendViaOutbox\(/)
+    assert.doesNotMatch(server, /export async function retryNotificationOutbox/)
   } finally { await db.close() }
 })
