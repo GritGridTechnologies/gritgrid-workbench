@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import test from "node:test"
 
 // @ts-expect-error plain .mjs harness has no type declarations
-import { disposableTargetError, productionSql } from "../scripts/two-connection-pg-proof.mjs"
+import { disposablePgConfig, disposableTargetError, productionSql } from "../scripts/two-connection-pg-proof.mjs"
 
 /**
  * WB112: two-connection PostgreSQL proof harness guards.
@@ -56,6 +56,55 @@ test("WB112 guard accepts only loopback disposable targets", () => {
     }),
     /postgres:/,
   )
+})
+
+test("WB113 guard rejects pg query/fragment target overrides (GPT #112 P1)", () => {
+  // Each of these passed the #112 guard (returned null) while pg
+  // would connect elsewhere: loopback authority, disposable path,
+  // effective target overridden by the query string.
+  for (const suffix of [
+    "?host=evil.example.com",
+    "?hostaddr=203.0.113.9",
+    "?database=production",
+    "?dbname=production",
+    "?sslmode=require&host=evil.example.com",
+    "?options=-csearch_path%3Devil",
+    "#host=evil.example.com",
+  ]) {
+    assert.match(
+      disposableTargetError({
+        ...good,
+        WB_DISPOSABLE_PG_URL: `postgres://postgres@127.0.0.1:55432/wb_disposable_proof${suffix}`,
+      }),
+      /query parameters or a fragment/,
+      suffix,
+    )
+  }
+  // Multi-host authority and encoded separators never validate.
+  for (const url of [
+    "postgres://postgres@127.0.0.1,evil.example.com/wb_disposable_proof",
+    "postgres://postgres@127.0.0.1/wb%5fdisposable%5fproof%3fhost%3devil",
+    "postgres://postgres@127.0.0.1/wb_disposable_proof/extra",
+    "postgres://postgres@127.0.0.1/protestation", // substring, not a segment
+    "postgres://postgres@127.0.0.1/latest", // contains "test", not a segment
+  ]) {
+    assert.notEqual(
+      disposableTargetError({ ...good, WB_DISPOSABLE_PG_URL: url }),
+      null,
+      url,
+    )
+  }
+  // Effective config is explicit and exactly the validated target.
+  assert.deepEqual(disposablePgConfig(good).config, {
+    host: "127.0.0.1",
+    port: 55432,
+    database: "wb_disposable_proof",
+    user: "postgres",
+  })
+  const harness = read("scripts/two-connection-pg-proof.mjs")
+  assert.doesNotMatch(harness, /connectionString/,
+    "pg must never receive the raw connection string")
+  assert.match(harness, /new pg\.Client\(config\)/)
 })
 
 test("WB112 harness runs production SQL over two connections", () => {
