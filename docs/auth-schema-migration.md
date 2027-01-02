@@ -12,6 +12,7 @@ and not the seed scripts.
 | `db/migrations/0004_owner_promotion_audit.sql` | Option C equal-owner governance: owner-change requests + append-only owner audit, version 4 (draft in PR; apply is a separate owner-approved operation) |
 | `db/migrations/0005_decision_audit_outbox.sql` | Actor-named signup-decision + governance-denial audit actions, durable non-secret notification outbox, version 5 (draft in PR #77 successor; apply is a separate owner-approved operation) |
 | `db/migrations/0006_outbox_stepup_audit.sql` | Outbox claim fencing/backoff/dead-letter + durable step-up failure audit (detail column), version 6 (draft in PR #82 successor; apply is a separate owner-approved operation; production retry cron still manual) |
+| `db/migrations/0007_outbox_event_identity.sql` | Outbox `event_id` shared event identity binding incomplete-owner obligations to recipient rows, version 7 (draft in PR #90 successor; apply is a separate owner-approved operation) |
 | `db/auth-schema.json` | Shared manifest: expected version + required tables/columns (read by app and scripts) |
 | `scripts/migrate.mjs` | Explicit runner: preflight, transactional apply, verify, guarded rollback |
 | `workbench_schema_migrations` | Ledger table recording applied version + file checksum |
