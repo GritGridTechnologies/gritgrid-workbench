@@ -286,7 +286,7 @@ test("GPT99 P2 signup non-array owner query persists obligation, never throws", 
     let persisted = 0, sent = 0
     const result = await notifyOwnerOfSignupFlow({
       queryOwners: async () => bad,
-      persistObligation: async () => { persisted += 1 },
+      persistObligation: async () => { persisted += 1; return true },
       sendToOwner: async () => { sent += 1; return { sent: true } },
     })
     assert.equal(result.incomplete, true)
@@ -299,7 +299,7 @@ test("GPT99 P2 signup non-array owner query persists obligation, never throws", 
     const to: string[] = []
     const result = await notifyOwnerOfSignupFlow({
       queryOwners: async () => order.map((email) => ({ email })),
-      persistObligation: async () => { persisted += 1 },
+      persistObligation: async () => { persisted += 1; return true },
       sendToOwner: async (email: string) => { to.push(email); return { sent: true } },
     })
     assert.equal(result.sent, 2)
@@ -332,4 +332,122 @@ test("GPT99 P2 withDeadline clears timer on early settle, still times out hung s
   }
   await assert.rejects(
     withDeadline(new Promise(() => {}), 5), /seam deadline exceeded/)
+})
+
+test("WB101 fault-budget window must canonically equal reservation window, both owners", async () => {
+  const windowStart = new Date().toISOString()
+  const mismatched = new Date(Date.parse(windowStart) - 60_000).toISOString()
+  for (const id of ["owner1", "owner2"]) {
+    let released = 0, notified = 0
+    const result = await verifyStepUpFlow({ ...actor, id }, "password-123", "ctx", stepDeps({
+      reserve: async () => ({ count: 20, windowStart }),
+      comparePassword: async () => { throw new Error("bcrypt down") },
+      reserveFault: async () => ({ count: 1, windowStart: mismatched }),
+      release: async () => { released += 1; return true },
+      notifyThreshold: async () => { notified += 1; return { recipients: 2, sent: 2 } },
+    }) as never)
+    assert.equal(result.ok, false); assert.equal(released, 0); assert.equal(notified, 1)
+  }
+  // Equivalent representation of same instant still releases within budget.
+  let released = 0
+  await verifyStepUpFlow(actor, "password-123", "ctx", stepDeps({
+    reserve: async () => ({ count: 1, windowStart }),
+    comparePassword: async () => { throw new Error("bcrypt down") },
+    reserveFault: async () => ({ count: 1, windowStart: windowStart.replace("Z", "+00:00") }),
+    release: async () => { released += 1; return true },
+  }) as never)
+  assert.equal(released, 1)
+})
+
+test("WB101 obligation persist failure is retried, terminal-signalled, never claimed durable", async () => {
+  const { notifyOwnerOfSignupFlow } = await import("../lib/auth-flow.ts")
+  for (const order of [owners, [...owners].reverse()]) {
+    let attempts = 0; const reasons: string[] = []
+    const result = await notifyOwnerOfSignupFlow({
+      queryOwners: async () => { throw new Error("db down") },
+      persistObligation: async () => { attempts += 1; throw new Error("insert down") },
+      sendToOwner: async () => ({ sent: true }),
+      onFailure: (r: string) => reasons.push(r),
+      sleep: async () => {},
+    } as never)
+    assert.equal(attempts, 3)
+    assert.equal(result.incomplete, true)
+    assert.equal((result as { obligationPersisted?: boolean }).obligationPersisted, false)
+    assert.ok(reasons.includes("obligation-persist-failed-terminal"))
+    void order
+  }
+  // Governance flow: terminal callback fires exactly once after retries.
+  let attempts = 0, terminal = 0
+  const gov = await notifyOwnersAndTargetFlow({
+    listOwnerEmails: async () => { throw new Error("db down") },
+    sendToRecipient: async () => ({ sent: true }),
+    fallbackEmails: owners,
+    persistIncompleteObligation: async () => { attempts += 1; return false },
+    onObligationPersistFailure: () => { terminal += 1 },
+    sleep: async () => {},
+  } as never, null)
+  assert.equal(attempts, 3); assert.equal(terminal, 1); assert.equal(gov.incomplete, true)
+})
+
+test("WB101 recovery seams are deadline-bounded (hung list/inflight/covered/send)", async () => {
+  const hung = () => new Promise<never>(() => {})
+  const base = {
+    listOwnerEmails: async () => owners,
+    coveredRecipients: async () => [],
+    inFlightRecipients: async () => [],
+    sendToRecipient: async () => ({ sent: true }),
+    timeoutMs: 20,
+  }
+  for (const over of [
+    { listOwnerEmails: hung }, { inFlightRecipients: hung },
+    { coveredRecipients: hung }, { sendToRecipient: hung },
+  ]) {
+    const started = Date.now()
+    const result = await recoverOwnerObligationFlow({ ...base, ...over } as never)
+    assert.ok(Date.now() - started < 2000)
+    assert.equal(result.complete, false)
+  }
+})
+
+test("WB101 audit cursor never emits raw invalid timestamp", async () => {
+  const { ownerAuditNextCursor } = await import("../lib/auth-flow.ts")
+  const page = Array.from({ length: 51 }, (_, i) => ({
+    id: `id-${i}`, created_at: "2027-01-02T00:00:00.000Z" }))
+  assert.deepEqual(ownerAuditNextCursor(page, 50),
+    { nextCursor: { createdAt: "2027-01-02T00:00:00.000Z", id: "id-49" }, cursorInvalid: false })
+  page[49] = { id: "id-49", created_at: "not-a-date" }
+  assert.deepEqual(ownerAuditNextCursor(page, 50),
+    { nextCursor: null, cursorInvalid: true })
+  assert.deepEqual(ownerAuditNextCursor(page.slice(0, 50), 50),
+    { nextCursor: null, cursorInvalid: false })
+})
+
+test("WB101 reset mail failure kills token with bounded verified retry", async () => {
+  const { sendResetMailOrKillFlow } = await import("../lib/auth-flow.ts")
+  // Send throws, kill succeeds on 3rd attempt (exact true required).
+  let kills = 0; const failures: string[] = []
+  let result = await sendResetMailOrKillFlow({
+    send: async () => { throw new Error("mail down") },
+    killToken: async () => { kills += 1; return kills === 3 },
+    onFailure: (r: string) => failures.push(r), sleep: async () => {},
+  })
+  assert.deepEqual(result, { sent: false, tokenKilled: true })
+  assert.equal(kills, 3); assert.equal(failures.length, 0)
+  // Kill never verifies: terminal signal, tokenKilled false (never faked).
+  kills = 0
+  result = await sendResetMailOrKillFlow({
+    send: async () => ({ sent: false }),
+    killToken: async () => { kills += 1; throw new Error("db down") },
+    onFailure: (r: string) => failures.push(r), sleep: async () => {},
+  })
+  assert.deepEqual(result, { sent: false, tokenKilled: false })
+  assert.equal(kills, 3)
+  assert.ok(failures.includes("reset-token-kill-failed-terminal"))
+  // Successful send never kills.
+  kills = 0
+  result = await sendResetMailOrKillFlow({
+    send: async () => ({ sent: true }),
+    killToken: async () => { kills += 1; return true }, sleep: async () => {},
+  })
+  assert.deepEqual(result, { sent: true, tokenKilled: false }); assert.equal(kills, 0)
 })

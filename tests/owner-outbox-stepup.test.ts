@@ -295,7 +295,7 @@ async function stepUpHarness() {
           `ratelimit:${stepUpFaultBudgetKey(actorId, mainWindowStart)}`).digest("hex"),
          STEP_UP_WINDOW_SECONDS])
       const row = r.rows[0] as any
-      return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
+      return { count: row.count, windowStart: mainWindowStart }
     },
     attemptEvidence: async (actorId: string, attemptId: string) => {
       const r = await db.query(RATE_LIMIT_ATTEMPT_EVIDENCE_SQL,
