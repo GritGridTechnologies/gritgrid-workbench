@@ -2037,18 +2037,99 @@ export function outboxRowIdForEventRecipient(
 export function providerIdempotencyKeyForOutboxRow(rowId: string): string {
   return `wb-outbox-${createHash("sha256").update(rowId, "utf8").digest("hex")}`
 }
-/** WB103 reset fallback kill, scoped to the failed reset's
+/** WB103/WB107 reset fallback kill, scoped to the failed reset's
  * issuance boundary: only FORGOT_PASSWORD resets issued no later
- * than the failed one are killed (strictly before its boundary,
- * plus the failed row itself) -- a concurrently minted, mailed
- * newer token is never revoked. Params: userId,failedResetId. */
+ * than the failed one are killed, plus the failed row itself --
+ * a concurrently minted, mailed newer token is never revoked.
+ * WB107 same-timestamp tie-breaker: at exactly the failed
+ * created_at, expires_at (mint time + fixed TTL) orders issuance,
+ * so an earlier-expiring same-timestamp token is killed and a
+ * later-expiring one preserved. A token identical in BOTH
+ * created_at and expires_at is indistinguishable from a concurrent
+ * newer token and is preserved -- that is the stated bound of
+ * this fallback, not broader-kill completeness; such a token
+ * still dies at its short expiry or on next mint invalidation.
+ * Params: userId,failedResetId. */
 export const RESET_KILL_FALLBACK_SQL = `
-UPDATE workbench_password_resets SET used_at = NOW()
-WHERE user_id = $1 AND purpose = 'FORGOT_PASSWORD' AND used_at IS NULL
-  AND (id = $2 OR created_at < (SELECT created_at
-                                FROM workbench_password_resets
-                                WHERE id = $2))
+WITH boundary AS (
+  SELECT created_at, expires_at FROM workbench_password_resets
+  WHERE id = $2
+)
+UPDATE workbench_password_resets r SET used_at = NOW()
+FROM boundary b
+WHERE r.user_id = $1 AND r.purpose = 'FORGOT_PASSWORD'
+  AND r.used_at IS NULL
+  AND (r.id = $2 OR r.created_at < b.created_at
+       OR (r.created_at = b.created_at AND r.expires_at < b.expires_at))
+RETURNING r.id`
+/** WB107 existing deterministic outbox row (Astra #103 blocker 3):
+ * a conflict on insert must not blanket-report sent:false. The
+ * existing row's status governs: sent = already delivered
+ * (complete, no duplicate); pending/failed under the attempt cap
+ * = in-flight (retry worker governs, obligation incomplete);
+ * dead / failed at cap = resurrect exactly once (fenced) and
+ * resend under the SAME provider idempotency key, so recovery
+ * neither duplicates nor stalls forever on a dead row; anything
+ * malformed or identity-mismatched = unknown, never claimed sent.
+ * Params: id. */
+export const NOTIFICATION_OUTBOX_EXISTING_SQL = `
+SELECT status, attempts, kind, recipient, event_id
+FROM workbench_notification_outbox WHERE id = $1`
+/** Fenced dead-letter resurrection: only the first caller wins;
+ * sent/pending/failed-under-cap rows are never touched. The
+ * resurrected row is pending/unclaimed with a fresh attempt
+ * budget and a five-minute lease, so a crash before the resend
+ * leaves it retryable instead of lost. Params: id. */
+export const NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL = `
+UPDATE workbench_notification_outbox
+SET status = 'pending', attempts = 0, claim_token = NULL,
+    last_reason = 'resurrected-after-dead-letter',
+    next_attempt_at = NOW() + interval '5 minutes'
+WHERE id = $1
+  AND (status = 'dead'
+       OR (status = 'failed' AND attempts >= ${NOTIFICATION_OUTBOX_MAX_ATTEMPTS}))
 RETURNING id`
+export async function resolveExistingOutboxRowFlow(deps: {
+  expected: { kind: string; recipient: string; eventId: string | null }
+  readExisting: () => Promise<readonly unknown[]>
+  resurrectDead: () => Promise<boolean>
+}): Promise<{ action: "sent" | "inflight" | "resend" | "unknown";
+              reason: string }> {
+  const unknown = { action: "unknown" as const,
+    reason: "outbox-row-exists-unknown" }
+  let rows: readonly unknown[]
+  try { rows = await deps.readExisting() } catch { return unknown }
+  if (!Array.isArray(rows) || rows.length !== 1) return unknown
+  const row = rows[0] as { status?: unknown; attempts?: unknown;
+    kind?: unknown; recipient?: unknown; event_id?: unknown } | null
+  if (!row || typeof row !== "object") return unknown
+  if (row.kind !== deps.expected.kind
+      || typeof row.recipient !== "string"
+      || row.recipient.trim().toLowerCase()
+        !== deps.expected.recipient.trim().toLowerCase()
+      || (row.event_id ?? null) !== deps.expected.eventId)
+    return unknown
+  if (typeof row.attempts !== "number" || !Number.isInteger(row.attempts)
+      || row.attempts < 0)
+    return unknown
+  if (row.status === "sent")
+    return { action: "sent", reason: "outbox-row-exists-sent" }
+  if ((row.status === "pending" || row.status === "failed")
+      && row.attempts < NOTIFICATION_OUTBOX_MAX_ATTEMPTS)
+    return { action: "inflight", reason: "outbox-row-exists-inflight" }
+  if (row.status === "dead"
+      || (row.status === "failed"
+          && row.attempts >= NOTIFICATION_OUTBOX_MAX_ATTEMPTS)) {
+    let won = false
+    try { won = await deps.resurrectDead() === true } catch { won = false }
+    // Losing the fenced resurrection means a concurrent caller now
+    // owns the resend: in-flight, not a duplicate send here.
+    return won
+      ? { action: "resend", reason: "outbox-row-resurrected" }
+      : { action: "inflight", reason: "outbox-row-exists-inflight" }
+  }
+  return unknown
+}
 /** Initial-send mark, fenced to the still-pending unclaimed row so
  * a late/duplicate mark cannot recount or resurrect a finalized
  * row. Params: id,status ('sent'|'failed'),reason (nullable). */

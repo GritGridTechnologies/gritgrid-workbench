@@ -669,12 +669,14 @@ test("WB103 reset fallback kill preserves newer token", async () => {
   try {
     await db.exec(`CREATE TABLE workbench_password_resets (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL,
-      used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL)`)
-    await db.query(`INSERT INTO workbench_password_resets VALUES
-      ('old','u1','FORGOT_PASSWORD',NULL,NOW()-interval '2 hours'),
-      ('failed','u1','FORGOT_PASSWORD',NULL,NOW()-interval '1 hour'),
-      ('newer','u1','FORGOT_PASSWORD',NULL,NOW()),
-      ('forced','u1','FORCED_FIRST_LOGIN',NULL,NOW()-interval '3 hours')`)
+      used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL)`)
+    await db.query(`INSERT INTO workbench_password_resets
+      (id,user_id,purpose,used_at,created_at,expires_at) VALUES
+      ('old','u1','FORGOT_PASSWORD',NULL,NOW()-interval '2 hours',NOW()-interval '105 minutes'),
+      ('failed','u1','FORGOT_PASSWORD',NULL,NOW()-interval '1 hour',NOW()-interval '45 minutes'),
+      ('newer','u1','FORGOT_PASSWORD',NULL,NOW(),NOW()+interval '15 minutes'),
+      ('forced','u1','FORCED_FIRST_LOGIN',NULL,NOW()-interval '3 hours',NOW()-interval '165 minutes')`)
     const killed = await db.query(flow.RESET_KILL_FALLBACK_SQL, ["u1", "failed"])
     assert.ok(killed.rows.length >= 1)
     const rows = (await db.query(
@@ -724,4 +726,112 @@ test("WB104 provider idempotency key identical initial and retry, bounded digest
     "initial sendViaOutbox and retry worker both derive provider key centrally")
   assert.doesNotMatch(server, /id\.replace\(\/\[\^A-Za-z0-9_-\]/)
   assert.doesNotMatch(server, /idempotencyKey: row\.id/)
+})
+
+test("WB107 reset fallback same-timestamp expires_at tie-breaker", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_password_resets (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL,
+      used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL)`)
+    // All same created_at as failed: earlier expiry = minted earlier
+    // (kill), later expiry = concurrent newer (preserve), identical
+    // created+expires = indistinguishable accepted residual (preserve,
+    // never claim broader-kill completeness for it).
+    await db.query(`INSERT INTO workbench_password_resets
+      (id,user_id,purpose,used_at,created_at,expires_at) VALUES
+      ('failed','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
+      ('same-earlier','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z'),
+      ('same-later','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:16:00Z'),
+      ('same-equal','u1','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:15:00Z'),
+      ('older','u1','FORGOT_PASSWORD',NULL,'2027-01-01T23:00:00Z','2027-01-01T23:15:00Z'),
+      ('newer','u1','FORGOT_PASSWORD',NULL,'2027-01-02T01:00:00Z','2027-01-02T01:15:00Z'),
+      ('forced','u1','FORCED_FIRST_LOGIN',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z'),
+      ('other-user','u2','FORGOT_PASSWORD',NULL,'2027-01-02T00:00:00Z','2027-01-02T00:14:00Z')`)
+    await db.query(flow.RESET_KILL_FALLBACK_SQL, ["u1", "failed"])
+    const rows = (await db.query(
+      "SELECT id, used_at IS NOT NULL AS dead FROM workbench_password_resets ORDER BY id")).rows as any[]
+    assert.deepEqual(Object.fromEntries(rows.map((r) => [r.id, r.dead])), {
+      failed: true, forced: false, newer: false, older: true,
+      "other-user": false, "same-earlier": true, "same-equal": false,
+      "same-later": false,
+    })
+  } finally { await db.close() }
+})
+
+test("WB107 existing outbox row sent/pending/failed/dead semantics", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  assert.equal(typeof flow.resolveExistingOutboxRowFlow, "function")
+  const expected = { kind: "owner-change", recipient: "Owner@Example.test", eventId: "evt-1" }
+  const row = (status: unknown, attempts: unknown, over: any = {}) => ({
+    status, attempts, kind: "owner-change",
+    recipient: "owner@example.test", event_id: "evt-1", ...over,
+  })
+  const run = (existing: any, resurrect = true) => {
+    let resurrects = 0
+    return flow.resolveExistingOutboxRowFlow({
+      expected,
+      readExisting: async () => existing,
+      resurrectDead: async () => { resurrects += 1; return resurrect },
+    }).then((r: any) => ({ ...r, resurrects }))
+  }
+  // Already sent: complete, no duplicate send, no resurrect.
+  assert.deepEqual(await run([row("sent", 1)]),
+    { action: "sent", reason: "outbox-row-exists-sent", resurrects: 0 })
+  // Pending/failed under cap: retry worker governs, incomplete.
+  for (const [status, attempts] of [["pending", 0], ["failed", 4]] as const)
+    assert.deepEqual(await run([row(status, attempts)]),
+      { action: "inflight", reason: "outbox-row-exists-inflight", resurrects: 0 })
+  // Dead (or failed at cap): resurrect once and resend with same
+  // provider idempotency key; losing the resurrect race = inflight.
+  for (const [status, attempts] of [["dead", 5], ["failed", 5]] as const)
+    assert.deepEqual(await run([row(status, attempts)]),
+      { action: "resend", reason: "outbox-row-resurrected", resurrects: 1 })
+  assert.deepEqual(await run([row("dead", 5)], false),
+    { action: "inflight", reason: "outbox-row-exists-inflight", resurrects: 1 })
+  // Unknown/malformed/mismatched identity: never claim sent/complete.
+  for (const existing of [[], [row("bogus", 0)], [row("sent", "x")],
+    [row("sent", 1, { recipient: "other@example.test" })],
+    [row("sent", 1, { event_id: "evt-2" })],
+    [row("sent", 1, { kind: "acceptance" })], [row("sent", 1), row("sent", 1)]])
+    assert.equal((await run(existing)).action, "unknown")
+  // Production wiring: sendViaOutbox resolves existing rows through
+  // the seam instead of blanket sent:false.
+  const { readFileSync } = await import("node:fs")
+  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  assert.match(server, /resolveExistingOutboxRowFlow\(/)
+  assert.doesNotMatch(server, /reason: "outbox-row-exists"/)
+})
+
+test("WB107 dead outbox resurrect SQL fenced to dead rows only", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_notification_outbox (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+      attempts INT NOT NULL DEFAULT 0, claim_token TEXT,
+      last_reason TEXT, event_id TEXT, next_attempt_at TIMESTAMPTZ)`)
+    await db.query(`INSERT INTO workbench_notification_outbox
+      (id,kind,recipient,subject,body,status,attempts,event_id) VALUES
+      ('dead1','owner-change','o@example.test','s','b','dead',5,'evt-1'),
+      ('sent1','owner-change','o@example.test','s','b','sent',1,'evt-1'),
+      ('pend1','owner-change','o@example.test','s','b','pending',0,'evt-1')`)
+    const first = await db.query(flow.NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, ["dead1"])
+    assert.equal(first.rows.length, 1)
+    const second = await db.query(flow.NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, ["dead1"])
+    assert.equal(second.rows.length, 0, "second resurrect loses fence")
+    for (const id of ["sent1", "pend1"]) {
+      const r = await db.query(flow.NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, [id])
+      assert.equal(r.rows.length, 0, `${id} never resurrected`)
+    }
+    const rows = (await db.query(
+      "SELECT id,status,attempts FROM workbench_notification_outbox ORDER BY id")).rows as any[]
+    assert.deepEqual(rows.map((r) => [r.id, r.status, r.attempts]),
+      [["dead1", "pending", 0], ["pend1", "pending", 0], ["sent1", "sent", 1]])
+  } finally { await db.close() }
 })
