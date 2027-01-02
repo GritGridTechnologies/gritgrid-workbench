@@ -91,15 +91,19 @@ Until that proof exists, label PostgreSQL concurrency
 
 ## 3. Outbox retry cron (manual today)
 
-`retryNotificationOutbox` exists and is entrypoint-tested, but no
-production schedule invokes it: the retry cron is **manual**
-(operator-run) in this tree — there is no `vercel.json` crons
-entry and no other scheduler wiring. Before release, decide and
-wire one, with: authenticated invocation (no public unauthenticated
-trigger), bounded batch/limit, overlap safety via claim fencing,
-dead-letter owner alerting, and a runbook entry. Scheduling it is
-a provider change needing owner approval; this inventory does not
-schedule anything.
+`retryNotificationOutbox` exists and is entrypoint-tested. WB114
+adds the authenticated invocation route
+`app/api/cron/outbox-retry/route.ts`, but no production schedule
+invokes it: the retry cron is **manual** (operator-run) in this
+tree — there is no `vercel.json` crons entry. The route is
+disabled by default: it runs one bounded batch (20) only when
+`CRON_SECRET` (>=16 chars) is configured server-side, presented
+as a Bearer token, and `WORKBENCH_OUTBOX_RETRY_CRON_ENABLED` is
+exactly `true`; overlap safety is the outbox claim fencing.
+Still owed before release: dead-letter owner alerting, a runbook
+entry, and the schedule itself — scheduling is a provider change
+needing owner approval; this inventory does not schedule
+anything and no secret value belongs in GitHub or chat.
 
 ## 4. Login-first / authenticated E2E (NOT VERIFIED)
 
