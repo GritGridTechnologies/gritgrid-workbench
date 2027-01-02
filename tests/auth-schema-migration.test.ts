@@ -127,6 +127,11 @@ test("schema verdict fails closed when unmigrated, older, or incomplete", () => 
     assert.equal(evaluate({ appliedVersion: manifest.version, missingObjects: [] }).ok, true)
     // Newer schema + older code (code rollback) stays allowed.
     assert.equal(evaluate({ appliedVersion: manifest.version + 1, missingObjects: [] }).ok, true)
+    // R581-1146-3: a corrupt ledger fails closed in both mirrors.
+    const corrupt = evaluate({ appliedVersion: manifest.version,
+      missingObjects: [], ledgerError: "migration ledger is not contiguous" })
+    assert.equal(corrupt.ok, false)
+    assert.match(corrupt.error, /ledger is invalid/)
   }
 })
 
@@ -164,7 +169,7 @@ test("migration runner: preflight, one transaction, checksum, guarded rollback",
   // R585-2: runner pinned to public end-to-end (transaction
   // search_path, checksum ledger, preflight/state reads).
   assert.match(runner, /SET LOCAL search_path TO public/)
-  assert.match(runner, /UPDATE public\.workbench_schema_migrations SET checksum/)
+  assert.match(runner, /checksumLedgerStatement\(migration\)/)
   assert.doesNotMatch(runner, /FROM workbench_|UPDATE workbench_/)
   const lib2 = read("scripts/migration-lib.mjs")
   assert.match(lib2, /table_schema = 'public'/)
