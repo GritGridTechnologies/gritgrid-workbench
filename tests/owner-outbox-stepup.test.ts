@@ -940,10 +940,13 @@ test("R551F-1 incomplete obligation persisted and missing owner recovered, both 
       })
       assert.deepEqual(down, { complete: false, recovered: 0 }, actor)
     }
-    const server = read("lib/auth-server.ts")
+    // WB110: retry entrypoint moved to lib/outbox-entrypoints.ts;
+    // persistIncompleteObligation stays in auth-server notify path.
+    const server = read("lib/outbox-entrypoints.ts")
     assert.match(server, /OWNER_OBLIGATION_RECIPIENT/)
     assert.match(server, /recoverOwnerObligationFlow\(\{/)
-    assert.match(server, /persistIncompleteObligation/)
+    assert.match(read("lib/auth-server.ts"),
+      /persistIncompleteObligation/)
   } finally { await db.close() }
 })
 
@@ -1128,7 +1131,7 @@ test("R551J-2/K-1/K-3 event-bound coverage: repeat notice and dead row do not co
       `SELECT event_id, next_attempt_at > NOW() AS leased
        FROM workbench_notification_outbox WHERE id='OBL-evB'`)).rows[0] as any
     assert.deepEqual([obl.event_id, obl.leased], ["22222222-2222-4222-8222-222222222222", true])
-    const server = read("lib/auth-server.ts")
+    const server = read("lib/outbox-entrypoints.ts")
     assert.match(server, /row\.event_id/, "recovery joins covered on obligation event id")
   } finally { await db.close() }
 })
@@ -1212,7 +1215,7 @@ test("R571P-1 only sent covers; pending/failed in-flight retains obligation, dea
         }
       }
     }
-    const server = read("lib/auth-server.ts")
+    const server = read("lib/outbox-entrypoints.ts")
     assert.match(server, /NOTIFICATION_OWNER_INFLIGHT_SQL/)
     assert.match(server, /inFlightRecipients/)
   } finally { await db.close() }
@@ -1282,7 +1285,7 @@ test("R571P-2 legacy NULL event obligation gets durable UUID on first claim, no 
       assert.deepEqual(secondSent, [], "no indefinite legacy resend loop")
       assert.equal(second.complete, true)
     }
-    const server = read("lib/auth-server.ts")
+    const server = read("lib/outbox-entrypoints.ts")
     assert.match(server, /NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL/)
     assert.match(server, /isCanonicalEventId\(eventId\)/)
   } finally { await db.close() }
