@@ -79,12 +79,12 @@ export function verifyAuthSchema() {
     schemaVerifyPromise = (async () => {
       const tableRows = (await sql`
         SELECT table_name FROM information_schema.tables
-        WHERE table_schema = current_schema()
+        WHERE table_schema = 'public'
           AND table_name = ANY(${[...REQUIRED_AUTH_TABLES]})`) as Array<{ table_name: string }>
       const tables = new Set(tableRows.map((r) => r.table_name))
       const columnRows = (await sql`
         SELECT table_name, column_name FROM information_schema.columns
-        WHERE table_schema = current_schema()
+        WHERE table_schema = 'public'
           AND table_name = ANY(${Object.keys(REQUIRED_AUTH_COLUMNS)})`) as Array<{
         table_name: string
         column_name: string
@@ -93,7 +93,7 @@ export function verifyAuthSchema() {
       let appliedVersion: number | null = null
       if (tables.has("workbench_schema_migrations")) {
         const rows = (await sql`
-          SELECT version FROM workbench_schema_migrations
+          SELECT version FROM public.workbench_schema_migrations
           ORDER BY version DESC LIMIT 1`) as Array<{ version: number }>
         if (rows.length > 0) appliedVersion = Number(rows[0].version)
       }

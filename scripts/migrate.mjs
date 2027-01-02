@@ -91,7 +91,7 @@ async function preflight(state) {
     return true
   }
   const dupes = await sql`
-    SELECT LOWER(email) AS email, COUNT(*)::int AS n FROM workbench_users
+    SELECT LOWER(email) AS email, COUNT(*)::int AS n FROM public.workbench_users
     GROUP BY LOWER(email) HAVING COUNT(*) > 1 LIMIT 20`
   if (dupes.length > 0) {
     console.error(
@@ -103,7 +103,7 @@ async function preflight(state) {
     return false
   }
   const badStatus = await sql`
-    SELECT DISTINCT status FROM workbench_users
+    SELECT DISTINCT status FROM public.workbench_users
     WHERE status NOT IN ('Active', 'Disabled', 'Pending', 'Rejected')`
   if (badStatus.length > 0) {
     console.error(
@@ -116,7 +116,7 @@ async function preflight(state) {
   console.log("Preflight: no duplicate emails, no unexpected status values.")
   if (state.tables.has("workbench_password_resets")) {
     const outstanding = await sql`
-      SELECT COUNT(*)::int AS n FROM workbench_password_resets
+      SELECT COUNT(*)::int AS n FROM public.workbench_password_resets
       WHERE used_at IS NULL AND expires_at > NOW()`
     if (outstanding[0].n > 0) {
       console.log(
@@ -136,8 +136,12 @@ async function applyMigration(migration) {
   // or roll back together, so the ledger can never claim an unapplied
   // schema and a failure mid-sequence leaves a clean earlier version.
   await sql.transaction([
+    // R585-2: pin the whole migration transaction to public so
+    // unqualified objects in 0001-0007 and the checksum ledger
+    // write cannot be redirected by a hostile search_path.
+    sql.query("SET LOCAL search_path TO public"),
     ...statements.map((statement) => sql.query(statement)),
-    sql`UPDATE workbench_schema_migrations SET checksum = ${migration.checksum}
+    sql`UPDATE public.workbench_schema_migrations SET checksum = ${migration.checksum}
         WHERE version = ${migration.version}`,
   ])
   console.log(`Migration ${migration.name} applied (version ${migration.version}).`)
@@ -227,7 +231,7 @@ async function rollback() {
       SELECT
         COUNT(*) FILTER (WHERE status IN ('Pending', 'Rejected'))::int AS pending_or_rejected,
         COUNT(*) FILTER (WHERE must_change_password)::int AS must_change
-      FROM workbench_users`
+      FROM public.workbench_users`
     if (blockers[0].pending_or_rejected > 0 || blockers[0].must_change > 0) {
       console.error(
         `Refusing rollback: ${blockers[0].pending_or_rejected} Pending/Rejected ` +
@@ -242,9 +246,10 @@ async function rollback() {
     new URL(`../db/migrations/${latest.name}.rollback.sql`, import.meta.url),
     "utf8",
   )
-  await sql.transaction(
-    splitSqlStatements(rollbackText).map((statement) => sql.query(statement)),
-  )
+  await sql.transaction([
+    sql.query("SET LOCAL search_path TO public"),
+    ...splitSqlStatements(rollbackText).map((statement) => sql.query(statement)),
+  ])
   const after = await readAuthSchemaState(sql)
   reportState(after)
   console.log(
