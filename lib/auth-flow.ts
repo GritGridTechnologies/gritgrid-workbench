@@ -210,10 +210,83 @@ export function safeIsoTimestamp(value: unknown): string | null {
 }
 
 /** R571O-3: bound a seam promise so a hung DB/mail seam cannot
- * stall notification past its fence; timeout rejects. */
-function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  return Promise.race([promise, new Promise<T>((_, reject) =>
-    setTimeout(() => reject(new Error("seam deadline exceeded")), timeoutMs))])
+ * stall notification past its fence; timeout rejects. GPT99 P2:
+ * the deadline timer is always cleared on settlement so a fast
+ * seam never leaves a live timer keeping the invocation alive. */
+export async function withDeadline<T>(
+  promise: Promise<T>, timeoutMs: number,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([promise, new Promise<T>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("seam deadline exceeded")), timeoutMs)
+    })])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/** GPT99 P2 (R571U-2/U-3): signup owner notification as a pure
+ * seam flow. The signup has already committed, so this never
+ * throws: a throwing OR non-array owner-query result is a query
+ * failure -- the durable obligation is persisted and the flow
+ * returns incomplete instead of escaping before the fallback.
+ * Malformed/duplicate/>2 owner rows persist the obligation and
+ * still notify every valid owner; zero owners persists and
+ * returns. Per-owner send failures are isolated and incomplete. */
+export async function notifyOwnerOfSignupFlow(deps: {
+  queryOwners: () => Promise<unknown>
+  persistObligation: () => Promise<unknown>
+  sendToOwner: (email: string) => Promise<{ sent: boolean }>
+  onFailure?: (reason: string) => void
+}): Promise<{ recipients: number; sent: number; incomplete?: boolean }> {
+  const onFailure = (reason: string) => {
+    try { deps.onFailure?.(reason) } catch { /* signal only */ }
+  }
+  const persist = async () => {
+    try { await deps.persistObligation() }
+    catch { onFailure("obligation-persist-failed") }
+  }
+  let owners: unknown
+  try {
+    owners = await deps.queryOwners()
+    if (!Array.isArray(owners))
+      throw new Error("owner query returned non-array")
+  } catch {
+    onFailure("owner-query-failed")
+    await persist()
+    return { recipients: 0, sent: 0, incomplete: true }
+  }
+  const emails = owners.map((o) =>
+    o && typeof o === "object" ? (o as { email?: unknown }).email : undefined)
+  const classified = classifyRecipients(emails)
+  let incomplete = false
+  if (owners.length > 2 || classified.malformed > 0 ||
+      classified.duplicates > 0) {
+    incomplete = true
+    onFailure("owner-cardinality-breach")
+    await persist()
+  }
+  if (owners.length === 0) {
+    onFailure("no-active-owner")
+    await persist()
+    return { recipients: 0, sent: 0, incomplete: true }
+  }
+  const results = await Promise.all(classified.recipients.map(async (email) => {
+    try {
+      const result = await deps.sendToOwner(email)
+      if (result?.sent !== true) onFailure("approval-email-failed")
+      return result?.sent === true
+    } catch {
+      onFailure("approval-email-failed")
+      return false
+    }
+  }))
+  const sent = results.filter(Boolean).length
+  if (sent < classified.recipients.length) incomplete = true
+  return { recipients: classified.recipients.length, sent,
+    ...(incomplete ? { incomplete: true } : {}) }
 }
 function normalizeDeadlineMs(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value)

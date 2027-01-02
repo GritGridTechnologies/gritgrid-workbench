@@ -35,6 +35,7 @@ import {
   RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, parseRateLimitStateRow,
   verifyRateLimitRelease, notifyOwnersAndTargetFlow, notifyDeliveryIncomplete,
   validId, dedupeRecipients, classifyRecipients, safeIsoTimestamp,
+  notifyOwnerOfSignupFlow,
   isNotificationOutboxKind, normalizeRetryLimit,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
@@ -529,38 +530,10 @@ async function persistSignupNotifyObligation(subject: string, text: string) {
 }
 
 async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {
-  // R571U-1: signup already committed (Pending); a throwing
-  // owner query must never misreport it as failed.
-  const origin0 = tryBaseUrl()
-  const links0 = origin0
-    ? `Sign in and decide in the pending-approvals queue: ${origin0}/pending\n` +
-      "Either owner may approve or reject with their step-up password."
-    : "Open the Workbench pending-approvals queue to decide. " +
-      "Either owner may approve or reject with their step-up password."
-  const msg0 = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links0)
-  let owners: Array<{ email: string }>
-  try {
-    const sql = database()
-    owners = (await sql`SELECT email FROM workbench_users
-      WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
-  } catch {
-    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request" }))
-    await persistSignupNotifyObligation(msg0.subject, msg0.text)
-    return
-  }
-  // R571U-3: malformed/duplicate/>2 owner rows are a breach --
-  // signalled AND obligation-backed, never log-only/deduped away.
-  const classifiedOwners = classifyRecipients(owners.map((o) => o?.email))
-  if (owners.length > 2 || classifiedOwners.malformed > 0 ||
-      classifiedOwners.duplicates > 0) {
-    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "owner-cardinality-breach" }))
-    await persistSignupNotifyObligation(msg0.subject, msg0.text)
-  }
-  if (owners.length === 0) {
-    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "no-active-owner" }))
-    await persistSignupNotifyObligation(msg0.subject, msg0.text)
-    return
-  }
+  // R571U-1 + GPT99 P2: signup already committed (Pending); the
+  // seam flow never throws -- a throwing or non-array owner
+  // query persists the durable obligation and returns, so the
+  // committed signup is never misreported as failed.
   const origin = tryBaseUrl()
   const links = origin
     ? `Sign in and decide in the pending-approvals queue: ${origin}/pending\n` +
@@ -568,19 +541,22 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
     : "Open the Workbench pending-approvals queue to decide. " +
       "Either owner may approve or reject with their step-up password."
   const msg = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links)
-  // Parallel, per-recipient isolated: a hung/failing send to one
-  // owner never delays or drops the other owner's notice.
-  await Promise.all(dedupeRecipients(owners.map((o) => o.email)).map(async (email) => {
-    try {
-      const result = await sendViaOutbox("approval-request", email, msg.subject, msg.text)
-      if (!result.sent) {
-        console.error(JSON.stringify({ event: "workbench-approval-email-failed", reason: result.reason ?? "unknown" }))
-      }
-    } catch {
-      // Signup already committed; mail failure must not misreport it.
-      console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request" }))
-    }
-  }))
+  await notifyOwnerOfSignupFlow({
+    queryOwners: async () => {
+      const sql = database()
+      return sql`SELECT email FROM workbench_users
+        WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`
+    },
+    persistObligation: () => persistSignupNotifyObligation(msg.subject, msg.text),
+    sendToOwner: (email) =>
+      sendViaOutbox("approval-request", email, msg.subject, msg.text),
+    onFailure: (reason) => {
+      console.error(JSON.stringify({
+        event: reason === "owner-cardinality-breach" || reason === "no-active-owner"
+          ? "workbench-auth-config" : "workbench-notify-failed",
+        kind: "approval-request", reason }))
+    },
+  })
 }
 
 /**
