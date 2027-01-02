@@ -20,8 +20,11 @@ import {
  * ledger + checksum).
  *
  * Safety: the target must be loopback, its database name must say
- * disposable/proof/test, WB_DISPOSABLE_PG_CONFIRM must be exactly
- * "disposable-only", and the URL must differ from DATABASE_URL.
+ * disposable/proof/test as a whole segment, WB_DISPOSABLE_PG_CONFIRM
+ * must be exactly "disposable-only", and the URL must differ from
+ * DATABASE_URL. Query parameters/fragments are rejected and pg
+ * receives an explicit validated config, never the raw string, so
+ * connection-string overrides cannot retarget the client (WB113).
  * A database that already holds workbench_* tables is refused:
  * fresh disposable databases only, never production or preview.
  * The connection string is never printed.
@@ -37,27 +40,74 @@ import {
 
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"])
 
-export function disposableTargetError(env) {
+/**
+ * WB113: validate the EFFECTIVE target, not just the URL authority.
+ * The pg connection-string parser honours query overrides (host,
+ * hostaddr, database/dbname, ssl, ...) that can silently retarget
+ * the client away from the loopback authority the guard checked
+ * (GPT #112 P1). So: reject ALL query parameters and fragments,
+ * multi-host authorities and encoded separators, require the
+ * disposable/proof/test token as a whole name segment, and hand
+ * pg an explicit config object built from the validated fields —
+ * never the raw connection string — so no override can apply.
+ */
+export function disposablePgConfig(env) {
   const url = env?.WB_DISPOSABLE_PG_URL?.trim()
-  if (!url) return "WB_DISPOSABLE_PG_URL is not set"
+  if (!url) return { error: "WB_DISPOSABLE_PG_URL is not set" }
   if (env?.WB_DISPOSABLE_PG_CONFIRM !== "disposable-only")
-    return 'WB_DISPOSABLE_PG_CONFIRM must be exactly "disposable-only"'
+    return { error: 'WB_DISPOSABLE_PG_CONFIRM must be exactly "disposable-only"' }
   if (env?.DATABASE_URL?.trim() && env.DATABASE_URL.trim() === url)
-    return "WB_DISPOSABLE_PG_URL must differ from DATABASE_URL"
+    return { error: "WB_DISPOSABLE_PG_URL must differ from DATABASE_URL" }
+  if (/[\s\\\u0000-\u001f\u007f]/.test(url))
+    return { error: "WB_DISPOSABLE_PG_URL must not contain whitespace, backslashes or controls" }
   let parsed
   try {
     parsed = new URL(url)
   } catch {
-    return "WB_DISPOSABLE_PG_URL is not a valid URL"
+    return { error: "WB_DISPOSABLE_PG_URL is not a valid URL" }
   }
   if (!["postgres:", "postgresql:"].includes(parsed.protocol))
-    return "WB_DISPOSABLE_PG_URL must use postgres:// or postgresql://"
-  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()))
-    return `refusing non-loopback host ${parsed.hostname}: disposable proof is loopback-only`
-  const dbName = decodeURIComponent(parsed.pathname.replace(/^\//, ""))
-  if (!/(disposable|proof|test)/i.test(dbName))
-    return `database name "${dbName}" must contain disposable, proof or test`
-  return null
+    return { error: "WB_DISPOSABLE_PG_URL must use postgres:// or postgresql://" }
+  if (parsed.search || parsed.hash)
+    return {
+      error:
+        "WB_DISPOSABLE_PG_URL must not carry query parameters or a fragment: pg query overrides (host/hostaddr/database) can retarget the client",
+    }
+  const host = parsed.hostname.toLowerCase()
+  if (host.includes(",") || !LOOPBACK_HOSTS.has(host))
+    return {
+      error: `refusing non-loopback host ${parsed.hostname}: disposable proof is loopback-only`,
+    }
+  let dbName, user, password
+  try {
+    dbName = decodeURIComponent(parsed.pathname.replace(/^\//, ""))
+    user = decodeURIComponent(parsed.username)
+    password = decodeURIComponent(parsed.password)
+  } catch {
+    return { error: "WB_DISPOSABLE_PG_URL has malformed percent-encoding" }
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(dbName))
+    return { error: `database name "${dbName}" must be a single [A-Za-z0-9_-] name` }
+  if (!/(^|[_-])(disposable|proof|test)([_-]|$)/i.test(dbName))
+    return {
+      error: `database name "${dbName}" must contain disposable, proof or test as a whole segment`,
+    }
+  const port = parsed.port ? Number(parsed.port) : 5432
+  if (!Number.isInteger(port) || port < 1 || port > 65535)
+    return { error: `invalid port "${parsed.port}"` }
+  return {
+    config: {
+      host: host === "[::1]" ? "::1" : host,
+      port,
+      database: dbName,
+      ...(user ? { user } : {}),
+      ...(password ? { password } : {}),
+    },
+  }
+}
+
+export function disposableTargetError(env) {
+  return disposablePgConfig(env).error ?? null
 }
 
 /** Extract a production SQL template constant from lib/auth-flow.ts. */
@@ -115,11 +165,12 @@ async function applyMigrations(client) {
 }
 
 export async function runProof(env = process.env) {
-  const targetError = disposableTargetError(env)
+  const { config, error: targetError } = disposablePgConfig(env)
   if (targetError) throw new Error(targetError)
-  const connectionString = env.WB_DISPOSABLE_PG_URL.trim()
-  const a = new pg.Client({ connectionString })
-  const b = new pg.Client({ connectionString })
+  // Explicit validated config only: never the raw connection
+  // string, so pg query overrides cannot retarget the client.
+  const a = new pg.Client(config)
+  const b = new pg.Client(config)
   const checks = []
   await a.connect()
   await b.connect()

@@ -58,9 +58,13 @@ PGlite is single-connection WASM; it does not prove true
 two-connection behaviour. WB112 adds
 `scripts/two-connection-pg-proof.mjs`
 (`npm run test:pg-two-connection`): disposable-only (loopback
-host, disposable/proof/test database name, explicit
-`WB_DISPOSABLE_PG_CONFIRM=disposable-only`, refuses a database
-already holding `workbench_*` tables, never `DATABASE_URL`),
+host, disposable/proof/test as a whole database-name segment,
+explicit `WB_DISPOSABLE_PG_CONFIRM=disposable-only`, refuses a
+database already holding `workbench_*` tables, never
+`DATABASE_URL`; WB113 rejects all connection-string query
+parameters/fragments and multi-host authorities and passes pg
+an explicit validated config, never the raw string, so query
+overrides cannot retarget the client),
 applies migrations 0001–0009 to the fresh disposable database,
 then runs the production SQL constants over two real connections:
 governance advisory-lock blocking/release, outbox `SKIP LOCKED`
