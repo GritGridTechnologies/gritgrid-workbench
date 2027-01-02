@@ -868,17 +868,19 @@ export async function verifyStepUpFlow(
         // not future-dated beyond clock skew. An overlapping
         // current window, a future current window, or an
         // undefined current window is mismatched/stale evidence.
-        // R581-1130-2: currentCount must pair with the current
-        // window shape -- null window requires SQL NULL count; a
-        // successor requires an integer count in the valid
-        // fixed-window range (1..cap; blocked reserves release, so
-        // a settled successor count above cap is bogus evidence).
+        // R581-1130-2 + R581-1146-1: currentCount must pair with
+        // the current window shape -- null window requires SQL NULL
+        // count; a successor requires an integer count >= 0. Zero
+        // (all successor reserves released) and transient counts
+        // above cap (concurrent blocked reserves not yet released)
+        // are genuine shapes and must not suppress the alert; the
+        // marker count at exactly cap is the alert authority, so
+        // currentCount is pairing sanity only, never a bound.
         const currentCountValid =
           evidence.currentWindowStart === null
             ? evidence.currentCount === null
             : Number.isInteger(evidence.currentCount) &&
-              (evidence.currentCount as number) >= 1 &&
-              (evidence.currentCount as number) <= STEP_UP_MAX_ATTEMPTS
+              (evidence.currentCount as number) >= 0
         const boundaryGrace =
           evidence.count === STEP_UP_MAX_ATTEMPTS &&
           ageMs >= STEP_UP_WINDOW_SECONDS * 1000 &&
@@ -1060,7 +1062,9 @@ export const FORGOT_PASSWORD_GENERIC_MESSAGE =
  *     24h and within 7 days; execution needs fresh step-up again.
  *   - Countersign: demotion requires the OTHER owner to countersign
  *     (self-demotion: the remaining owner; demoting the other: that
- *     owner consents). Promotion bootstrap has exactly one owner by
+ *     owner consents). R581-1146-2: the seat is enforced in SQL, so
+ *     a third owner (legacy/direct-DB cap bypass) cannot countersign
+ *     or execute a demote-other without the target's consent. Promotion bootstrap has exactly one owner by
  *     construction (cap 2, target not yet owner), so no second owner
  *     exists to countersign; step-up + cooling-off + notify-both +
  *     veto-by-rejection substitute, documented for GPT ratification.
@@ -1272,6 +1276,12 @@ req AS (
   SELECT r.id, r.initiator_id, r.target_id FROM workbench_owner_change_requests r, actor a
   WHERE r.id = $1 AND r.kind = 'demote' AND r.status = 'pending'
     AND r.initiator_id <> a.id AND r.expires_at > NOW()
+    -- R581-1146-2 target-consent seat: the countersigner must be
+    -- the target owner consenting (demote-other) or, for
+    -- self-demotion, another owner. Under cap-2 that is the only
+    -- non-initiator; if a third owner exists (legacy/direct-DB cap
+    -- bypass) they cannot countersign away the target's consent.
+    AND (a.id = r.target_id OR r.initiator_id = r.target_id)
     -- Stale-request guards (#78 P2-1): initiator and target must
     -- still be Active OWNERs (not in forced rotation) and demotion
     -- must not strand a last owner.
@@ -1489,6 +1499,10 @@ req AS (
     AND r.target_id = $2
     AND r.countersigner_id IS NOT NULL
     AND r.countersigner_id <> r.initiator_id
+    -- R581-1146-2: same target-consent seat at execution, so a
+    -- directly-seeded third-owner countersign cannot execute.
+    AND (r.countersigner_id = r.target_id
+         OR r.initiator_id = r.target_id)
     AND r.not_before <= NOW() AND r.expires_at > NOW()
     AND EXISTS (SELECT 1 FROM workbench_users u WHERE u.id = r.initiator_id
       AND u.role = 'OWNER' AND u.status = 'Active' AND u.must_change_password = FALSE)
