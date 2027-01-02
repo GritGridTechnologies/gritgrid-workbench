@@ -64,9 +64,9 @@ storage; reset tokens travel in the URL fragment and are single-use,
    `GRITGRID_AI_API_TOKEN`, `GRITGRID_AI_APPROVER_TOKEN`. Without the
    Resend pair, OTP/reset email fails closed and nobody can sign in or
    reset a password.
-2. Apply auth migrations (`npm run db:migrate`, schema v6 incl.
+2. Apply auth migrations (`npm run db:migrate`, schema v7 incl.
    0004 governance + 0005 decision-audit/outbox + 0006 outbox
-   claim-fencing/step-up audit) to the
+   claim-fencing/step-up audit + 0007 outbox event identity) to the
    production Neon database.
 3. Provision the initial owner pair owner-side in one run
    (`scripts/seed-owners.mjs` with both emails in `OWNER_SEED_EMAILS`

@@ -174,20 +174,20 @@ async function dbRateLimitState(key: string, windowSeconds: number) {
 /** Reserve with durable attempt evidence (R551F-2): one atomic
  * statement writes the reservation and its marker. */
 async function dbRateLimitReserveAttempt(
-  key: string, windowSeconds: number, attemptId: string,
+  key: string, windowSeconds: number, actorId: string, attemptId: string,
 ) {
   await verifyAuthSchema()
   const sql = database()
   const rows = (await sql.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
     [hashToken(`ratelimit:${key}`), windowSeconds,
-     hashToken(`ratelimit-attempt:${attemptId}`)])) as Array<{ count: number; window_start: string }>
+     hashToken(`ratelimit-attempt:${actorId}:${attemptId}`)])) as Array<{ count: number; window_start: string }>
   return parseRateLimitReserveRow(rows[0])
 }
 
-async function dbRateLimitAttemptEvidence(attemptId: string) {
+async function dbRateLimitAttemptEvidence(actorId: string, attemptId: string) {
   const sql = database()
   const rows = (await sql.query(RATE_LIMIT_ATTEMPT_STATE_SQL,
-    [hashToken(`ratelimit-attempt:${attemptId}`)])) as Array<{ count: number; window_start: string }>
+    [hashToken(`ratelimit-attempt:${actorId}:${attemptId}`)])) as Array<{ count: number; window_start: string }>
   if (rows.length === 0) return null
   return parseRateLimitStateRow(rows[0])
 }
@@ -480,11 +480,11 @@ export async function resendSignupOtp(challenge: string) {
  */
 async function sendViaOutbox(
   kind: Extract<EmailKind, "approval-request" | "acceptance" | "rejection" | "owner-change">,
-  to: string, subject: string, text: string,
+  to: string, subject: string, text: string, eventId: string | null = null,
 ) {
   const sql = database()
   const id = randomUUID()
-  await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL, [id, kind, to, subject, text])
+  await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL, [id, kind, to, subject, text, eventId])
   const result = await sendEmail(kind, to, subject, text, { idempotencyKey: id })
   const marked = (await sql.query(NOTIFICATION_OUTBOX_MARK_SQL,
     [id, result.sent ? "sent" : "failed", result.reason ?? null])) as unknown[]
@@ -644,7 +644,7 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
   const sql = database()
   const result = await verifyStepUpFlow(actor, stepUpPassword, rawContext, {
     reserve: (actorId, attemptId) =>
-      dbRateLimitReserveAttempt(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS, attemptId),
+      dbRateLimitReserveAttempt(`stepup:${actorId}`, STEP_UP_WINDOW_SECONDS, actorId, attemptId),
     release: (actorId, windowStart) => dbRateLimitRelease(`stepup:${actorId}`, windowStart),
     passwordHash: async (actorId) => {
       const rows = (await sql.query(STEP_UP_PASSWORD_HASH_SQL, [actorId])) as Array<{ password_hash: string }>
@@ -677,8 +677,8 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
       await cleanupExpiredRateLimits()
       return reserved
     },
-    attemptEvidence: (_actorId, attemptId) =>
-      dbRateLimitAttemptEvidence(attemptId),
+    attemptEvidence: (actorId, attemptId) =>
+      dbRateLimitAttemptEvidence(actorId, attemptId),
     dummyHash: DUMMY_PASSWORD_HASH,
     logFailure: (actorId, context, reason) => console.error(JSON.stringify({
       event: "workbench-stepup-failed", actorId, context, reason })),
@@ -748,13 +748,14 @@ async function notifyOwnersAndTarget(
     fallbackEmails: actor ? [actor.email] : [],
     // Durable incomplete-recipient obligation (R551F-1): retry
     // worker re-derives owners and recovers whoever fallback missed.
-    persistIncompleteObligation: async () => {
+    persistIncompleteObligation: async (eventId) => {
       const sql = database()
       const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
-        [randomUUID(), subject, body])) as unknown[]
+        [randomUUID(), subject, body, eventId])) as unknown[]
       return rows.length === 1
     },
-    sendToRecipient: (to) => sendViaOutbox("owner-change", to, subject, body),
+    sendToRecipient: (to, eventId) =>
+      sendViaOutbox("owner-change", to, subject, body, eventId),
     onFailure: () => console.error(JSON.stringify(
       { event: "workbench-notify-failed", kind: "owner-change" })),
   }, targetEmail)
@@ -779,7 +780,7 @@ export async function retryNotificationOutbox(limit = 20) {
   const claimed = (await sql.query(NOTIFICATION_OUTBOX_CLAIM_SQL,
     [Math.max(1, Math.min(limit, 50)), claimToken])) as Array<{
       id: string; kind: string; recipient: string; subject: string; body: string
-    created_at: string
+    created_at: string; event_id: string | null
     }>
   let sent = 0
   let dead = 0
@@ -790,8 +791,6 @@ export async function retryNotificationOutbox(limit = 20) {
         // current owner set and enqueue/send to every owner the
         // fallback missed; requeue (no dead-letter) while the
         // owner set still cannot be derived.
-        const since = new Date(
-          new Date(row.created_at).getTime() - 5 * 60 * 1000).toISOString()
         const recovery = await recoverOwnerObligationFlow({
           listOwnerEmails: async () => {
             const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: unknown }>
@@ -799,11 +798,11 @@ export async function retryNotificationOutbox(limit = 20) {
           },
           coveredRecipients: async () => {
             const covered = (await sql.query(NOTIFICATION_OWNER_COVERED_SQL,
-              [row.subject, row.body, since])) as Array<{ recipient: unknown }>
+              [row.event_id])) as Array<{ recipient: unknown }>
             return covered.map((c) => c.recipient)
           },
           sendToRecipient: (to) =>
-            sendViaOutbox("owner-change", to, row.subject, row.body),
+            sendViaOutbox("owner-change", to, row.subject, row.body, row.event_id),
           onFailure: () => console.error(JSON.stringify(
             { event: "workbench-notify-failed", kind: "owner-obligation" })),
         })
