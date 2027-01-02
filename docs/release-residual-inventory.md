@@ -1,0 +1,124 @@
+# Workbench release-residual inventory (WB111)
+
+Residual plan/test inventory from the GPT parallel-work order,
+stacked on frozen WB110. This document is an inventory and test
+plan only: it changes no runtime behaviour, applies no migration,
+schedules no cron and lifts no gate. Both release lanes remain
+**HOLD / NOT CONFIRMED**; scoped passes are not merge acceptance.
+`tests/release-residual-inventory.test.ts` pins this inventory to
+the tree (migration files, rollback files, cron wiring) so it
+cannot silently drift.
+
+## 1. Migrations 0004–0009: preflight, apply, rollback
+
+All six are draft and **unapplied** in production. Applying any of
+them is a separate owner-approved operation, after GPT/Buchiki
+exact-head acceptance and a clean integration PR — never from this
+stack directly. Canonical procedure: `docs/auth-schema-migration.md`
+(backup first, `db:migrate:check` preflight, one transaction per
+migration with ledger + checksum, verify, then deploy).
+
+| Version | Migration | Adds | Rollback warning |
+| --- | --- | --- | --- |
+| 4 | `0004_owner_promotion_audit` | Owner-change requests + append-only owner audit | Drops audit + live requests |
+| 5 | `0005_decision_audit_outbox` | Decision/denial audit actions + notification outbox | Drops outbox; export new-action audit rows first |
+| 6 | `0006_outbox_stepup_audit` | Outbox claim fencing/backoff/dead-letter + step-up audit detail | Drops claim columns/detail; export step-up rows first |
+| 7 | `0007_outbox_event_identity` | Outbox `event_id` obligation/recipient binding | Obligations cover nobody; recovery re-sends at-least-once |
+| 8 | `0008_event_identity_check` | Canonical-UUID CHECK on `event_id` | Malformed values normalised to NULL are not restored |
+| 9 | `0009_reset_issuance_order` | Reset `issuance_seq` durable ordering | Resets invalidated by 0009 are not restored |
+
+Preflight checklist before any apply (read-only first):
+
+1. Backup: Neon branch or `pg_dump` custom format, recorded.
+2. Ledger inventory: `SELECT version, name, checksum FROM
+   public.workbench_schema_migrations ORDER BY version;` — must be
+   a contiguous prefix, one row per version, manifest-exact names,
+   checksum-consistent, no unknown version. Corrupt ledger =
+   stop, manual resolution, never auto-repair or ledger edits.
+3. Superseded-0005 checksum check (see migration doc): disposable
+   database with the old checksum is recreated; non-disposable
+   stops for a separately reviewed forward repair.
+4. Data preflight: duplicate case-insensitive emails, unexpected
+   statuses, outstanding reset tokens that 0002/0009 invalidate.
+5. Environment targeting: confirm the database the app will use is
+   the database being migrated (names only in GitHub, no values).
+6. Apply in version order, verify `db:migrate:check` exits 0,
+   then deploy the build expecting that version. Preferred
+   mitigation is application rollback; schema rollback is
+   destructive, one version at a time, guarded, backup first.
+
+Proven so far: disposable PGlite proof (fresh 0001→0008, ledger/
+checksum, idempotent reapply, stepwise rollback, dump restore)
+and unit regressions including superseded-0005 checksum refusal.
+Not proven: see §2.
+
+## 2. Two-connection PostgreSQL proof (owed)
+
+PGlite is single-connection WASM; it does not prove true
+two-connection behaviour. Still owed on a disposable real
+PostgreSQL (never production):
+
+- Concurrent governance transitions under the advisory lock
+  (promotion/demotion races, cap-2 reservation).
+- Outbox claim fencing: two workers, one row, exactly one send;
+  lease expiry and reclaim.
+- Step-up attempt reservation concurrency at the threshold.
+- Migration lock contention: apply while a second connection
+  holds locks; ledger checksum exactly-one-row under contention.
+- Backup/restore with `pg_dump`/Neon PITR, not only PGlite dump.
+- Neon HTTP transaction behaviour vs the runner's transaction
+  assumptions.
+
+Until that proof exists, label PostgreSQL concurrency
+**unproven**; do not claim it from PGlite or unit tests.
+
+## 3. Outbox retry cron (manual today)
+
+`retryNotificationOutbox` exists and is entrypoint-tested, but no
+production schedule invokes it: the retry cron is **manual**
+(operator-run) in this tree — there is no `vercel.json` crons
+entry and no other scheduler wiring. Before release, decide and
+wire one, with: authenticated invocation (no public unauthenticated
+trigger), bounded batch/limit, overlap safety via claim fencing,
+dead-letter owner alerting, and a runbook entry. Scheduling it is
+a provider change needing owner approval; this inventory does not
+schedule anything.
+
+## 4. Login-first / authenticated E2E (NOT VERIFIED)
+
+Live production still serves a guest dashboard: login-first FAIL,
+authenticated E2E **NOT VERIFIED** (0/12). Preview login-first
+passing is not live proof. Owed, with owner-controlled identities
+only, after canonical environment + migrations + deploy gates:
+
+1. Unauthenticated `/` and deep links redirect to login.
+2. Session endpoint reports no user; no dashboard data leaks.
+3. Set-password (forced first login) with OTP completes.
+4. Forgot-password reset is single-use; old password fails, new
+   password works; sibling tokens invalidated.
+5. Authenticated dashboard loads real Render-backed data via the
+   same-origin proxy; no token reaches the browser.
+6. Approval principal separation (requester ≠ approver).
+7. Second-owner promotion, revocation and equal-owner parity in
+   both directions.
+8. Honest cold-start/error states (no fabricated success).
+
+## 5. G-Q2 / target-veto (open)
+
+Owner confirmed equal full OWNER permission for both owners
+(Option C). Still owed: GPT ratification G-Q2-1..9 of the guard
+forms/numbers (cap, cooling-off, countersign form, step-up,
+audit retention) and the target-veto/kill-switch disposition —
+a demotion target must not gain a unilateral veto that breaks
+equal-owner symmetry, and no guard may be weakened to make tests
+pass. Until ratified, governance stays draft/HOLD.
+
+## 6. Release sequence reminder
+
+Successors pass exact-head GPT/Buchiki/Astra review → one clean
+integration PR from current main (tree-identical, exact-head CI,
+canonical Preview SHA-match) → disposable-PostgreSQL proof (§2) →
+env names/canonical scope verified → GPT/Buchiki CONFIRMED READY
++ HOLD lift → owner-approved merge/deploy → verify deployed SHA,
+login-first and authenticated E2E live. Nothing in this inventory
+authorises skipping a step.
