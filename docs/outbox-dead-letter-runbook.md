@@ -86,6 +86,11 @@ only, no query string or fragment (never put a token in the
 URL; use the bearer header), no trailing-dot hostname;
 WB124: no bare trailing `?`/`#` either (the URL parser
 normalises those away, so the raw string is checked);
+WB125: the raw URL must already be canonical -- no whitespace,
+control or backslash spellings, no dot/empty path segments, and
+no percent-encoded (or double-encoded) `?`/`#`/`/`/`\`/`.`
+delimiters a downstream decode could revive (ordinary
+percent-encoding such as `%20` stays allowed);
 optional `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN` is sent as a
 bearer header. Redirects are refused and the call times out at
 5s; failure reports `alerted:false` and never masks the retry.

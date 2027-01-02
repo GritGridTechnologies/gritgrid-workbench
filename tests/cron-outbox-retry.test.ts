@@ -403,3 +403,35 @@ test("WB124 webhook bare ?/# delimiters refused (parser normalises them away)", 
   ]) assert.equal(mk(url), undefined, url)
   assert.ok(mk("https://hooks.example.com/alerts"))
 })
+
+test("WB125 webhook raw URL canonical: no encoded delimiters/dot segments/backslash/controls", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  const fetchOk = async () => ({ ok: true, status: 204 })
+  const mk = (url: string) => createDeadLetterWebhookSink({
+    enabled: "true", url, allowedHosts: "hooks.example.com",
+    fetchImpl: fetchOk as any } as any)
+  // GPT/Astra WB124 residual: percent-encoded %3F/%23 stay path
+  // data client-side but a downstream decode turns them into
+  // query/fragment delimiters; the parser likewise normalises
+  // dot segments, backslashes and embedded tab/newline away, so
+  // the configured endpoint is not the canonical one reviewed.
+  for (const url of [
+    "https://hooks.example.com/alerts%3Ftoken=x",
+    "https://hooks.example.com/alerts%23frag",
+    "https://hooks.example.com/a%2fb",
+    "https://hooks.example.com/a%5cb",
+    "https://hooks.example.com/a/../alerts",
+    "https://hooks.example.com/%2e%2e/alerts",
+    "https://hooks.example.com/./alerts",
+    "https://hooks.example.com//alerts",
+    "https://hooks.example.com\\alerts",
+    " https://hooks.example.com/alerts",
+    "https://hooks.example.com/alerts ",
+    "https://hooks.example.com/al\terts",
+    "https://hooks.example.com/al\nerts",
+    "https://hooks.example.com/alerts%253Ftoken=x",
+  ]) assert.equal(mk(url), undefined, JSON.stringify(url))
+  assert.ok(mk("https://hooks.example.com/alerts"))
+  assert.ok(mk("https://hooks.example.com/hooks/dead-letter"))
+  assert.ok(mk("https://hooks.example.com/a%20b"))
+})

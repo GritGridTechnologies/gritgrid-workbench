@@ -224,7 +224,12 @@ export async function handleOutboxRetryCron(input: {
  * endpoint only -- default https port, no query/fragment,
  * no trailing-dot hostname. WB124: no bare ?/# either -- the
  * URL parser normalises a trailing bare delimiter to empty
- * search/hash, so the raw string is checked too.
+ * search/hash, so the raw string is checked too. WB125: the
+ * raw string must already be canonical -- no whitespace/control/
+ * backslash spellings the parser normalises away, no dot or
+ * empty path segments, and no percent-encoded (or double-
+ * encoded) ? # / \\ . delimiters a downstream decode could
+ * revive; ordinary percent-encoding stays allowed.
  * Non-2xx/network failure throws so the handler reports
  * alerted:false without masking the retry. Enabling this in any
  * environment is a provider change needing owner approval; no
@@ -244,6 +249,22 @@ export function createDeadLetterWebhookSink(input: {
   // invisible to the WB123 check below; refuse any ?/# in the
   // raw configured string so the endpoint is exactly canonical.
   if (input.url.includes("?") || input.url.includes("#")) return undefined
+  // WB125: the raw string must already be the canonical endpoint.
+  // The parser silently strips leading/trailing whitespace and
+  // embedded tab/newline, treats backslash as a separator and
+  // resolves dot segments; percent-encoded (or double-encoded)
+  // ? # / \ . delimiters stay path data here but a downstream
+  // decode would turn them into real delimiters. Refuse all of
+  // those spellings; ordinary percent-encoding (e.g. %20) stays.
+  if (/[\s\\\u0000-\u001f\u007f]/.test(input.url) ||
+      /%(?:25)?(?:3f|23|2f|5c|2e)/i.test(input.url) ||
+      /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(input.url))
+    return undefined
+  const rawPath = /^https:\/\/[^/]+(\/.*)?$/i.exec(input.url)?.[1] ?? ""
+  if (rawPath.split("/").some((seg, i, all) =>
+      seg === "." || seg === ".." ||
+      (seg === "" && i > 0 && i < all.length - 1)))
+    return undefined
   let parsed: URL
   try { parsed = new URL(input.url) } catch { return undefined }
   // WB123 canonical endpoint: default https port only (URL
