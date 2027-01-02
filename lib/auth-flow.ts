@@ -91,8 +91,16 @@ export function otpRejection(state: OtpState, nowMs: number = Date.now()): strin
 /** Basic in-memory fixed-window rate limiter (per server instance). */
 const buckets = new Map<string, { count: number; resetAt: number }>()
 export function rateLimited(key: string, limit: number, windowMs: number, nowMs: number = Date.now()): boolean {
-  if (buckets.size > 10_000) {
+  // R571V-1: hostile seam values fail closed, never open; bucket
+  // map is bounded -- at capacity with no expired bucket to evict
+  // a NEW key is limited rather than growing memory without bound.
+  if (typeof key !== "string" || !key ||
+      !Number.isInteger(limit) || limit < 1 ||
+      !Number.isFinite(windowMs) || windowMs <= 0 ||
+      !Number.isFinite(nowMs)) return true
+  if (buckets.size >= 10_000 && !buckets.has(key)) {
     for (const [k, v] of buckets) if (v.resetAt <= nowMs) buckets.delete(k)
+    if (buckets.size >= 10_000) return true
   }
   const bucket = buckets.get(key)
   if (!bucket || bucket.resetAt <= nowMs) {
@@ -119,7 +127,22 @@ export function clientIp(headers: { get(name: string): string | null }): string 
 
 /** Strip CR/LF/control chars so a signup name cannot inject email headers/body lines. */
 export function sanitizeDisplayName(name: string): string {
-  return name.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 120)
+  // R571V-2: also strip bidi controls / zero-width / BOM so a
+  // signup name cannot visually spoof owner mail, and truncate by
+  // code point so a surrogate pair is never split.
+  const cleaned = String(name ?? "")
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+/g, " ")
+    .replace(/\s+/g, " ").trim()
+  return [...cleaned].slice(0, 120).join("")
+}
+
+/** R571O-4: retry-worker limit seam -- NaN/fractional/hostile
+ * values normalise to a bounded positive integer instead of
+ * starving every obligation (Math.min(NaN) poisoned the claim). */
+export function normalizeRetryLimit(limit: unknown): number {
+  const n = typeof limit === "string" ? Number(limit) : limit
+  if (typeof n !== "number" || !Number.isFinite(n)) return 20
+  return Math.max(1, Math.min(50, Math.floor(n)))
 }
 
 /** CSRF defence-in-depth: if Origin is present it must match Host. */
@@ -238,53 +261,52 @@ export async function notifyOwnersAndTargetFlow(
     : classifyRecipients([targetEmail])
   if (target.malformed > 0) { incomplete = true; deps.onFailure?.() }
   let queryFailed = false
-  const sleep = deps.sleep ??
+  const rawSleep = deps.sleep ??
     ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
+  // R560M-3: a throwing/hostile sleep seam must never escape
+  // before the fallback path -- backoff is best-effort only.
+  const sleep = async (ms: number) => { try { await rawSleep(ms) } catch { /* best-effort */ } }
   for (let attempt = 0; attempt < 3 && recipients === null; attempt++) {
     if (attempt > 0) await sleep(attempt * 100)
     try {
       const owners = await deps.listOwnerEmails()
-      // Per-element sanitisation (R551F-4): one malformed/non-string
-      // owner row is dropped individually; it can never throw the
-      // whole query and suppress the healthy owner. Dropped rows
-      // flag incomplete delivery (that owner may be missed).
       const classified = classifyRecipients(owners)
-      // Only malformed rows flag incomplete (R551J-3); duplicate /
-      // case-variant rows are ordinary dedupe.
-      if (classified.malformed > 0) incomplete = true
-      // R581-1130-3: duplicate owner rows are distinct OWNER
-      // identities sharing one mailbox (DB unique-lower(email)
-      // should prevent this; if it ever appears, one send cannot
-      // prove both owners covered) -- flag incomplete and persist
-      // the durable obligation instead of silently deduping.
-      if (classified.duplicates > 0) incomplete = true
       if (classified.recipients.length === 0)
         throw new Error("no valid owner recipients")
+      // R551L-1: incomplete flags commit only from the attempt
+      // that actually succeeds -- a healed retry must not leave a
+      // stale incomplete/obligation from an earlier bad snapshot.
+      // R560M-1: more valid owners than the cap-2 invariant is
+      // itself incomplete (cardinality breach), never silently
+      // treated as a normal pair; all are still notified.
+      if (classified.malformed > 0 || classified.duplicates > 0 ||
+          classified.recipients.length > 2) incomplete = true
       recipients = dedupeRecipients(
         [...classified.recipients, ...target.recipients])
+      queryFailed = false
     } catch { queryFailed = true }
   }
-  // One aggregate failure signal for the owner query, not one per
-  // retry attempt (R551F-4).
   if (queryFailed && recipients === null) deps.onFailure?.()
   if (recipients === null) {
-    // Owner list unknowable: deliver durably to every address we do
-    // know (actor + target) and flag incomplete -- the other owner
-    // may be missed, which callers must signal, never hide.
     incomplete = true
     recipients = dedupeRecipients(
       [...(deps.fallbackEmails ?? []), ...target.recipients])
   }
-  let obligationPersisted = false
-  if (incomplete && deps.persistIncompleteObligation) {
-    // Durable obligation so the missing owner is recovered by the
-    // retry worker after the owner query heals (R551F-1), instead
-    // of the incomplete marker dying with this caller.
-    try {
-      obligationPersisted = await deps.persistIncompleteObligation(eventId)
-      if (!obligationPersisted) deps.onFailure?.()
-    } catch { deps.onFailure?.() }
+  // R551L-3: obligation persistence itself is retried boundedly;
+  // one transient failure must not lose missing-owner recovery.
+  const persistObligation = async (): Promise<boolean> => {
+    if (!deps.persistIncompleteObligation) return false
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await sleep(attempt * 100)
+      try {
+        if (await deps.persistIncompleteObligation(eventId)) return true
+      } catch { /* bounded retry below */ }
+    }
+    deps.onFailure?.()
+    return false
   }
+  let obligationPersisted = false
+  if (incomplete) obligationPersisted = await persistObligation()
   const results = await Promise.all(recipients.map(async (to) => {
     try {
       const result = await deps.sendToRecipient(to, eventId)
@@ -294,10 +316,16 @@ export async function notifyOwnersAndTargetFlow(
       return false
     }
   }))
+  // R571O-1: a send that throws/fails AFTER a successful owner
+  // query (e.g. pre-outbox-insert) previously left no durable
+  // obligation, so that owner was unrecoverable. Persist the
+  // obligation now (same event identity; recovery re-derives the
+  // owner set and covered/in-flight rows prevent duplicates).
+  if (results.some((ok) => !ok)) {
+    incomplete = true
+    if (!obligationPersisted) obligationPersisted = await persistObligation()
+  }
   if (obligationPersisted && deps.completeIncompleteObligation) {
-    // Initial sends have settled: release the obligation fence so
-    // recovery can claim it now (R571P-4). A failed release is
-    // signalled; the fallback lease still bounds recovery delay.
     try {
       if (!(await deps.completeIncompleteObligation(eventId))) deps.onFailure?.()
     } catch { deps.onFailure?.() }
@@ -599,6 +627,18 @@ WHERE key_hash = $1
 export function canonicalWindowStart(windowStart: string | null | undefined): string {
   if (typeof windowStart !== "string" || !windowStart.trim())
     throw new Error("rate-limit window identity is required")
+  // R551L-4: Date.parse aliases out-of-domain instants
+  // (2027-02-30 -> 2027-03-02); require strict ISO shape and a
+  // real calendar date/time so distinct windows never alias.
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(\.\d{1,9})?(Z|[+-]\d{2}:?\d{2})$/
+    .exec(windowStart.trim())
+  if (!m) throw new Error("rate-limit window identity is invalid")
+  const [, y, mo, d, h, mi, sec] = m
+  const probe = new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +sec))
+  if (probe.getUTCFullYear() !== +y || probe.getUTCMonth() !== +mo - 1 ||
+      probe.getUTCDate() !== +d || probe.getUTCHours() !== +h ||
+      probe.getUTCMinutes() !== +mi || probe.getUTCSeconds() !== +sec)
+    throw new Error("rate-limit window identity is invalid")
   const ms = Date.parse(windowStart)
   if (!Number.isFinite(ms))
     throw new Error("rate-limit window identity is invalid")

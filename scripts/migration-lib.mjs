@@ -108,7 +108,8 @@ export function evaluateAuthSchema({ appliedVersion, missingObjects, ledgerError
         `never creates or alters tables.`,
     }
   }
-  if (appliedVersion === null || appliedVersion < EXPECTED_AUTH_SCHEMA_VERSION) {
+  if (typeof appliedVersion !== "number" || !Number.isInteger(appliedVersion) ||
+      appliedVersion < EXPECTED_AUTH_SCHEMA_VERSION) {
     return {
       ok: false,
       error:

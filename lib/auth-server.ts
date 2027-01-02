@@ -35,7 +35,7 @@ import {
   RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, parseRateLimitStateRow,
   verifyRateLimitRelease, notifyOwnersAndTargetFlow, notifyDeliveryIncomplete,
   validId, dedupeRecipients,
-  isNotificationOutboxKind,
+  isNotificationOutboxKind, normalizeRetryLimit,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
@@ -513,9 +513,19 @@ async function sendViaOutbox(
  * decides in the authenticated queue with step-up password.
  */
 async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {
-  const sql = database()
-  const owners = (await sql`SELECT email FROM workbench_users
-    WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
+  // R571U-1: signup already committed (Pending); a throwing
+  // owner query must never misreport it as failed.
+  let owners: Array<{ email: string }>
+  try {
+    const sql = database()
+    owners = (await sql`SELECT email FROM workbench_users
+      WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
+  } catch {
+    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request" }))
+    return
+  }
+  if (owners.length > 2)
+    console.error(JSON.stringify({ event: "workbench-auth-config", reason: "owner-cardinality-breach" }))
   if (owners.length === 0) {
     console.error(JSON.stringify({ event: "workbench-auth-config", reason: "no-active-owner" }))
     return
@@ -795,7 +805,7 @@ export async function retryNotificationOutbox(limit = 20) {
   const sql = database()
   const claimToken = randomUUID()
   const claimed = (await sql.query(NOTIFICATION_OUTBOX_CLAIM_SQL,
-    [Math.max(1, Math.min(limit, 50)), claimToken])) as Array<{
+    [normalizeRetryLimit(limit), claimToken])) as Array<{
       id: string; kind: string; recipient: string; subject: string; body: string
     created_at: string; event_id: string | null
     }>

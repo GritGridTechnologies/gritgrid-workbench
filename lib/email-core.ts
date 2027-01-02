@@ -64,9 +64,19 @@ export async function sendEmail(
     logEmailFailure(kind, "email-not-configured")
     return { sent: false, reason: "email-not-configured" }
   }
+  // R571W-3: validate injected deps -- hostile timeout/sleep/
+  // fetch seams fail closed (sent:false), never throw or hang.
   const fetchFn = deps.fetchFn ?? fetch
-  const sleep = deps.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms)))
-  const timeoutMs = deps.timeoutMs ?? EMAIL_SEND_TIMEOUT_MS
+  if (typeof fetchFn !== "function") {
+    logEmailFailure(kind, "email-deps-invalid")
+    return { sent: false, reason: "email-deps-invalid" }
+  }
+  const rawSleep = typeof deps.sleep === "function" ? deps.sleep
+    : (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const sleep = async (ms: number) => { try { await rawSleep(ms) } catch { /* best-effort */ } }
+  const timeoutMs = typeof deps.timeoutMs === "number" &&
+    Number.isFinite(deps.timeoutMs) && deps.timeoutMs > 0
+    ? Math.min(deps.timeoutMs, 60_000) : EMAIL_SEND_TIMEOUT_MS
   const idempotencyKey = deps.idempotencyKey &&
     /^[A-Za-z0-9_-]{1,128}$/.test(deps.idempotencyKey) ? deps.idempotencyKey : null
   let lastReason = "provider-unreachable"
