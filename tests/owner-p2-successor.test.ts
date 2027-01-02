@@ -22,7 +22,7 @@ async function govDb() {
   const db = new PGlite()
   for (const m of ["0001_auth_schema", "0002_password_reset_purpose",
     "0003_signup_email_verification", "0004_owner_promotion_audit",
-    "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity", "0008_event_identity_check"])
+    "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity", "0008_event_identity_check", "0009_reset_issuance_order"])
     await db.exec(read(`db/migrations/${m}.sql`))
   const seed = async (uid: string, role: string) => db.query(
     "INSERT INTO workbench_users (id,name,email,password_hash,role,status,must_change_password) VALUES ($1,$2,$3,'x',$4,'Active',FALSE)",
