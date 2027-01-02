@@ -512,3 +512,174 @@ test("WB102 recovery aborts timed-out seam and reconciles late coverage", async 
   assert.equal(aborted, true)
   assert.deepEqual(result, { complete: true, recovered: 1 })
 })
+
+test("WB103 governance fallback obligation releases and recovers without duplicate, both orders", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_notification_outbox (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INT NOT NULL DEFAULT 0,
+      last_reason TEXT, sent_at TIMESTAMPTZ, event_id TEXT,
+      claim_token TEXT, claimed_at TIMESTAMPTZ,
+      next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`)
+    for (const order of [owners, [...owners].reverse()]) {
+      await db.query("DELETE FROM workbench_notification_outbox")
+      const delivery = await flow.notifyOwnersAndTargetFlow({
+        listOwnerEmails: async () => { throw new Error("owner query down") },
+        fallbackEmails: [order[0]],
+        persistIncompleteObligation: async () => false,
+        persistFallbackObligation: async (eventId: string) => {
+          const r = await db.query(flow.NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
+            [eventId, "s", "b"])
+          return r.rows.length === 1
+        },
+        completeIncompleteObligation: async (eventId: string) => {
+          const r = await db.query(flow.NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL, [eventId])
+          return r.rows.length === 1
+        },
+        sendToRecipient: async (to: string, eventId: string) => {
+          await db.query(flow.NOTIFICATION_OUTBOX_INSERT_SQL,
+            [flow.outboxRowIdForEventRecipient(eventId, to), "owner-change", to, "s", "b", eventId])
+          await db.query("UPDATE workbench_notification_outbox SET status='sent' WHERE recipient=$1", [to])
+          return { sent: true }
+        },
+        sleep: async () => {},
+      }, null)
+      const obligation = (await db.query(
+        "SELECT event_id, next_attempt_at<=NOW() AS due FROM workbench_notification_outbox WHERE id=$1",
+        [delivery.eventId])).rows[0] as any
+      assert.equal(obligation.due, true, "fallback obligation released by stable identity")
+      // Recovery claim assigns the stable row identity as event id.
+      await db.query("UPDATE workbench_notification_outbox SET claim_token='c1' WHERE id=$1", [delivery.eventId])
+      const assigned = await db.query(flow.NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+        [delivery.eventId, "c1", delivery.eventId])
+      assert.equal(assigned.rows.length, 1)
+      const recoveredTo: string[] = []
+      const recovery = await flow.recoverOwnerObligationFlow({
+        listOwnerEmails: async () => order,
+        coveredRecipients: async () => (await db.query(
+          flow.NOTIFICATION_OWNER_COVERED_SQL, [delivery.eventId])).rows.map((x: any) => x.recipient),
+        inFlightRecipients: async () => (await db.query(
+          flow.NOTIFICATION_OWNER_INFLIGHT_SQL, [delivery.eventId])).rows.map((x: any) => x.recipient),
+        sendToRecipient: async (to: string) => { recoveredTo.push(to); return { sent: true } },
+      })
+      assert.deepEqual(recoveredTo, [order[1]], "covered owner not resent")
+      assert.deepEqual(recovery, { complete: true, recovered: 1 })
+    }
+  } finally { await db.close() }
+})
+
+test("WB103 obligation retries are idempotent under lost response; signup id stable", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_notification_outbox (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INT NOT NULL DEFAULT 0,
+      event_id TEXT, claim_token TEXT,
+      next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`)
+    const eventId = crypto.randomUUID()
+    // Commit with lost response, then retry: one row, both report success.
+    for (let i = 0; i < 2; i++) {
+      const r = await db.query(flow.NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+        [eventId, "s", "b", eventId])
+      assert.equal(r.rows.length, 1)
+    }
+    const fb = await db.query(flow.NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
+      [eventId, "s", "b"])
+    assert.equal(fb.rows.length, 1, "fallback retry against landed primary is idempotent")
+    assert.equal(((await db.query(
+      "SELECT count(*)::int AS n FROM workbench_notification_outbox")).rows[0] as any).n, 1)
+    // Deterministic event+recipient outbox row: late duplicate insert is a no-op.
+    const rowId = flow.outboxRowIdForEventRecipient(eventId, owners[0].toUpperCase())
+    assert.equal(rowId, flow.outboxRowIdForEventRecipient(eventId, owners[0]))
+    assert.notEqual(rowId, flow.outboxRowIdForEventRecipient(eventId, owners[1]))
+    await db.query(flow.NOTIFICATION_OUTBOX_INSERT_SQL,
+      [rowId, "owner-change", owners[0], "s", "b", eventId])
+    const dup = await db.query(flow.NOTIFICATION_OUTBOX_INSERT_SQL,
+      [rowId, "owner-change", owners[0], "s", "b", eventId])
+    assert.equal(dup.rows.length, 0)
+  } finally { await db.close() }
+  const seen: unknown[] = []
+  await flow.notifyOwnerOfSignupFlow({
+    queryOwners: async () => { throw new Error("db down") },
+    persistObligation: async (id: unknown) => { seen.push(id); throw new Error("lost") },
+    persistFallbackObligation: async (id: unknown) => { seen.push(id); return true },
+    sendToOwner: async () => ({ sent: true }), sleep: async () => {},
+  })
+  assert.ok(seen.length >= 2)
+  assert.equal(new Set(seen).size, 1, "same stable obligation id across retries")
+  assert.equal(flow.isCanonicalEventId(seen[0]), true)
+})
+
+test("WB103 production email honours external AbortSignal; late row fences duplicate", async () => {
+  process.env.RESEND_API_KEY = "test-key"; process.env.WORKBENCH_EMAIL_FROM = "a@example.test"
+  const controller = new AbortController()
+  let fetchAborted = false
+  const pending = sendEmail("owner-change", owners[0], "s", "b", {
+    signal: controller.signal,
+    fetchFn: ((_url: string, init: any) => new Promise((_res, rej) => {
+      init.signal.addEventListener("abort", () => {
+        fetchAborted = true
+        const e = new Error("aborted"); e.name = "AbortError"; rej(e)
+      })
+    })) as never,
+    sleep: async () => {},
+  } as never)
+  controller.abort()
+  const result = await pending
+  assert.equal(result.sent, false); assert.equal(fetchAborted, true)
+  const { readFileSync } = await import("node:fs")
+  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  assert.match(server, /sendToRecipient: \(to, signal\)/)
+  assert.match(server, /signal\?: AbortSignal/)
+  // Late landing after reconcile: next recovery sees in-flight, sends nothing.
+  let landed = false, sends = 0
+  const first = await recoverOwnerObligationFlow({
+    listOwnerEmails: async () => [owners[0]],
+    coveredRecipients: async () => [],
+    inFlightRecipients: async () => landed ? [owners[0]] : [],
+    sendToRecipient: async () => { sends += 1; await new Promise((r) => setTimeout(r, 60)); landed = true; return { sent: true } },
+    timeoutMs: 15,
+  } as never)
+  assert.equal(first.complete, false)
+  await new Promise((r) => setTimeout(r, 80))
+  const second = await recoverOwnerObligationFlow({
+    listOwnerEmails: async () => [owners[0]],
+    coveredRecipients: async () => [],
+    inFlightRecipients: async () => landed ? [owners[0]] : [],
+    sendToRecipient: async () => { sends += 1; return { sent: true } },
+  } as never)
+  assert.equal(second.complete, false); assert.equal(sends, 1, "no duplicate after late landing")
+})
+
+test("WB103 reset fallback kill preserves newer token", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_password_resets (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, purpose TEXT NOT NULL,
+      used_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL)`)
+    await db.query(`INSERT INTO workbench_password_resets VALUES
+      ('old','u1','FORGOT_PASSWORD',NULL,NOW()-interval '2 hours'),
+      ('failed','u1','FORGOT_PASSWORD',NULL,NOW()-interval '1 hour'),
+      ('newer','u1','FORGOT_PASSWORD',NULL,NOW()),
+      ('forced','u1','FORCED_FIRST_LOGIN',NULL,NOW()-interval '3 hours')`)
+    const killed = await db.query(flow.RESET_KILL_FALLBACK_SQL, ["u1", "failed"])
+    assert.ok(killed.rows.length >= 1)
+    const rows = (await db.query(
+      "SELECT id, used_at IS NOT NULL AS dead FROM workbench_password_resets ORDER BY id")).rows as any[]
+    assert.deepEqual(Object.fromEntries(rows.map((r) => [r.id, r.dead])),
+      { failed: true, forced: false, newer: false, old: true })
+  } finally { await db.close() }
+})

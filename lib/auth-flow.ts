@@ -302,10 +302,13 @@ export async function withDeadline<T>(
  * returns. Per-owner send failures are isolated and incomplete. */
 export async function notifyOwnerOfSignupFlow(deps: {
   queryOwners: () => Promise<unknown>
-  persistObligation: () => Promise<unknown>
+  /** WB103: callbacks receive the one stable obligation identity
+   * generated for this notice, reused across every retry so a
+   * commit-with-lost-response retry is idempotent (same row id). */
+  persistObligation: (obligationId: string) => Promise<unknown>
   /** WB102 fallback obligation (e.g. legacy NULL-event row) when
    * the primary insert terminally fails; exact true required. */
-  persistFallbackObligation?: () => Promise<unknown>
+  persistFallbackObligation?: (obligationId: string) => Promise<unknown>
   sendToOwner: (email: string) => Promise<{ sent: boolean }>
   onFailure?: (reason: string) => void
   sleep?: (ms: number) => Promise<void>
@@ -325,6 +328,7 @@ export async function notifyOwnerOfSignupFlow(deps: {
   // honest terminal state (operator alerting on that event).
   let obligationPersisted: boolean | undefined
   let obligationFallbackUsed = false
+  const obligationId = crypto.randomUUID()
   const persist = async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) {
@@ -333,7 +337,7 @@ export async function notifyOwnerOfSignupFlow(deps: {
         catch { /* best-effort backoff */ }
       }
       try {
-        if (await deps.persistObligation() === true) {
+        if (await deps.persistObligation(obligationId) === true) {
           obligationPersisted = true; return
         }
       } catch { /* bounded retry */ }
@@ -347,7 +351,7 @@ export async function notifyOwnerOfSignupFlow(deps: {
         catch { /* best-effort backoff */ }
       }
       try {
-        if (await deps.persistFallbackObligation() === true) {
+        if (await deps.persistFallbackObligation(obligationId) === true) {
           obligationPersisted = true; obligationFallbackUsed = true; return
         }
       } catch { /* bounded retry */ }
@@ -608,16 +612,28 @@ INSERT INTO workbench_notification_outbox
   (id, kind, recipient, subject, body, event_id, next_attempt_at)
 VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, $4,
         NOW() + interval '15 minutes')
+ON CONFLICT (id) DO UPDATE SET updated_at = NOW()
+  WHERE workbench_notification_outbox.recipient = '${OWNER_OBLIGATION_RECIPIENT}'
+    AND (workbench_notification_outbox.event_id IS NULL
+         OR workbench_notification_outbox.event_id = $4)
 RETURNING id`
 /** WB102 fallback obligation: legacy NULL-event shape, used only
  * when the primary event-bound insert terminally fails (e.g.
- * event CHECK/constraint fault). Recovery assigns a durable
- * event identity on claim (R571P-2). Params: id,subject,body. */
+ * event CHECK/constraint fault). WB103: callers pass the stable
+ * event identity as the row id, so release matches by id and
+ * recovery assigns that same identity as event_id -- initial
+ * coverage stays bound, no duplicate resend. Retries are
+ * idempotent on the primary key (lost-response safe).
+ * Params: id(=eventId),subject,body. */
 export const NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL = `
 INSERT INTO workbench_notification_outbox
   (id, kind, recipient, subject, body, event_id, next_attempt_at)
 VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, NULL,
         NOW() + interval '15 minutes')
+ON CONFLICT (id) DO UPDATE SET updated_at = NOW()
+  WHERE workbench_notification_outbox.recipient = '${OWNER_OBLIGATION_RECIPIENT}'
+    AND (workbench_notification_outbox.event_id IS NULL
+         OR workbench_notification_outbox.event_id = $1)
 RETURNING id`
 /** Release the initial-flow fence (R571P-4): make the obligation
  * due for recovery once initial sends have settled. Fenced to
@@ -627,7 +643,8 @@ RETURNING id`
 export const NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL = `
 UPDATE workbench_notification_outbox
 SET next_attempt_at = NOW(), updated_at = NOW()
-WHERE recipient = '${OWNER_OBLIGATION_RECIPIENT}' AND event_id = $1
+WHERE recipient = '${OWNER_OBLIGATION_RECIPIENT}'
+  AND (event_id = $1 OR id = $1)
   AND status IN ('pending', 'failed') AND claim_token IS NULL
 RETURNING id`
 /** Assign a durable event identity to a legacy obligation on
@@ -1999,7 +2016,29 @@ export const NOTIFICATION_OUTBOX_MAX_ATTEMPTS = 5
 export const NOTIFICATION_OUTBOX_INSERT_SQL = `
 INSERT INTO workbench_notification_outbox
   (id, kind, recipient, subject, body, event_id, next_attempt_at)
-VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '5 minutes') RETURNING id`
+VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '5 minutes')
+ON CONFLICT (id) DO NOTHING RETURNING id`
+/** WB103 deterministic outbox row identity for one event+recipient:
+ * a late-landing insert after a deadline/reconcile and any later
+ * recovery re-send collide on the primary key instead of creating
+ * a duplicate row/mail. Case-insensitive on the recipient. */
+export function outboxRowIdForEventRecipient(
+  eventId: string, recipient: string,
+): string {
+  return `${eventId}:${recipient.trim().toLowerCase()}`
+}
+/** WB103 reset fallback kill, scoped to the failed reset's
+ * issuance boundary: only FORGOT_PASSWORD resets issued no later
+ * than the failed one are killed (strictly before its boundary,
+ * plus the failed row itself) -- a concurrently minted, mailed
+ * newer token is never revoked. Params: userId,failedResetId. */
+export const RESET_KILL_FALLBACK_SQL = `
+UPDATE workbench_password_resets SET used_at = NOW()
+WHERE user_id = $1 AND purpose = 'FORGOT_PASSWORD' AND used_at IS NULL
+  AND (id = $2 OR created_at < (SELECT created_at
+                                FROM workbench_password_resets
+                                WHERE id = $2))
+RETURNING id`
 /** Initial-send mark, fenced to the still-pending unclaimed row so
  * a late/duplicate mark cannot recount or resurrect a finalized
  * row. Params: id,status ('sent'|'failed'),reason (nullable). */

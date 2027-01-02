@@ -38,6 +38,7 @@ import {
   validId, dedupeRecipients, classifyRecipients, safeIsoTimestamp,
   notifyOwnerOfSignupFlow, ownerAuditNextCursor, sendResetMailOrKillFlow,
   isNotificationOutboxKind, normalizeRetryLimit,
+  outboxRowIdForEventRecipient, RESET_KILL_FALLBACK_SQL,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
@@ -493,11 +494,22 @@ export async function resendSignupOtp(challenge: string) {
 async function sendViaOutbox(
   kind: Extract<EmailKind, "approval-request" | "acceptance" | "rejection" | "owner-change">,
   to: string, subject: string, text: string, eventId: string | null = null,
+  signal?: AbortSignal,
 ) {
   const sql = database()
-  const id = randomUUID()
-  await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL, [id, kind, to, subject, text, eventId])
-  const result = await sendEmail(kind, to, subject, text, { idempotencyKey: id })
+  // WB103: event-bound sends use the deterministic event+recipient
+  // row id, so a late landing / recovery re-send cannot duplicate.
+  const id = eventId ? outboxRowIdForEventRecipient(eventId, to) : randomUUID()
+  if (signal?.aborted) return { sent: false, reason: "provider-aborted" }
+  const inserted = (await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+    [id, kind, to, subject, text, eventId])) as unknown[]
+  if (inserted.length === 0) {
+    // Row already exists (initial/late send): the durable row's
+    // retry outcome governs; never send a duplicate copy here.
+    return { sent: false, reason: "outbox-row-exists" }
+  }
+  const result = await sendEmail(kind, to, subject, text,
+    { idempotencyKey: id.replace(/[^A-Za-z0-9_-]/g, "-"), signal })
   const marked = (await sql.query(NOTIFICATION_OUTBOX_MARK_SQL,
     [id, result.sent ? "sent" : "failed", result.reason ?? null])) as unknown[]
   if (marked.length === 0) {
@@ -521,12 +533,12 @@ async function sendViaOutbox(
  * same subject/body to anyone uncovered. Best-effort: failure
  * is logged, never misreports the committed signup. */
 async function persistSignupNotifyObligation(
-  subject: string, text: string,
+  subject: string, text: string, obligationId: string,
 ): Promise<boolean> {
   try {
     const sql = database()
     const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
-      [randomUUID(), subject, text, randomUUID()])) as unknown[]
+      [obligationId, subject, text, obligationId])) as unknown[]
     return rows.length === 1
   } catch {
     console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request", reason: "obligation-persist-failed" }))
@@ -552,13 +564,14 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
       return sql`SELECT email FROM workbench_users
         WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`
     },
-    persistObligation: () => persistSignupNotifyObligation(msg.subject, msg.text),
-    persistFallbackObligation: async () => {
+    persistObligation: (obligationId) =>
+      persistSignupNotifyObligation(msg.subject, msg.text, obligationId),
+    persistFallbackObligation: async (obligationId) => {
       try {
         const sql = database()
         const rows = (await sql.query(
           NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
-          [randomUUID(), msg.subject, msg.text])) as unknown[]
+          [obligationId, msg.subject, msg.text])) as unknown[]
         return rows.length === 1
       } catch { return false }
     },
@@ -795,14 +808,14 @@ async function notifyOwnersAndTarget(
     persistIncompleteObligation: async (eventId) => {
       const sql = database()
       const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
-        [randomUUID(), subject, body, eventId])) as unknown[]
+        [eventId, subject, body, eventId])) as unknown[]
       return rows.length === 1
     },
-    persistFallbackObligation: async () => {
+    persistFallbackObligation: async (eventId) => {
       const sql = database()
       const rows = (await sql.query(
         NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
-        [randomUUID(), subject, body])) as unknown[]
+        [eventId, subject, body])) as unknown[]
       return rows.length === 1
     },
     // Release the initial-flow fence once sends settle (R571P-4).
@@ -859,7 +872,8 @@ export async function retryNotificationOutbox(limit = 20) {
         if (!isCanonicalEventId(eventId)) {
           const assigned = (await sql.query(
             NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
-            [row.id, claimToken, randomUUID()])) as Array<{ event_id: string }>
+            [row.id, claimToken,
+             isCanonicalEventId(row.id) ? row.id : randomUUID()])) as Array<{ event_id: string }>
           if (assigned.length !== 1 || !isCanonicalEventId(assigned[0].event_id)) {
             console.error(JSON.stringify({
               event: "workbench-notify-failed", kind: "owner-obligation",
@@ -883,8 +897,8 @@ export async function retryNotificationOutbox(limit = 20) {
               [eventId])) as Array<{ recipient: unknown }>
             return inFlight.map((c) => c.recipient)
           },
-          sendToRecipient: (to) =>
-            sendViaOutbox("owner-change", to, row.subject, row.body, eventId),
+          sendToRecipient: (to, signal) =>
+            sendViaOutbox("owner-change", to, row.subject, row.body, eventId, signal),
           onFailure: () => console.error(JSON.stringify(
             { event: "workbench-notify-failed", kind: "owner-obligation" })),
         })
@@ -1249,7 +1263,8 @@ export async function requestPasswordReset(email: string) {
         (Number.isFinite(exp) && exp <= Date.now())
     },
     killTokenFallback: async () => {
-      const killed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL RETURNING id`) as unknown[]
+      const killed = (await sql.query(RESET_KILL_FALLBACK_SQL,
+        [row.id, resetId])) as unknown[]
       return killed.length >= 1
     },
     onFailure: (reason) => console.error(JSON.stringify(
