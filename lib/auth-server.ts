@@ -34,7 +34,7 @@ import {
   STEP_UP_PASSWORD_HASH_SQL, verifyStepUpFlow, stepUpPasswordAcceptable,
   RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, parseRateLimitStateRow,
   verifyRateLimitRelease, notifyOwnersAndTargetFlow, notifyDeliveryIncomplete,
-  validId, dedupeRecipients,
+  validId, dedupeRecipients, classifyRecipients, safeIsoTimestamp,
   isNotificationOutboxKind, normalizeRetryLimit,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
@@ -512,9 +512,32 @@ async function sendViaOutbox(
  * retired, so the mail carries no decision authority. Either owner
  * decides in the authenticated queue with step-up password.
  */
+/** R571U-2: durable obligation for a signup notice whose owner
+ * set could not be derived/sent completely. The obligation row
+ * (owner-change kind, marker recipient) is recovered by the
+ * retry worker, which re-derives current owners and sends the
+ * same subject/body to anyone uncovered. Best-effort: failure
+ * is logged, never misreports the committed signup. */
+async function persistSignupNotifyObligation(subject: string, text: string) {
+  try {
+    const sql = database()
+    await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+      [randomUUID(), subject, text, randomUUID()])
+  } catch {
+    console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request", reason: "obligation-persist-failed" }))
+  }
+}
+
 async function notifyOwnerOfSignup(user: { id: string; name: string; email: string }) {
   // R571U-1: signup already committed (Pending); a throwing
   // owner query must never misreport it as failed.
+  const origin0 = tryBaseUrl()
+  const links0 = origin0
+    ? `Sign in and decide in the pending-approvals queue: ${origin0}/pending\n` +
+      "Either owner may approve or reject with their step-up password."
+    : "Open the Workbench pending-approvals queue to decide. " +
+      "Either owner may approve or reject with their step-up password."
+  const msg0 = emailMessages.approvalRequest(sanitizeDisplayName(user.name), user.email, links0)
   let owners: Array<{ email: string }>
   try {
     const sql = database()
@@ -522,12 +545,20 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
       WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: string }>
   } catch {
     console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request" }))
+    await persistSignupNotifyObligation(msg0.subject, msg0.text)
     return
   }
-  if (owners.length > 2)
+  // R571U-3: malformed/duplicate/>2 owner rows are a breach --
+  // signalled AND obligation-backed, never log-only/deduped away.
+  const classifiedOwners = classifyRecipients(owners.map((o) => o?.email))
+  if (owners.length > 2 || classifiedOwners.malformed > 0 ||
+      classifiedOwners.duplicates > 0) {
     console.error(JSON.stringify({ event: "workbench-auth-config", reason: "owner-cardinality-breach" }))
+    await persistSignupNotifyObligation(msg0.subject, msg0.text)
+  }
   if (owners.length === 0) {
     console.error(JSON.stringify({ event: "workbench-auth-config", reason: "no-active-owner" }))
+    await persistSignupNotifyObligation(msg0.subject, msg0.text)
     return
   }
   const origin = tryBaseUrl()
@@ -913,8 +944,8 @@ async function initiateOwnerChange(
   ), "owner-governance")
   return {
     requestId, kind, status: "pending" as const,
-    notBefore: row.not_before ? new Date(row.not_before).toISOString() : null,
-    expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : null,
+    notBefore: safeIsoTimestamp(row.not_before),
+    expiresAt: safeIsoTimestamp(row.expires_at),
     emailRecipients: mail.recipients, emailsSent: mail.sent,
     emailIncomplete: notifyDeliveryIncomplete(mail),
   }
@@ -1051,7 +1082,7 @@ export async function listOwnerGovernance(
   const audit = page.slice(0, 50)
   const last = audit[audit.length - 1]
   const nextCursor = page.length > 50 && last
-    ? { createdAt: new Date(last.created_at).toISOString(), id: last.id }
+    ? { createdAt: safeIsoTimestamp(last.created_at) ?? last.created_at, id: last.id }
     : null
   return { requests, audit, nextCursor }
 }
@@ -1068,7 +1099,9 @@ export async function getSession(): Promise<AuthSession | null> {
     cookieStore.delete(SESSION_COOKIE)
     return null
   }
-  return { user: toUser(row), expiresAt: new Date(row.expires_at).toISOString() }
+  const expiresAt = safeIsoTimestamp(row.expires_at)
+  if (!expiresAt) return null
+  return { user: toUser(row), expiresAt }
 }
 
 export async function destroySession() {
@@ -1195,10 +1228,20 @@ export async function requestPasswordReset(email: string) {
     [resetId, row.id, hashToken(resetToken), new Date(Date.now() + PASSWORD_RESET_TTL_MS), row.role, row.password_hash])) as unknown[]
   if (minted.length === 0) return
   const msg = emailMessages.passwordReset(`${origin}/reset-password#token=${resetToken}`)
-  const result = await sendEmail("password-reset", row.email, msg.subject, msg.text)
-  if (!result.sent) {
-    // Email failed: kill exactly the token just minted, nothing else.
-    await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL`
+  // R571V-3: a throwing send must not leave a live unmailed
+  // token (enumeration oracle / usable secret nobody received);
+  // kill exactly the minted token on failure OR throw, and
+  // resolve generically either way.
+  let sent = false
+  try {
+    sent = (await sendEmail("password-reset", row.email, msg.subject, msg.text)).sent === true
+  } catch { sent = false }
+  if (!sent) {
+    try {
+      await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL`
+    } catch {
+      console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "password-reset", reason: "token-kill-failed" }))
+    }
   }
 }
 

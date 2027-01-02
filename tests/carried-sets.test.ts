@@ -136,3 +136,146 @@ test("R571W-3 email deps validated: bad timeout/fetch/sleep never throw or fake-
   })
   assert.equal(bad.sent, false)
 })
+
+import { classifyRecipients, recoverOwnerObligationFlow, safeIsoTimestamp, verifyStepUpFlow } from "../lib/auth-flow.ts"
+import { readFileSync } from "node:fs"
+
+test("R551L-2 throwing onFailure seam never escapes notify flow", async () => {
+  const result = await notifyOwnersAndTargetFlow({
+    listOwnerEmails: async () => { throw new Error("db down") },
+    sendToRecipient: async () => ({ sent: true }),
+    fallbackEmails: owners,
+    persistIncompleteObligation: async () => true,
+    completeIncompleteObligation: async () => true,
+    onFailure: () => { throw new Error("signal boom") },
+    sleep: async () => {},
+  }, "not-an-email")
+  assert.equal(result.sent, 2)
+  assert.equal(result.incomplete, true)
+})
+
+test("R560M-2 recipient classification is bounded and non-array safe", async () => {
+  const huge = Array.from({ length: 5000 }, (_, i) => `u${i}@example.test`)
+  const classified = classifyRecipients(huge)
+  assert.ok(classified.recipients.length <= 1000)
+  assert.ok(classified.malformed >= 4000)
+  const result = await notifyOwnersAndTargetFlow({
+    // @ts-expect-error hostile seam shape
+    listOwnerEmails: async () => "owner1@example.test",
+    sendToRecipient: async () => ({ sent: true }),
+    fallbackEmails: owners,
+    persistIncompleteObligation: async () => true,
+    sleep: async () => {},
+  }, null)
+  assert.equal(result.incomplete, true)
+  assert.equal(result.sent, 2)
+})
+
+test("R560M-4 obligation seams must return exact true", async () => {
+  let persistAttempts = 0, completeAttempts = 0
+  const result = await notifyOwnersAndTargetFlow({
+    listOwnerEmails: async () => [owners[0], "bad"],
+    sendToRecipient: async () => ({ sent: true }),
+    // @ts-expect-error hostile truthy non-boolean
+    persistIncompleteObligation: async () => { persistAttempts += 1; return 1 },
+    // @ts-expect-error hostile truthy non-boolean
+    completeIncompleteObligation: async () => { completeAttempts += 1; return "yes" },
+    sleep: async () => {},
+  }, null)
+  assert.equal(persistAttempts, 3)
+  assert.equal(completeAttempts, 0)
+  assert.equal(result.incomplete, true)
+})
+
+const stepDeps = (over: Record<string, unknown> = {}) => ({
+  reserve: async () => ({ count: 1, windowStart: new Date().toISOString() }),
+  release: async () => true,
+  passwordHash: async () => "hash",
+  comparePassword: async () => true,
+  audit: async () => {},
+  notifyThreshold: async () => ({ recipients: 2, sent: 2 }),
+  reserveFault: async () => ({ count: 1, windowStart: new Date().toISOString() }),
+  attemptEvidence: async () => null,
+  dummyHash: "dummy",
+  ...over,
+})
+const actor = { id: "owner1", role: "OWNER", status: "Active" }
+
+test("R566N-1 future reserve window fails closed without compare", async () => {
+  let compared = 0
+  const result = await verifyStepUpFlow(actor, "password-123", "ctx", stepDeps({
+    reserve: async () => ({ count: 1, windowStart: new Date(Date.now() + 3600_000).toISOString() }),
+    comparePassword: async () => { compared += 1; return true },
+  }) as never)
+  assert.equal(result.ok, false)
+  assert.equal(compared, 0)
+})
+
+test("R566N-2 fault budget window must match reservation window", async () => {
+  const windowStart = new Date().toISOString()
+  let released = 0
+  const result = await verifyStepUpFlow(actor, "password-123", "ctx", stepDeps({
+    reserve: async () => ({ count: 20, windowStart }),
+    comparePassword: async () => { throw new Error("bcrypt down") },
+    reserveFault: async () => ({ count: 1, windowStart: new Date(Date.now() - 3600_000).toISOString() }),
+    release: async () => { released += 1; return true },
+  }) as never)
+  assert.equal(result.ok, false)
+  assert.equal(released, 0)
+})
+
+test("R566N-4 compare result must be exact true and hash non-empty", async () => {
+  for (const over of [
+    { comparePassword: async () => "yes" },
+    { passwordHash: async () => "", comparePassword: async () => true },
+  ]) {
+    const result = await verifyStepUpFlow(actor, "password-123", "ctx", stepDeps(over) as never)
+    assert.equal(result.ok, false)
+  }
+})
+
+test("R571O-2 recovery with >2 owners is never complete", async () => {
+  const result = await recoverOwnerObligationFlow({
+    listOwnerEmails: async () => [...owners, "owner3@example.test"],
+    coveredRecipients: async () => [...owners, "owner3@example.test"],
+    sendToRecipient: async () => ({ sent: true }),
+  })
+  assert.equal(result.complete, false)
+})
+
+test("R571O-3 hung owner query is bounded by deadline seam", async () => {
+  const started = Date.now()
+  const result = await notifyOwnersAndTargetFlow({
+    listOwnerEmails: () => new Promise(() => {}),
+    sendToRecipient: async () => ({ sent: true }),
+    fallbackEmails: owners,
+    persistIncompleteObligation: async () => true,
+    sleep: async () => {},
+    timeoutMs: 20,
+  }, null)
+  assert.ok(Date.now() - started < 2000)
+  assert.equal(result.incomplete, true)
+  assert.equal(result.sent, 2)
+})
+
+test("R571U-2/U-3 signup notify persists durable obligation on query failure/breach", () => {
+  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  assert.match(server, /persistSignupNotifyObligation/)
+  assert.match(server, /OWNER_OBLIGATION_RECIPIENT/)
+})
+
+test("R571V-3 reset send throw kills minted token, generic return", () => {
+  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  const section = server.slice(server.indexOf("export async function requestPasswordReset"))
+  assert.match(section, /catch/)
+  assert.match(section, /used_at = NOW\(\)/)
+})
+
+test("R571W-2 invalid timestamps never throw post-commit", () => {
+  assert.equal(safeIsoTimestamp("not-a-date"), null)
+  assert.equal(safeIsoTimestamp(null), null)
+  assert.equal(safeIsoTimestamp("2027-01-02T00:00:00.000Z"), "2027-01-02T00:00:00.000Z")
+  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  assert.equal(server.includes("new Date(row.not_before).toISOString()"), false)
+  assert.equal(server.includes("new Date(last.created_at).toISOString()"), false)
+})

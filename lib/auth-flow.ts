@@ -198,6 +198,28 @@ export function notifyDeliveryIncomplete(delivery: NotifyDelivery): boolean {
     delivery.recipients <= 0 || delivery.sent < delivery.recipients
 }
 
+/** R571W-2: invalid persisted timestamps must never throw
+ * (RangeError from toISOString) after a transition committed or
+ * while listing governance/session state. */
+export function safeIsoTimestamp(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  const ms = value instanceof Date ? value.getTime()
+    : typeof value === "string" || typeof value === "number"
+      ? new Date(value).getTime() : Number.NaN
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
+}
+
+/** R571O-3: bound a seam promise so a hung DB/mail seam cannot
+ * stall notification past its fence; timeout rejects. */
+function withDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return Promise.race([promise, new Promise<T>((_, reject) =>
+    setTimeout(() => reject(new Error("seam deadline exceeded")), timeoutMs))])
+}
+function normalizeDeadlineMs(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.min(60_000, Math.max(1, Math.floor(value))) : 10_000
+}
+
 /**
  * Notify every Active OWNER plus an optional target (R546-1 seam):
  * production wires the owner query + durable-outbox send; tests wire
@@ -244,6 +266,8 @@ export async function notifyOwnersAndTargetFlow(
     completeIncompleteObligation?: (eventId: string) => Promise<boolean>
     /** Injectable bounded backoff between owner-query retries. */
     sleep?: (ms: number) => Promise<void>
+    /** R571O-3 seam deadline (default 10s, clamped 1ms..60s). */
+    timeoutMs?: number
   },
   targetEmail: string | null,
 ): Promise<NotifyDelivery> {
@@ -251,6 +275,10 @@ export async function notifyOwnersAndTargetFlow(
   // caller-supplied: distinct identical notices always get
   // distinct identities, so coverage can never be conflated.
   const eventId = crypto.randomUUID()
+  const deadlineMs = normalizeDeadlineMs(deps.timeoutMs)
+  // R551L-2: a throwing failure-signal seam must never escape
+  // or suppress fallback/obligation handling.
+  const onFailure = () => { try { deps.onFailure?.() } catch { /* signal only */ } }
   let recipients: string[] | null = null
   let incomplete = false
   // Malformed non-null target (R551J-3): dropped but flagged
@@ -259,7 +287,7 @@ export async function notifyOwnersAndTargetFlow(
   const target = targetEmail === null || targetEmail === undefined
     ? { recipients: [] as string[], malformed: 0, duplicates: 0 }
     : classifyRecipients([targetEmail])
-  if (target.malformed > 0) { incomplete = true; deps.onFailure?.() }
+  if (target.malformed > 0) { incomplete = true; onFailure() }
   let queryFailed = false
   const rawSleep = deps.sleep ??
     ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
@@ -269,7 +297,8 @@ export async function notifyOwnersAndTargetFlow(
   for (let attempt = 0; attempt < 3 && recipients === null; attempt++) {
     if (attempt > 0) await sleep(attempt * 100)
     try {
-      const owners = await deps.listOwnerEmails()
+      const owners = await withDeadline(deps.listOwnerEmails(), deadlineMs)
+      if (!Array.isArray(owners)) throw new Error("owner query returned non-array")
       const classified = classifyRecipients(owners)
       if (classified.recipients.length === 0)
         throw new Error("no valid owner recipients")
@@ -286,7 +315,7 @@ export async function notifyOwnersAndTargetFlow(
       queryFailed = false
     } catch { queryFailed = true }
   }
-  if (queryFailed && recipients === null) deps.onFailure?.()
+  if (queryFailed && recipients === null) onFailure()
   if (recipients === null) {
     incomplete = true
     recipients = dedupeRecipients(
@@ -299,20 +328,20 @@ export async function notifyOwnersAndTargetFlow(
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) await sleep(attempt * 100)
       try {
-        if (await deps.persistIncompleteObligation(eventId)) return true
+        if (await withDeadline(deps.persistIncompleteObligation(eventId), deadlineMs) === true) return true
       } catch { /* bounded retry below */ }
     }
-    deps.onFailure?.()
+    onFailure()
     return false
   }
   let obligationPersisted = false
   if (incomplete) obligationPersisted = await persistObligation()
   const results = await Promise.all(recipients.map(async (to) => {
     try {
-      const result = await deps.sendToRecipient(to, eventId)
+      const result = await withDeadline(deps.sendToRecipient(to, eventId), deadlineMs)
       return result.sent === true
     } catch {
-      deps.onFailure?.()
+      onFailure()
       return false
     }
   }))
@@ -326,9 +355,18 @@ export async function notifyOwnersAndTargetFlow(
     if (!obligationPersisted) obligationPersisted = await persistObligation()
   }
   if (obligationPersisted && deps.completeIncompleteObligation) {
-    try {
-      if (!(await deps.completeIncompleteObligation(eventId))) deps.onFailure?.()
-    } catch { deps.onFailure?.() }
+    // R571O-2/O-3: release is retried boundedly under deadline
+    // and must return exact true; failure flags incomplete so
+    // the fallback lease/recovery path is visibly owed.
+    let released = false
+    for (let attempt = 0; attempt < 3 && !released; attempt++) {
+      if (attempt > 0) await sleep(attempt * 100)
+      try {
+        released = await withDeadline(
+          deps.completeIncompleteObligation(eventId), deadlineMs) === true
+      } catch { /* bounded retry */ }
+    }
+    if (!released) { incomplete = true; onFailure() }
   }
   return { recipients: recipients.length,
     sent: results.filter(Boolean).length, eventId,
@@ -443,21 +481,24 @@ export async function recoverOwnerObligationFlow(
     onFailure?: () => void
   },
 ): Promise<{ complete: boolean; recovered: number }> {
+  const onFailure = () => { try { deps.onFailure?.() } catch { /* signal only */ } }
   let owners: string[]
   let malformedOwners = 0
   let duplicateOwners = 0
   try {
-    const classified = classifyRecipients(await deps.listOwnerEmails())
+    const rawOwners = await deps.listOwnerEmails()
+    if (!Array.isArray(rawOwners)) throw new Error("owner query returned non-array")
+    const classified = classifyRecipients(rawOwners)
     owners = classified.recipients
     malformedOwners = classified.malformed
     // R581-1130-3: shared-mailbox duplicate owner identities can
     // never be proven covered by one address send.
     duplicateOwners = classified.duplicates
-  } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
+  } catch { onFailure(); return { complete: false, recovered: 0 } }
   if (owners.length === 0) {
-    deps.onFailure?.(); return { complete: false, recovered: 0 }
+    onFailure(); return { complete: false, recovered: 0 }
   }
-  if (malformedOwners > 0 || duplicateOwners > 0) deps.onFailure?.()
+  if (malformedOwners > 0 || duplicateOwners > 0) onFailure()
   // R576F-3: read in-flight BEFORE covered. A row transitioning
   // pending->sent between the two snapshots then appears in at
   // least one set (in-flight first, covered second), so recovery
@@ -468,24 +509,24 @@ export async function recoverOwnerObligationFlow(
     try {
       inFlight = new Set(dedupeRecipients(await deps.inFlightRecipients())
         .map((e) => e.toLowerCase()))
-    } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
+    } catch { onFailure(); return { complete: false, recovered: 0 } }
   }
   let covered: Set<string>
   try {
     covered = new Set(dedupeRecipients(await deps.coveredRecipients())
       .map((e) => e.toLowerCase()))
-  } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
+  } catch { onFailure(); return { complete: false, recovered: 0 } }
   const uncovered = owners.filter((e) => !covered.has(e.toLowerCase()))
   const awaitingInFlight = uncovered.filter(
     (e) => inFlight.has(e.toLowerCase()))
   const missing = uncovered.filter((e) => !inFlight.has(e.toLowerCase()))
   const results = await Promise.all(missing.map(async (to) => {
     try { return (await deps.sendToRecipient(to)).sent === true }
-    catch { deps.onFailure?.(); return false }
+    catch { onFailure(); return false }
   }))
   const sent = results.filter(Boolean).length
-  if (sent < missing.length) deps.onFailure?.()
-  return { complete: malformedOwners === 0 && duplicateOwners === 0 &&
+  if (sent < missing.length) onFailure()
+  return { complete: owners.length <= 2 && malformedOwners === 0 && duplicateOwners === 0 &&
       awaitingInFlight.length === 0 && sent === missing.length,
     recovered: sent }
 }
@@ -858,8 +899,15 @@ export async function verifyStepUpFlow(
       logOperational("workbench-stepup-attempt-marker-collision")
     // Empty/malformed reserve result fails closed (R546-3), never
     // count 0: that is indistinguishable from a first reservation.
+    // R566N-1: window must be a real, live instant -- a future
+    // or long-expired window is stale/forged evidence and the
+    // attempt fails closed via reconciliation, never compare.
+    const reserveWindowMs = reservation.windowStart
+      ? Date.parse(reservation.windowStart) : Number.NaN
     if (!Number.isInteger(reservation.count) || reservation.count < 1 ||
-        !reservation.windowStart)
+        !reservation.windowStart || !Number.isFinite(reserveWindowMs) ||
+        reserveWindowMs > Date.now() + 60_000 ||
+        Date.now() - reserveWindowMs >= STEP_UP_WINDOW_SECONDS * 1000 + 300_000)
       throw new Error("rate-limit reserve returned no valid row")
   } catch {
     // Ambiguous outcome (R546-3/R551F-2): a thrown reserve may have
@@ -958,7 +1006,9 @@ export async function verifyStepUpFlow(
   try {
     hash = await deps.passwordHash(actor.id)
     faultStage = "compare"
-    ok = await deps.comparePassword(stepUpPassword, hash ?? deps.dummyHash)
+    // R566N-4: exact boolean true only; truthy seam values
+    // and empty hash never authenticate.
+    ok = (await deps.comparePassword(stepUpPassword, hash ?? deps.dummyHash)) === true
   } catch {
     // Infrastructure fault, not a mismatch. Within the separate
     // fault budget (R546-4) the reservation is window-fenced
@@ -973,7 +1023,16 @@ export async function verifyStepUpFlow(
     let budgetNote = ""
     try {
       const fault = await deps.reserveFault(actor.id, reservation.windowStart)
-      if (!Number.isInteger(fault.count) || fault.count < 1)
+      // R566N-2: fault-budget window must be a live instant
+      // (its key already binds it to the main window); a stale/
+      // future window proves nothing about this reservation --
+      // treat as unavailable (held, fail closed), never release.
+      const faultWindowMs = fault.windowStart
+        ? Date.parse(fault.windowStart) : Number.NaN
+      if (!Number.isInteger(fault.count) || fault.count < 1 ||
+          !Number.isFinite(faultWindowMs) ||
+          faultWindowMs > Date.now() + 60_000 ||
+          Date.now() - faultWindowMs >= STEP_UP_WINDOW_SECONDS * 1000 + 60_000)
         throw new Error("fault budget returned no valid row")
       withinBudget = fault.count <= STEP_UP_FAULT_MAX_ATTEMPTS
       if (!withinBudget) {
@@ -994,7 +1053,7 @@ export async function verifyStepUpFlow(
       await notifyThreshold()
     return { ok: false, reason: "required" }
   }
-  if (hash && ok) {
+  if (typeof hash === "string" && hash.length > 0 && ok) {
     // Success still succeeds if release fails, but repeated
     // success+release failures accumulate toward the cap (R546-2):
     // when the held reservation reaches the cap, notify owners
@@ -1659,7 +1718,13 @@ export function classifyRecipients(emails: readonly unknown[]):
   const recipients: string[] = []
   let malformed = 0
   let duplicates = 0
-  for (const raw of emails) {
+  // R560M-2: bounded scan -- a hostile/huge recipient list
+  // cannot force unbounded work; excess counts malformed so
+  // callers flag incomplete instead of silently truncating.
+  const list = Array.isArray(emails) ? emails : []
+  if (!Array.isArray(emails)) malformed += 1
+  if (list.length > 1000) malformed += list.length - 1000
+  for (const raw of list.slice(0, 1000)) {
     if (typeof raw !== "string") { malformed += 1; continue }
     const email = raw.trim()
     if (!/^[^\s@\u0000-\u001f\u007f]+@[^\s@\u0000-\u001f\u007f]+$/.test(email)) {
