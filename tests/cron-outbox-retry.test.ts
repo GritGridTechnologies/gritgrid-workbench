@@ -289,3 +289,29 @@ test("WB119 external dead-letter webhook: disabled default, https counts-only", 
   assert.match(route, /createDeadLetterWebhookSink/)
   assert.equal(existsSync(new URL("vercel.json", root)), false)
 })
+
+test("WB120 IPv6/private literal SSRF guard + network rejection", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  const alert = { event: "workbench-outbox-dead-letter-alert" as const, claimed: 3, sent: 2, dead: 1 }
+  let calls = 0
+  const fetchOk = async () => { calls++; return { ok: true, status: 204 } }
+  for (const url of [
+    "https://[::1]/x","https://[::]/x","https://[fe80::1]/x","https://[fe9f::1]/x",
+    "https://[febf::1]/x","https://[fc00::1]/x","https://[fd00::1]/x",
+    "https://[::ffff:127.0.0.1]/x","https://[::ffff:10.0.0.1]/x",
+    "https://[::ffff:192.168.1.1]/x","https://[::127.0.0.1]/x",
+    "https://0.0.0.1/x","https://10.1.2.3/x","https://172.16.0.1/x","https://172.31.255.1/x",
+    "https://192.168.0.1/x","https://169.254.1.1/x","https://100.64.0.1/x","https://100.127.255.1/x",
+    "https://foo.localhost/x",
+  ]) assert.equal(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),undefined,url)
+  assert.equal(calls,0)
+  // Public literals still allowed.
+  for (const url of ["https://[2606:4700:4700::1111]/x","https://8.8.8.8/x","https://100.128.0.1/x","https://172.32.0.1/x"])
+    assert.ok(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),url)
+  const sinkNet = createDeadLetterWebhookSink({enabled:"true",url:"https://hooks.example.com/a",
+    fetchImpl:(async()=>{throw new Error("network down")}) as any})
+  await assert.rejects(()=>sinkNet!(alert),/network down/)
+  const route = read("app/api/cron/outbox-retry/route.ts")
+  assert.match(route,/console\.error\(JSON\.stringify\(alert\)\)[\s\S]*createDeadLetterWebhookSink/)
+  assert.match(route,/enabled but URL unsafe/)
+})
