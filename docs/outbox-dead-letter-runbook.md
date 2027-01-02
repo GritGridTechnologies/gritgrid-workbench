@@ -77,7 +77,10 @@ An opt-in HTTPS webhook can receive the same counts-only alert
 payload. It is disabled unless
 `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED` is exactly `true`
 and `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_URL` is a safe https URL
-(no embedded credentials, no loopback/private literal host);
+(no embedded credentials, no loopback/private/special-use literal
+host) whose hostname exactly matches an entry in
+`WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS` (comma list,
+no wildcards, subdomains, ports or paths; unset = no webhook);
 optional `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN` is sent as a
 bearer header. Redirects are refused and the call times out at
 5s; failure reports `alerted:false` and never masks the retry.

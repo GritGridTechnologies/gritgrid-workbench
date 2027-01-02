@@ -269,7 +269,8 @@ test("WB119 external dead-letter webhook: disabled default, https counts-only", 
   ]) assert.equal(createDeadLetterWebhookSink({ ...cfg, fetchImpl: fetchOk as any }), undefined, JSON.stringify(cfg))
   assert.equal(calls.length, 0)
   const sink = createDeadLetterWebhookSink({
-    enabled: "true", url: "https://hooks.example.com/alerts", token: "tok-123", fetchImpl: fetchOk as any })
+    enabled: "true", url: "https://hooks.example.com/alerts",
+    allowedHosts: "hooks.example.com", token: "tok-123", fetchImpl: fetchOk as any })
   assert.ok(sink)
   await sink(alert)
   assert.equal(calls.length, 1)
@@ -281,7 +282,8 @@ test("WB119 external dead-letter webhook: disabled default, https counts-only", 
   assert.ok(calls[0][1].signal instanceof AbortSignal)
   // Non-2xx and network failure reject so handler reports alerted:false.
   const sink500 = createDeadLetterWebhookSink({ enabled: "true",
-    url: "https://hooks.example.com/a", fetchImpl: (async () => ({ ok: false, status: 500 })) as any })
+    url: "https://hooks.example.com/a", allowedHosts: "hooks.example.com",
+    fetchImpl: (async () => ({ ok: false, status: 500 })) as any })
   await assert.rejects(() => sink500!(alert))
   // Route wires env-gated webhook beside log sink; still unscheduled.
   const route = read("app/api/cron/outbox-retry/route.ts")
@@ -307,8 +309,10 @@ test("WB120 IPv6/private literal SSRF guard + network rejection", async () => {
   assert.equal(calls,0)
   // Public literals still allowed.
   for (const url of ["https://[2606:4700:4700::1111]/x","https://8.8.8.8/x","https://100.128.0.1/x","https://172.32.0.1/x"])
-    assert.ok(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),url)
+    assert.ok(createDeadLetterWebhookSink({enabled:"true",url,
+      allowedHosts:new URL(url).hostname,fetchImpl:fetchOk as any}),url)
   const sinkNet = createDeadLetterWebhookSink({enabled:"true",url:"https://hooks.example.com/a",
+    allowedHosts:"hooks.example.com",
     fetchImpl:(async()=>{throw new Error("network down")}) as any})
   await assert.rejects(()=>sinkNet!(alert),/network down/)
   const route = read("app/api/cron/outbox-retry/route.ts")
@@ -333,5 +337,32 @@ test("WB121 special-use literal SSRF guard", async () => {
   ]) assert.equal(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),undefined,url)
   assert.equal(calls,0)
   for (const url of ["https://hooks.example.com/x","https://[2606:4700:4700::1111]/x","https://8.8.8.8/x","https://223.255.255.1/x"])
-    assert.ok(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),url)
+    assert.ok(createDeadLetterWebhookSink({enabled:"true",url,
+      allowedHosts:new URL(url).hostname,fetchImpl:fetchOk as any}),url)
+})
+
+test("WB122 webhook exact provider hostname allowlist", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  let calls = 0
+  const fetchOk = async () => { calls++; return { ok: true, status: 204 } }
+  const base = { enabled: "true", url: "https://hooks.example.com/alerts", fetchImpl: fetchOk as any }
+  // No allowlist, wrong host, wildcard, subdomain, port/path entries: no sink.
+  for (const allowedHosts of [undefined, "", "other.example.com",
+    "*.example.com", "example.com", "sub.hooks.example.com",
+    "hooks.example.com:443", "hooks.example.com/alerts",
+    "https://hooks.example.com", "hooks.example.com, *.example.com"])
+    assert.equal(createDeadLetterWebhookSink({ ...base, allowedHosts } as any),
+      undefined, String(allowedHosts))
+  assert.equal(calls, 0)
+  // Exact host (case-insensitive, list) allows; IP literal must be exact too.
+  assert.ok(createDeadLetterWebhookSink({ ...base,
+    allowedHosts: "other.example.com, HOOKS.EXAMPLE.COM" } as any))
+  assert.ok(createDeadLetterWebhookSink({ enabled: "true",
+    url: "https://8.8.8.8/x", allowedHosts: "8.8.8.8",
+    fetchImpl: fetchOk as any } as any))
+  assert.equal(createDeadLetterWebhookSink({ enabled: "true",
+    url: "https://8.8.8.8/x", allowedHosts: "8.8.4.4",
+    fetchImpl: fetchOk as any } as any), undefined)
+  const route = read("app/api/cron/outbox-retry/route.ts")
+  assert.match(route, /WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS/)
 })

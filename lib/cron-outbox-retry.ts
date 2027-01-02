@@ -215,6 +215,12 @@ export async function handleOutboxRetryCron(input: {
  * server-side fetch; DNS-rebinding to private ranges remains a
  * residual -- only configure a trusted provider endpoint),
  * redirects refused, 5s timeout, optional bearer token header.
+ * WB122: the URL hostname must exactly match an entry in
+ * WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS (comma list,
+ * no wildcards/subdomains/ports/paths); no allowlist = no sink.
+ * This narrows DNS-rebinding exposure to the operator-approved
+ * provider hostname only; connection-time resolved-address
+ * enforcement remains owed before enabling.
  * Non-2xx/network failure throws so the handler reports
  * alerted:false without masking the retry. Enabling this in any
  * environment is a provider change needing owner approval; no
@@ -225,6 +231,7 @@ export const DEAD_LETTER_WEBHOOK_TIMEOUT_MS = 5_000
 export function createDeadLetterWebhookSink(input: {
   enabled: string | undefined
   url: string | undefined
+  allowedHosts?: string | undefined
   token?: string | undefined
   fetchImpl?: typeof fetch
 }): ((alert: DeadLetterAlert) => Promise<void>) | undefined {
@@ -233,6 +240,17 @@ export function createDeadLetterWebhookSink(input: {
   try { parsed = new URL(input.url) } catch { return undefined }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
       isPrivateBackendHostname(parsed.hostname)) return undefined
+  // WB122 exact provider hostname allowlist (fail closed).
+  const host = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1")
+  const entries = (input.allowedHosts ?? "").split(",")
+    .map((e) => e.trim().toLowerCase())
+  if (!entries.length || entries.some((e) => !e ||
+      /[\s*@/?#]/.test(e) || e.endsWith(".") ||
+      (e.includes(":") && !e.replace(/^\[(.*)\]$/, "$1").includes("::") &&
+        e.replace(/^\[(.*)\]$/, "$1").split(":").length < 3)))
+    return undefined
+  if (!entries.some((e) =>
+      e.replace(/^\[(.*)\]$/, "$1") === host)) return undefined
   const fetchImpl = input.fetchImpl ?? fetch
   const token = input.token?.trim()
   return async (alert) => {

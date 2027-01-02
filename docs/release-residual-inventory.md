@@ -118,6 +118,9 @@ structured log, `WORKBENCH_DEAD_LETTER_ALERT_ENABLED` exactly
 WB119 adds an opt-in external HTTPS webhook alert channel
 (disabled by default, counts-only, https/no-credentials/
 no-private-literal-host, redirects refused, 5s timeout;
+WB122 requires an exact provider hostname allowlist
+(`WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS`, no
+wildcards; connection-time DNS enforcement still owed);
 `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_*` env names in the
 runbook). No endpoint/token is configured and enabling it is
 an owner-approved provider change. Still owed before
