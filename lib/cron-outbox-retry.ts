@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto"
+import { isPrivateBackendHostname } from "./workbench-helpers.ts"
 
 /**
  * WB114/WB115: outbox retry cron gate + handler (unit-testable).
@@ -209,7 +210,8 @@ export async function handleOutboxRetryCron(input: {
  * (route wiring) AND a safe URL is configured. Payload is the
  * counts-only DeadLetterAlert, never message content, addresses
  * or secrets. Safety bounds: https only, no embedded credentials,
- * loopback/private literal hosts refused (SSRF guard for a
+ * loopback/private/special-use literal hosts refused via the shared
+ * isPrivateBackendHostname classifier (SSRF guard for a
  * server-side fetch; DNS-rebinding to private ranges remains a
  * residual -- only configure a trusted provider endpoint),
  * redirects refused, 5s timeout, optional bearer token header.
@@ -219,42 +221,6 @@ export async function handleOutboxRetryCron(input: {
  * endpoint, token or schedule is configured by this code.
  */
 export const DEAD_LETTER_WEBHOOK_TIMEOUT_MS = 5_000
-
-function isPrivateV4(a:number,b:number):boolean{
-  return a===0||a===10||a===127||(a===172&&b>=16&&b<=31)||
-    (a===192&&b===168)||(a===169&&b===254)||(a===100&&b>=64&&b<=127)
-}
-function parseV6(host:string):number[]|null{
-  let h=host
-  const v4=h.match(/^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
-  if(v4){const n=v4.slice(2).map(Number); if(n.some(x=>x>255))return null;
-    h=v4[1]+((n[0]<<8)|n[1]).toString(16)+":"+((n[2]<<8)|n[3]).toString(16)}
-  const halves=h.split("::"); if(halves.length>2)return null
-  const parse=(x:string)=>x===""?[]:x.split(":").map(g=>/^[0-9a-f]{1,4}$/.test(g)?parseInt(g,16):NaN)
-  const left=parse(halves[0]), right=halves.length===2?parse(halves[1]):[]
-  if([...left,...right].some(Number.isNaN))return null
-  if(halves.length===1)return left.length===8?left:null
-  if(left.length+right.length>7)return null
-  return [...left,...Array(8-left.length-right.length).fill(0),...right]
-}
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, "")
-  if (host === "localhost" || host.endsWith(".localhost")) return true
-  if (host.startsWith("[") && host.endsWith("]")) {
-    const g=parseV6(host.slice(1,-1)); if(!g)return true
-    if(g.every(x=>x===0))return true // ::
-    if(g.slice(0,7).every(x=>x===0)&&g[7]===1)return true // ::1
-    if((g[0]&0xffc0)===0xfe80)return true // fe80::/10
-    if((g[0]&0xfe00)===0xfc00)return true // fc00::/7
-    // IPv4-mapped ::ffff:a.b.c.d and compatible ::a.b.c.d
-    if(g.slice(0,5).every(x=>x===0)&&(g[5]===0xffff||g[5]===0))
-      return isPrivateV4(g[6]>>8,g[6]&0xff)
-    return false
-  }
-  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
-  if (!v4) return false
-  return isPrivateV4(Number(v4[1]),Number(v4[2]))
-}
 
 export function createDeadLetterWebhookSink(input: {
   enabled: string | undefined
@@ -266,7 +232,7 @@ export function createDeadLetterWebhookSink(input: {
   let parsed: URL
   try { parsed = new URL(input.url) } catch { return undefined }
   if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
-      isPrivateOrLoopbackHost(parsed.hostname)) return undefined
+      isPrivateBackendHostname(parsed.hostname)) return undefined
   const fetchImpl = input.fetchImpl ?? fetch
   const token = input.token?.trim()
   return async (alert) => {

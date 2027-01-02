@@ -315,3 +315,23 @@ test("WB120 IPv6/private literal SSRF guard + network rejection", async () => {
   assert.match(route,/console\.error\(JSON\.stringify\(alert\)\)[\s\S]*createDeadLetterWebhookSink/)
   assert.match(route,/enabled but URL unsafe/)
 })
+
+test("WB121 special-use literal SSRF guard", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  let calls = 0
+  const fetchOk = async () => { calls++; return { ok: true, status: 204 } }
+  for (const url of [
+    "https://[fec0::1]/x","https://[feff::1]/x","https://[ff02::1]/x","https://[ff05::1]/x",
+    "https://224.0.0.1/x","https://239.255.255.1/x","https://240.0.0.1/x","https://255.255.255.255/x",
+    "https://192.0.0.1/x","https://192.0.2.1/x","https://198.18.0.1/x","https://198.19.255.1/x",
+    "https://198.51.100.1/x","https://203.0.113.1/x","https://192.88.99.1/x",
+    "https://[100::1]/x","https://[64:ff9b::a00:1]/x","https://[64:ff9b:1::1]/x",
+    "https://[2001::1]/x","https://[2001:2::1]/x","https://[2001:db8::1]/x",
+    "https://[2001:20::1]/x","https://[2002::1]/x","https://[3fff::1]/x","https://[5f00::1]/x",
+    "https://[::ffff:224.0.0.1]/x","https://hooks.local/x","https://hooks.internal/x",
+    "https://metadata/x","https://hooks.example/x","https://hooks.test/x",
+  ]) assert.equal(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),undefined,url)
+  assert.equal(calls,0)
+  for (const url of ["https://hooks.example.com/x","https://[2606:4700:4700::1111]/x","https://8.8.8.8/x","https://223.255.255.1/x"])
+    assert.ok(createDeadLetterWebhookSink({enabled:"true",url,fetchImpl:fetchOk as any}),url)
+})
