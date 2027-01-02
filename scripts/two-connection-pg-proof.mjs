@@ -51,7 +51,18 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"])
  * pg an explicit config object built from the validated fields —
  * never the raw connection string — so no override can apply.
  */
+const PG_ENV_FALLBACK_KEYS = [
+  "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER",
+  "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSERVICEFILE",
+  "PGSSLMODE", "PGOPTIONS", "PGCONNECT_TIMEOUT", "PGAPPNAME",
+]
+
 export function disposablePgConfig(env) {
+  // WB115: no libpq-style environment fallback may influence the
+  // effective target/identity; the validated URL is the only input.
+  for (const key of PG_ENV_FALLBACK_KEYS)
+    if (env?.[key])
+      return { error: `${key} must be unset: PG environment fallback is refused` }
   const url = env?.WB_DISPOSABLE_PG_URL?.trim()
   if (!url) return { error: "WB_DISPOSABLE_PG_URL is not set" }
   if (env?.WB_DISPOSABLE_PG_CONFIRM !== "disposable-only")
@@ -95,13 +106,20 @@ export function disposablePgConfig(env) {
   const port = parsed.port ? Number(parsed.port) : 5432
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     return { error: `invalid port "${parsed.port}"` }
+  if (!user)
+    return { error: "WB_DISPOSABLE_PG_URL must name a user (no OS/PGUSER fallback)" }
+  // Every field pinned explicitly (incl. empty password, ssl off)
+  // so no driver/OS/environment default can fill a gap.
   return {
     config: {
       host: host === "[::1]" ? "::1" : host,
       port,
       database: dbName,
-      ...(user ? { user } : {}),
-      ...(password ? { password } : {}),
+      user,
+      password,
+      ssl: false,
+      application_name: "wb-two-connection-proof",
+      options: "",
     },
   }
 }
