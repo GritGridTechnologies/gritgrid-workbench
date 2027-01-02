@@ -30,7 +30,12 @@ alerting is NOT wired; adding any external channel, and enabling
 alerting or the cron schedule in production, are provider
 changes needing owner approval first. An alert-sink failure does
 not fail the retry batch; the response still reports `dead` and
-`alerted:false`.
+`alerted:false`. WB117: all three counts are validated before
+alerting (non-negative safe integers, `dead > 0`, `claimed` within
+the bounded batch, `sent + dead <= claimed`); malformed or
+inconsistent counts suppress the alert with `alerted:false`.
+Unauthenticated or cron-disabled requests never invoke the retry
+or the alert sink.
 
 ## Triage (operator, read-only first)
 
