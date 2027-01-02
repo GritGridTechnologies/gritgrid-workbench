@@ -420,11 +420,11 @@ export async function recoverOwnerObligationFlow(
     deps.onFailure?.(); return { complete: false, recovered: 0 }
   }
   if (malformedOwners > 0) deps.onFailure?.()
-  let covered: Set<string>
-  try {
-    covered = new Set(dedupeRecipients(await deps.coveredRecipients())
-      .map((e) => e.toLowerCase()))
-  } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
+  // R576F-3: read in-flight BEFORE covered. A row transitioning
+  // pending->sent between the two snapshots then appears in at
+  // least one set (in-flight first, covered second), so recovery
+  // never duplicate-sends it; worst case completion is delayed
+  // one requeue cycle. The reverse order left it in neither set.
   let inFlight = new Set<string>()
   if (deps.inFlightRecipients) {
     try {
@@ -432,6 +432,11 @@ export async function recoverOwnerObligationFlow(
         .map((e) => e.toLowerCase()))
     } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
   }
+  let covered: Set<string>
+  try {
+    covered = new Set(dedupeRecipients(await deps.coveredRecipients())
+      .map((e) => e.toLowerCase()))
+  } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
   const uncovered = owners.filter((e) => !covered.has(e.toLowerCase()))
   const awaitingInFlight = uncovered.filter(
     (e) => inFlight.has(e.toLowerCase()))
@@ -824,16 +829,33 @@ export async function verifyStepUpFlow(
         const windowMs = evidence.windowStart
           ? Date.parse(evidence.windowStart) : Number.NaN
         const ageMs = Date.now() - windowMs
+        const currentMs = evidence.currentWindowStart
+          ? Date.parse(evidence.currentWindowStart) : Number.NaN
         const currentMismatch =
           evidence.currentWindowStart !== undefined &&
           (evidence.currentWindowStart === null ||
-           !Number.isFinite(Date.parse(evidence.currentWindowStart)) ||
+           !Number.isFinite(currentMs) ||
            canonicalWindowStart(evidence.currentWindowStart) !==
              canonicalWindowStart(evidence.windowStart))
+        // R576F-1: bounded reconcile grace. A reserve committing at
+        // exactly the cap in a window's last seconds, response lost,
+        // reads back after rollover: marker window just expired and
+        // current window is its successor (or no live row yet).
+        // That genuine crossing still notifies within the grace;
+        // older evidence, a current window that PREDATES the
+        // marker, or non-cap mismatch remains stale/rejected.
+        const GRACE_MS = 300_000
+        const boundaryGrace =
+          evidence.count === STEP_UP_MAX_ATTEMPTS &&
+          ageMs >= STEP_UP_WINDOW_SECONDS * 1000 &&
+          ageMs < STEP_UP_WINDOW_SECONDS * 1000 + GRACE_MS &&
+          (evidence.currentWindowStart === undefined ||
+           evidence.currentWindowStart === null ||
+           (Number.isFinite(currentMs) && currentMs > windowMs))
         if (!Number.isInteger(evidence.count) || evidence.count < 1 ||
-            !Number.isFinite(windowMs) ||
-            ageMs < -60_000 || ageMs >= STEP_UP_WINDOW_SECONDS * 1000 ||
-            currentMismatch)
+            !Number.isFinite(windowMs) || ageMs < -60_000 ||
+            (!boundaryGrace &&
+             (ageMs >= STEP_UP_WINDOW_SECONDS * 1000 || currentMismatch)))
           throw new Error("attempt evidence stale or shape invalid")
       }
       if (evidence && evidence.count === STEP_UP_MAX_ATTEMPTS)
