@@ -10,13 +10,14 @@
     "lint": "next lint",
     "test:auth": "node scripts/auth-smoke.mjs",
     "create-owner": "node scripts/create-owner.mjs",
-    "test:unit": "node --test --test-concurrency=1 tests/package-manager.test.ts tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts tests/workbench-hardening.test.ts tests/auth-flow.test.ts tests/second-owner.test.ts tests/owner-governance.test.ts tests/auth-gate.test.ts tests/email.test.ts tests/owner-provisioning.test.ts tests/auth-schema-migration.test.ts tests/owner-live-regressions.test.ts tests/techie-status.test.ts tests/techie-client.test.ts tests/techie-role-gating.test.ts tests/workflow-events.test.ts tests/orchestrator-catalog.test.ts tests/techie-run-status.test.ts tests/techie-approved-run.test.ts tests/livemap-playback-cursor.test.ts tests/dashboard-backend-contract.test.ts tests/owner-p2-successor.test.ts tests/owner-bootstrap-expiry.test.ts tests/owner-outbox-stepup.test.ts tests/migration-0008-guard.test.ts tests/carried-sets.test.ts tests/release-residual-inventory.test.ts",
+    "test:unit": "node --test --test-concurrency=1 tests/package-manager.test.ts tests/workbench-helpers.test.ts tests/ceo-centre.test.ts tests/ai-proxy-route.test.ts tests/workbench-hardening.test.ts tests/auth-flow.test.ts tests/second-owner.test.ts tests/owner-governance.test.ts tests/auth-gate.test.ts tests/email.test.ts tests/owner-provisioning.test.ts tests/auth-schema-migration.test.ts tests/owner-live-regressions.test.ts tests/techie-status.test.ts tests/techie-client.test.ts tests/techie-role-gating.test.ts tests/workflow-events.test.ts tests/orchestrator-catalog.test.ts tests/techie-run-status.test.ts tests/techie-approved-run.test.ts tests/livemap-playback-cursor.test.ts tests/dashboard-backend-contract.test.ts tests/owner-p2-successor.test.ts tests/owner-bootstrap-expiry.test.ts tests/owner-outbox-stepup.test.ts tests/migration-0008-guard.test.ts tests/carried-sets.test.ts tests/release-residual-inventory.test.ts tests/two-connection-pg-proof.test.ts",
     "test:e2e": "node --experimental-transform-types --test tests/e2e/auth-email.e2e.test.ts",
     "seed-owners": "node scripts/seed-owners.mjs",
     "db:migrate": "node scripts/migrate.mjs",
     "db:migrate:check": "node scripts/migrate.mjs --check",
     "db:migrate:rollback": "node scripts/migrate.mjs --rollback",
-    "audit": "npm audit --json --audit-level=high"
+    "audit": "npm audit --json --audit-level=high",
+    "test:pg-two-connection": "node scripts/two-connection-pg-proof.mjs"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.2",
@@ -57,6 +58,7 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "pg": "^8.23.1",
     "typescript": "^5"
   },
   "overrides": {
