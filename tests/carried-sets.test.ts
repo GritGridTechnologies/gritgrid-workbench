@@ -451,3 +451,64 @@ test("WB101 reset mail failure kills token with bounded verified retry", async (
   })
   assert.deepEqual(result, { sent: true, tokenKilled: false }); assert.equal(kills, 0)
 })
+
+test("WB102 obligation fallback persists when primary insert terminally fails", async () => {
+  const { notifyOwnerOfSignupFlow } = await import("../lib/auth-flow.ts")
+  let primary = 0, fallback = 0; const reasons: string[] = []
+  const result = await notifyOwnerOfSignupFlow({
+    queryOwners: async () => { throw new Error("db down") },
+    persistObligation: async () => { primary += 1; throw new Error("event insert down") },
+    persistFallbackObligation: async () => { fallback += 1; return fallback === 2 },
+    sendToOwner: async () => ({ sent: true }),
+    onFailure: (r: string) => reasons.push(r), sleep: async () => {},
+  } as never)
+  assert.equal(primary, 3); assert.equal(fallback, 2)
+  assert.equal((result as { obligationPersisted?: boolean }).obligationPersisted, true)
+  assert.equal((result as { obligationFallbackUsed?: boolean }).obligationFallbackUsed, true)
+  assert.ok(!reasons.includes("obligation-persist-failed-terminal"))
+  // Governance flow same fallback contract.
+  let govFallback = 0, terminal = 0
+  const gov = await notifyOwnersAndTargetFlow({
+    listOwnerEmails: async () => { throw new Error("db down") },
+    sendToRecipient: async () => ({ sent: true }), fallbackEmails: owners,
+    persistIncompleteObligation: async () => false,
+    persistFallbackObligation: async () => { govFallback += 1; return true },
+    onObligationPersistFailure: () => { terminal += 1 }, sleep: async () => {},
+  } as never, null)
+  assert.equal(govFallback, 1); assert.equal(terminal, 0); assert.equal(gov.incomplete, true)
+})
+
+test("WB102 reset kill verifies already-dead and falls back to broader kill", async () => {
+  const { sendResetMailOrKillFlow } = await import("../lib/auth-flow.ts")
+  // Kill returns false because token already used/expired: verified dead.
+  let result = await sendResetMailOrKillFlow({
+    send: async () => ({ sent: false }), killToken: async () => false,
+    verifyTokenDead: async () => true, sleep: async () => {},
+  } as never)
+  assert.deepEqual(result, { sent: false, tokenKilled: true })
+  // Exact kill fails, broader user-scoped kill lands.
+  let broad = 0
+  result = await sendResetMailOrKillFlow({
+    send: async () => { throw new Error("mail down") },
+    killToken: async () => { throw new Error("row locked") },
+    verifyTokenDead: async () => false,
+    killTokenFallback: async () => { broad += 1; return broad === 2 },
+    sleep: async () => {},
+  } as never)
+  assert.deepEqual(result, { sent: false, tokenKilled: true }); assert.equal(broad, 2)
+})
+
+test("WB102 recovery aborts timed-out seam and reconciles late coverage", async () => {
+  let aborted = false, coveredCalls = 0
+  const result = await recoverOwnerObligationFlow({
+    listOwnerEmails: async () => [owners[0]],
+    inFlightRecipients: async () => [],
+    coveredRecipients: async () => { coveredCalls += 1; return coveredCalls > 1 ? [owners[0]] : [] },
+    sendToRecipient: (_to: string, signal?: AbortSignal) => new Promise((_res, rej) => {
+      signal?.addEventListener("abort", () => { aborted = true; rej(new Error("aborted")) })
+    }),
+    timeoutMs: 20,
+  } as never)
+  assert.equal(aborted, true)
+  assert.deepEqual(result, { complete: true, recovered: 1 })
+})
