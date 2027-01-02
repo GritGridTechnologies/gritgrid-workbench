@@ -350,10 +350,28 @@ test("step-up integration: 19/20/21+ end-to-end both owners, notify once, blocke
         "password compared only for evaluated attempts 1..20, never 21+")
       const rows = await h.auditRows(id)
       assert.equal(rows.length, 22, "every attempt durably audited")
-      assert.deepEqual(rows.slice(0, 20).map((r) => r.action),
-        Array(20).fill("step-up-failed"), "19 and 20 are failed, not rate-limited")
-      assert.deepEqual(rows.slice(20).map((r) => r.action),
-        ["step-up-rate-limited", "step-up-rate-limited"])
+      // WB113: assert per attempt number, never by row position.
+      // auditRows orders by (created_at, detail); when timestamps
+      // tie, detail sorts lexicographically (ctx:21 before ctx:3),
+      // so a positional slice can pull a rate-limited row into the
+      // first 20 — the exact #112 PR-CI failure (432/433), while
+      // the push run passed. Behaviour was correct; ordering was
+      // not chronological. Attempt 20 is the promote-execute ctx.
+      const actionByAttempt = new Map<number, string>()
+      for (const r of rows) {
+        const m = r.detail.match(/ctx:(\d+)/)
+        const n = m ? Number(m[1])
+          : r.detail.includes("promote-execute:REQ-9") ? 20 : NaN
+        assert.ok(Number.isInteger(n), `audit detail names its attempt: ${r.detail}`)
+        assert.ok(!actionByAttempt.has(n), `attempt ${n} audited exactly once`)
+        actionByAttempt.set(n, r.action)
+      }
+      for (let n = 1; n <= 20; n++)
+        assert.equal(actionByAttempt.get(n), "step-up-failed",
+          `attempt ${n} evaluated and failed, not rate-limited`)
+      for (const n of [21, 22])
+        assert.equal(actionByAttempt.get(n), "step-up-rate-limited",
+          `attempt ${n} blocked and audited rate-limited`)
       assert.ok(rows.every((r) => !/[\r\n]/.test(r.detail)), "context sanitised in audit")
       assert.ok(rows.some((r) => r.detail.includes("promote-execute:REQ-9")),
         "sanitised action context persisted")
