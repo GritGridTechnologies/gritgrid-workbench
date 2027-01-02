@@ -61,6 +61,28 @@ export type DeadLetterAlert = {
   claimed: number; sent: number; dead: number
 }
 
+/**
+ * WB117: validate every alert count before it reaches the sink
+ * (GPT/Astra #116 P3). All counts must be non-negative safe
+ * integers, at least one row must have dead-lettered, claimed
+ * cannot exceed the bounded batch, and sent + dead cannot exceed
+ * claimed (the retry implementation's own invariants). Malformed
+ * or inconsistent counts suppress the alert (alerted:false); the
+ * retry response itself is unchanged.
+ */
+export function isValidDeadLetterCounts(
+  counts: OutboxRetryCounts,
+): boolean {
+  const { claimed, sent, dead } = counts
+  return (
+    Number.isSafeInteger(claimed) && claimed >= 0 &&
+    Number.isSafeInteger(sent) && sent >= 0 &&
+    Number.isSafeInteger(dead) && dead > 0 &&
+    claimed <= OUTBOX_RETRY_CRON_BATCH &&
+    sent + dead <= claimed
+  )
+}
+
 export async function handleOutboxRetryCron(input: {
   authorization: string | null
   secret: string | undefined
@@ -81,7 +103,7 @@ export async function handleOutboxRetryCron(input: {
     const result = await input.retry(OUTBOX_RETRY_CRON_BATCH)
     let alerted = false
     if (input.alertEnabled === "true" && input.onDeadLetter &&
-        Number.isInteger(result.dead) && result.dead > 0) {
+        isValidDeadLetterCounts(result)) {
       try {
         await input.onDeadLetter({
           event: "workbench-outbox-dead-letter-alert",

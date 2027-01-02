@@ -146,3 +146,58 @@ test("WB116 route + runbook: alert env wired, disabled, documented", () => {
   assert.match(doc, /dead-letter alerting[^.]*disabled/i)
   assert.match(doc, /outbox-dead-letter-runbook/)
 })
+
+test("WB117 alert count validation + suppression", async () => {
+  const alerts: unknown[] = []
+  const base = { authorization: `Bearer ${SECRET}`, secret: SECRET,
+    enabled: "true", alertEnabled: "true",
+    onDeadLetter: (a: unknown) => { alerts.push(a) } }
+  // Malformed/inconsistent counts never reach the sink; the retry
+  // response itself is unchanged apart from alerted:false.
+  for (const counts of [
+    { claimed: -1, sent: 0, dead: 1 },
+    { claimed: 3, sent: -1, dead: 1 },
+    { claimed: 3.5, sent: 2, dead: 1 },
+    { claimed: 3, sent: 1.5, dead: 1 },
+    { claimed: 3, sent: 2, dead: 0.5 },
+    { claimed: Number.NaN, sent: 0, dead: 1 },
+    { claimed: 3, sent: Number.POSITIVE_INFINITY, dead: 1 },
+    { claimed: Number.MAX_SAFE_INTEGER + 1, sent: 0, dead: 1 },
+    { claimed: "3", sent: 2, dead: 1 },
+    { claimed: 1, sent: 1, dead: 1 },
+    { claimed: 21, sent: 20, dead: 1 },
+  ] as unknown as { claimed: number; sent: number; dead: number }[]) {
+    const r = await handleOutboxRetryCron({ ...base,
+      retry: async () => counts })
+    assert.equal(r.status, 200)
+    assert.equal((r.body as { alerted: boolean }).alerted, false)
+  }
+  assert.deepEqual(alerts, [])
+  // Boundary-valid counts still alert exactly once.
+  const ok = await handleOutboxRetryCron({ ...base,
+    retry: async () => ({ claimed: 20, sent: 19, dead: 1 }) })
+  assert.equal((ok.body as { alerted: boolean }).alerted, true)
+  assert.equal(alerts.length, 1)
+  // Unauthenticated / cron-disabled: retry AND sink both suppressed.
+  let retryCalls = 0
+  const retry = async () => { retryCalls++; return { claimed: 3, sent: 2, dead: 1 } }
+  for (const input of [
+    { authorization: null, secret: SECRET, enabled: "true" },
+    { authorization: "Bearer wrong-secret-0123456789abcdef", secret: SECRET, enabled: "true" },
+    { authorization: `Bearer ${SECRET}`, secret: SECRET, enabled: "false" },
+    { authorization: `Bearer ${SECRET}`, secret: SECRET, enabled: undefined },
+    { authorization: `Bearer ${SECRET}`, secret: undefined, enabled: "true" },
+  ]) {
+    const r = await handleOutboxRetryCron({ ...input,
+      alertEnabled: "true", onDeadLetter: base.onDeadLetter, retry })
+    assert.deepEqual(r, { status: 401, body: { ok: false, reason: "unauthorized" } })
+  }
+  assert.equal(retryCalls, 0)
+  assert.equal(alerts.length, 1)
+  // Asynchronously rejecting sink is caught like a sync throw.
+  const r = await handleOutboxRetryCron({ ...base,
+    onDeadLetter: async () => { throw new Error("async sink down") },
+    retry: async () => ({ claimed: 1, sent: 0, dead: 1 }) })
+  assert.deepEqual(r, { status: 200,
+    body: { ok: true, claimed: 1, sent: 0, dead: 1, alerted: false } })
+})
