@@ -48,6 +48,9 @@ export type SendDeps = {
   /** Stable provider idempotency key (outbox row id); same key on
    * the bounded retry so an unacknowledged delivery dedupes. */
   idempotencyKey?: string
+  /** WB103 external cancellation: aborting stops the in-flight
+   * provider fetch and prevents any retry attempt. */
+  signal?: AbortSignal
 }
 export const EMAIL_SEND_TIMEOUT_MS = 10_000
 
@@ -81,8 +84,12 @@ export async function sendEmail(
     /^[A-Za-z0-9_-]{1,128}$/.test(deps.idempotencyKey) ? deps.idempotencyKey : null
   let lastReason = "provider-unreachable"
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (deps.signal?.aborted) { lastReason = "provider-aborted"; break }
     if (attempt > 0) await sleep(500)
+    if (deps.signal?.aborted) { lastReason = "provider-aborted"; break }
     const controller = new AbortController()
+    const onExternalAbort = () => controller.abort()
+    deps.signal?.addEventListener("abort", onExternalAbort, { once: true })
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
       const response = await fetchFn("https://api.resend.com/emails", {
@@ -102,7 +109,9 @@ export async function sendEmail(
         ? "provider-timeout" : "provider-unreachable"
     } finally {
       clearTimeout(timer)
+      deps.signal?.removeEventListener("abort", onExternalAbort)
     }
+    if (deps.signal?.aborted) { lastReason = "provider-aborted"; break }
   }
   logEmailFailure(kind, lastReason)
   return { sent: false, reason: lastReason }
