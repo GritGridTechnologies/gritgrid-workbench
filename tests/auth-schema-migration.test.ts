@@ -248,3 +248,28 @@ test("disposable Postgres: 0001+0002+0003+0004+0005+0006 apply, purpose constrai
     await db.close()
   }
 })
+
+test("WB105 repair reapply: 0005 reapply on v8 DB with step-up audit rows does not narrow vocab (proof 8303387823)", async () => {
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    for (const m of [migration, migration0002, migration0003, migration0004, migration0005, migration0006, migration0007, migration0008])
+      await db.exec(m)
+    await db.query(
+      `INSERT INTO workbench_owner_audit (id, actor_id, target_id, action, detail) VALUES
+       ('A-SU1','USR-o1','USR-o1','step-up-failed','x'),
+       ('A-SU2','USR-o2','USR-o2','step-up-rate-limited','y'),
+       ('A-SG','USR-o1','USR-n','signup-approved',NULL)`)
+    // Runner repair path (pending=0, missing objects) reapplies all
+    // migrations in order; 0005 must not reject rows only 0006 allows.
+    await db.exec(migration0005)
+    await db.exec(migration0006)
+    const rows = await db.query("SELECT action FROM workbench_owner_audit ORDER BY id")
+    assert.deepEqual(rows.rows.map((r: any) => r.action),
+      ["signup-approved", "step-up-failed", "step-up-rate-limited"])
+    await assert.rejects(db.query(
+      "INSERT INTO workbench_owner_audit (id, actor_id, target_id, action) VALUES ('A-BAD','a','b','bogus-action')"))
+  } finally {
+    await db.close()
+  }
+})
