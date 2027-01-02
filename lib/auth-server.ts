@@ -38,7 +38,8 @@ import {
   validId, dedupeRecipients, classifyRecipients, safeIsoTimestamp,
   notifyOwnerOfSignupFlow, ownerAuditNextCursor, sendResetMailOrKillFlow,
   isNotificationOutboxKind, normalizeRetryLimit,
-  outboxRowIdForEventRecipient, RESET_KILL_FALLBACK_SQL,
+  outboxRowIdForEventRecipient, providerIdempotencyKeyForOutboxRow,
+  RESET_KILL_FALLBACK_SQL,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
@@ -509,7 +510,7 @@ async function sendViaOutbox(
     return { sent: false, reason: "outbox-row-exists" }
   }
   const result = await sendEmail(kind, to, subject, text,
-    { idempotencyKey: id.replace(/[^A-Za-z0-9_-]/g, "-"), signal })
+    { idempotencyKey: providerIdempotencyKeyForOutboxRow(id), signal })
   const marked = (await sql.query(NOTIFICATION_OUTBOX_MARK_SQL,
     [id, result.sent ? "sent" : "failed", result.reason ?? null])) as unknown[]
   if (marked.length === 0) {
@@ -919,7 +920,7 @@ export async function retryNotificationOutbox(limit = 20) {
         return
       }
       const result = await sendEmail(row.kind, row.recipient, row.subject, row.body,
-        { idempotencyKey: row.id })
+        { idempotencyKey: providerIdempotencyKeyForOutboxRow(row.id) })
       const done = (await sql.query(NOTIFICATION_OUTBOX_FINALIZE_SQL,
         [row.id, claimToken, result.sent ? "sent" : "failed",
          result.reason ?? null])) as Array<{ status: string }>

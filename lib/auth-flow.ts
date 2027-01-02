@@ -1,4 +1,4 @@
-import { createHmac, randomInt, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, randomInt, timingSafeEqual } from "node:crypto"
 
 /** Pure, unit-testable helpers for sign-up approval + email OTP. No secrets here. */
 
@@ -2026,6 +2026,16 @@ export function outboxRowIdForEventRecipient(
   eventId: string, recipient: string,
 ): string {
   return `${eventId}:${recipient.trim().toLowerCase()}`
+}
+/** WB104 central provider idempotency-key derivation from the
+ * durable outbox row id. The row id may contain ':'/'@'/'.' and
+ * exceed the provider key limit, so neither the raw id nor a
+ * lossy character replacement is usable: a stable SHA-256 digest
+ * is bounded (74 chars), matches ^[A-Za-z0-9_-]{1,128}$ and is
+ * collision-resistant. Initial send and retry worker MUST both
+ * derive through here so an ambiguous first outcome dedupes. */
+export function providerIdempotencyKeyForOutboxRow(rowId: string): string {
+  return `wb-outbox-${createHash("sha256").update(rowId, "utf8").digest("hex")}`
 }
 /** WB103 reset fallback kill, scoped to the failed reset's
  * issuance boundary: only FORGOT_PASSWORD resets issued no later
