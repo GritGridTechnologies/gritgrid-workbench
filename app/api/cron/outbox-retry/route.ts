@@ -7,7 +7,8 @@ export const maxDuration = 60
 const noStoreHeaders = { "Cache-Control": "private, no-store, max-age=0", "Referrer-Policy": "no-referrer" }
 import { retryNotificationOutbox } from "@/lib/auth-server"
 import {
-  createOutboxRetryCronRateLimiter, handleOutboxRetryCron,
+  createDeadLetterWebhookSink, createOutboxRetryCronRateLimiter,
+  handleOutboxRetryCron,
 } from "@/lib/cron-outbox-retry"
 
 // WB118: per-instance rate-limit/lockout state (see lib docs;
@@ -32,7 +33,22 @@ export async function GET(request: Request) {
     // WB116: dead-letter alerting disabled unless exactly "true";
     // default sink is one structured counts-only server log line.
     alertEnabled: process.env.WORKBENCH_DEAD_LETTER_ALERT_ENABLED,
-    onDeadLetter: (alert) => console.error(JSON.stringify(alert)),
+    // WB119: external webhook channel, disabled unless its own
+    // flag is exactly "true" and a safe https URL is configured
+    // (owner-approved provider change; nothing configured here).
+    // Log sink always runs first; webhook failure -> alerted:false.
+    onDeadLetter: async (alert) => {
+      console.error(JSON.stringify(alert))
+      const webhook = createDeadLetterWebhookSink({
+        enabled: process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED,
+        url: process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_URL,
+        token: process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN,
+      })
+      if (process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED === "true" &&
+          !webhook)
+        throw new Error("dead-letter webhook enabled but URL unsafe/unconfigured")
+      if (webhook) await webhook(alert)
+    },
   })
   if (result.status === 500)
     console.error(JSON.stringify({

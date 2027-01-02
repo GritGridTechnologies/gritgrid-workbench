@@ -115,7 +115,12 @@ durable/distributed limiter, and must not be claimed as one.
 WB116 adds dead-letter alerting (disabled by default, counts-only
 structured log, `WORKBENCH_DEAD_LETTER_ALERT_ENABLED` exactly
 `true` to enable) and `docs/outbox-dead-letter-runbook.md`.
-External paging/email alerting is not wired. Still owed before
+WB119 adds an opt-in external HTTPS webhook alert channel
+(disabled by default, counts-only, https/no-credentials/
+no-private-literal-host, redirects refused, 5s timeout;
+`WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_*` env names in the
+runbook). No endpoint/token is configured and enabling it is
+an owner-approved provider change. Still owed before
 release: the schedule itself and a durable/distributed limiter
 if multi-instance guarantees are required —
 scheduling and any external alert channel are provider changes

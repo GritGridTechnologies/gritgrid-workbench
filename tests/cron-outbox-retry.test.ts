@@ -250,3 +250,42 @@ test("WB118 authorized runs are rate-limited to one per 30s", async () => {
   assert.match(route, /createOutboxRetryCronRateLimiter/)
   assert.match(route, /limiter: cronRateLimiter/)
 })
+
+test("WB119 external dead-letter webhook: disabled default, https counts-only", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  const alert = { event: "workbench-outbox-dead-letter-alert" as const, claimed: 3, sent: 2, dead: 1 }
+  const calls: any[] = []
+  const fetchOk = async (url: string, init: any) => { calls.push([url, init]); return { ok: true, status: 204 } }
+  // Disabled / unconfigured / unsafe URL: no sink, nothing sent.
+  for (const cfg of [
+    { enabled: undefined, url: "https://hooks.example.com/x" },
+    { enabled: "false", url: "https://hooks.example.com/x" },
+    { enabled: "true", url: undefined },
+    { enabled: "true", url: "http://hooks.example.com/x" },
+    { enabled: "true", url: "https://user:pass@hooks.example.com/x" },
+    { enabled: "true", url: "https://localhost/x" },
+    { enabled: "true", url: "https://127.0.0.1/x" },
+    { enabled: "true", url: "not a url" },
+  ]) assert.equal(createDeadLetterWebhookSink({ ...cfg, fetchImpl: fetchOk as any }), undefined, JSON.stringify(cfg))
+  assert.equal(calls.length, 0)
+  const sink = createDeadLetterWebhookSink({
+    enabled: "true", url: "https://hooks.example.com/alerts", token: "tok-123", fetchImpl: fetchOk as any })
+  assert.ok(sink)
+  await sink(alert)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0][0], "https://hooks.example.com/alerts")
+  assert.equal(calls[0][1].method, "POST")
+  assert.equal(calls[0][1].redirect, "error")
+  assert.equal(calls[0][1].headers.Authorization, "Bearer tok-123")
+  assert.deepEqual(JSON.parse(calls[0][1].body), alert)
+  assert.ok(calls[0][1].signal instanceof AbortSignal)
+  // Non-2xx and network failure reject so handler reports alerted:false.
+  const sink500 = createDeadLetterWebhookSink({ enabled: "true",
+    url: "https://hooks.example.com/a", fetchImpl: (async () => ({ ok: false, status: 500 })) as any })
+  await assert.rejects(() => sink500!(alert))
+  // Route wires env-gated webhook beside log sink; still unscheduled.
+  const route = read("app/api/cron/outbox-retry/route.ts")
+  assert.match(route, /WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED/)
+  assert.match(route, /createDeadLetterWebhookSink/)
+  assert.equal(existsSync(new URL("vercel.json", root)), false)
+})
