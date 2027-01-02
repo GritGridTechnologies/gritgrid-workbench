@@ -574,7 +574,10 @@ test("source pins: bearer retired, env mailbox gone, outbox, GET actorId", () =>
   assert.doesNotMatch(server, /APPROVAL_TOKEN_PAIR_MINT_SQL|signApprovalToken|ownerEmail/)
   assert.doesNotMatch(read("lib/email-core.ts"), /WORKBENCH_OWNER_EMAIL|ownerEmail/)
   assert.match(server, /Approval links are retired/)
-  assert.match(server, /NOTIFICATION_OUTBOX_INSERT_SQL/)
+  // WB110: outbox entrypoints moved to lib/outbox-entrypoints.ts.
+  assert.match(read("lib/outbox-entrypoints.ts"),
+    /NOTIFICATION_OUTBOX_INSERT_SQL/)
+  assert.match(server, /createOutboxEntrypoints\(/)
   assert.doesNotMatch(server, /export async function createOwner/)
   assert.doesNotMatch(server,
     /UPDATE workbench_password_resets SET used_at = NOW\(\) WHERE id = \$\{row\.id\}/)
