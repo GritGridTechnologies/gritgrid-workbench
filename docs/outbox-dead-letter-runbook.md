@@ -70,3 +70,18 @@ across consecutive batches. To disable alerting, unset
 other than exactly `true`); to stop retries, disable
 `WORKBENCH_OUTBOX_RETRY_CRON_ENABLED`. Both are provider env
 changes: owner approval, names only in GitHub, no secret values.
+
+## External webhook channel (WB119, disabled by default)
+
+An opt-in HTTPS webhook can receive the same counts-only alert
+payload. It is disabled unless
+`WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED` is exactly `true`
+and `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_URL` is a safe https URL
+(no embedded credentials, no loopback/private literal host);
+optional `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN` is sent as a
+bearer header. Redirects are refused and the call times out at
+5s; failure reports `alerted:false` and never masks the retry.
+Enabling this in any environment, choosing the provider endpoint
+and provisioning the token are owner-approved provider changes --
+nothing is configured by the code, and the cron route itself
+remains disabled/unscheduled until separately approved.

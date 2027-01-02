@@ -114,8 +114,9 @@ export type OutboxRetryCounts = { claimed: number; sent: number; dead: number }
  * content, addresses or secrets. Alerting is DISABLED unless
  * WORKBENCH_DEAD_LETTER_ALERT_ENABLED is exactly "true" (route
  * wiring); the default sink is a structured server log line.
- * External paging/email alerting is NOT wired: enabling any
- * external channel is a provider change needing owner approval.
+ * WB119 adds an opt-in external webhook channel (below), still
+ * DISABLED by default; enabling it is a provider change needing
+ * owner approval.
  * See docs/outbox-dead-letter-runbook.md.
  */
 export type DeadLetterAlert = {
@@ -198,5 +199,64 @@ export async function handleOutboxRetryCron(input: {
     }
   } catch {
     return { status: 500, body: { ok: false, reason: "retry-failed" } }
+  }
+}
+
+/**
+ * WB119: external dead-letter alert channel -- opt-in HTTPS
+ * webhook, DISABLED unless
+ * WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED is exactly "true"
+ * (route wiring) AND a safe URL is configured. Payload is the
+ * counts-only DeadLetterAlert, never message content, addresses
+ * or secrets. Safety bounds: https only, no embedded credentials,
+ * loopback/private literal hosts refused (SSRF guard for a
+ * server-side fetch; DNS-rebinding to private ranges remains a
+ * residual -- only configure a trusted provider endpoint),
+ * redirects refused, 5s timeout, optional bearer token header.
+ * Non-2xx/network failure throws so the handler reports
+ * alerted:false without masking the retry. Enabling this in any
+ * environment is a provider change needing owner approval; no
+ * endpoint, token or schedule is configured by this code.
+ */
+export const DEAD_LETTER_WEBHOOK_TIMEOUT_MS = 5_000
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/\.$/, "")
+  if (host === "localhost" || host.endsWith(".localhost")) return true
+  if (host === "::1" || host.startsWith("fe80:") || host.startsWith("fc") && host.includes(":")) return true
+  const v4 = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+  if (!v4) return false
+  const [a, b] = [Number(v4[1]), Number(v4[2])]
+  return a === 127 || a === 10 || a === 0 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 169 && b === 254)
+}
+
+export function createDeadLetterWebhookSink(input: {
+  enabled: string | undefined
+  url: string | undefined
+  token?: string | undefined
+  fetchImpl?: typeof fetch
+}): ((alert: DeadLetterAlert) => Promise<void>) | undefined {
+  if (input.enabled !== "true" || !input.url) return undefined
+  let parsed: URL
+  try { parsed = new URL(input.url) } catch { return undefined }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
+      isPrivateOrLoopbackHost(parsed.hostname)) return undefined
+  const fetchImpl = input.fetchImpl ?? fetch
+  const token = input.token?.trim()
+  return async (alert) => {
+    const response = await fetchImpl(parsed.toString(), {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(DEAD_LETTER_WEBHOOK_TIMEOUT_MS),
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(alert),
+    })
+    if (!response.ok)
+      throw new Error(`dead-letter webhook HTTP ${response.status}`)
   }
 }
