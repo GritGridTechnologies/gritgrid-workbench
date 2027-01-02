@@ -209,6 +209,50 @@ export function safeIsoTimestamp(value: unknown): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null
 }
 
+/** WB101 audit cursor: never emit a raw invalid timestamp as a
+ * cursor. Truncation with an unparseable boundary is reported
+ * cursorInvalid with nextCursor null (safe typed omission), so
+ * callers surface it instead of paging from garbage. */
+export function ownerAuditNextCursor(
+  page: ReadonlyArray<{ id: string; created_at: unknown }>, limit: number,
+): { nextCursor: { createdAt: string; id: string } | null;
+     cursorInvalid: boolean } {
+  if (page.length <= limit) return { nextCursor: null, cursorInvalid: false }
+  const last = page[limit - 1]
+  const createdAt = last ? safeIsoTimestamp(last.created_at) : null
+  if (!last || !createdAt || typeof last.id !== "string" || !last.id)
+    return { nextCursor: null, cursorInvalid: true }
+  return { nextCursor: { createdAt, id: last.id }, cursorInvalid: false }
+}
+
+/** WB101 reset mail/token-kill seam: a failed/throwing send must
+ * not leave a live unmailed token. Kill is retried boundedly and
+ * must verify exact true; terminal failure is distinctly
+ * signalled and tokenKilled:false is reported honestly (the
+ * token then only dies at its short expiry -- operator alert). */
+export async function sendResetMailOrKillFlow(deps: {
+  send: () => Promise<{ sent: boolean }>
+  killToken: () => Promise<boolean>
+  onFailure?: (reason: string) => void
+  sleep?: (ms: number) => Promise<void>
+}): Promise<{ sent: boolean; tokenKilled: boolean }> {
+  let sent = false
+  try { sent = (await deps.send())?.sent === true } catch { sent = false }
+  if (sent) return { sent: true, tokenKilled: false }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) {
+      try { await (deps.sleep ?? ((ms: number) =>
+        new Promise<void>((r) => setTimeout(r, ms))))(attempt * 100) }
+      catch { /* best-effort backoff */ }
+    }
+    try { if (await deps.killToken() === true)
+      return { sent: false, tokenKilled: true } } catch { /* retry */ }
+  }
+  try { deps.onFailure?.("reset-token-kill-failed-terminal") }
+  catch { /* signal only */ }
+  return { sent: false, tokenKilled: false }
+}
+
 /** R571O-3: bound a seam promise so a hung DB/mail seam cannot
  * stall notification past its fence; timeout rejects. GPT99 P2:
  * the deadline timer is always cleared on settlement so a fast
@@ -240,13 +284,36 @@ export async function notifyOwnerOfSignupFlow(deps: {
   persistObligation: () => Promise<unknown>
   sendToOwner: (email: string) => Promise<{ sent: boolean }>
   onFailure?: (reason: string) => void
-}): Promise<{ recipients: number; sent: number; incomplete?: boolean }> {
+  sleep?: (ms: number) => Promise<void>
+}): Promise<{ recipients: number; sent: number; incomplete?: boolean;
+              obligationPersisted?: boolean }> {
   const onFailure = (reason: string) => {
     try { deps.onFailure?.(reason) } catch { /* signal only */ }
   }
+  // WB101: persist is retried boundedly and must return exact
+  // true (or undefined from legacy void seams is NOT proof --
+  // production returns boolean). Terminal failure is distinctly
+  // signalled and reported obligationPersisted:false; the flow
+  // never claims a durable obligation that did not land. There
+  // is no second durable store to fall back to when the DB
+  // insert itself fails, so terminal signal + incomplete is the
+  // honest terminal state (operator alerting on that event).
+  let obligationPersisted: boolean | undefined
   const persist = async () => {
-    try { await deps.persistObligation() }
-    catch { onFailure("obligation-persist-failed") }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) {
+        try { await (deps.sleep ?? ((ms: number) =>
+          new Promise<void>((r) => setTimeout(r, ms))))(attempt * 100) }
+        catch { /* best-effort backoff */ }
+      }
+      try {
+        if (await deps.persistObligation() === true) {
+          obligationPersisted = true; return
+        }
+      } catch { /* bounded retry */ }
+    }
+    obligationPersisted = false
+    onFailure("obligation-persist-failed-terminal")
   }
   let owners: unknown
   try {
@@ -256,7 +323,7 @@ export async function notifyOwnerOfSignupFlow(deps: {
   } catch {
     onFailure("owner-query-failed")
     await persist()
-    return { recipients: 0, sent: 0, incomplete: true }
+    return { recipients: 0, sent: 0, incomplete: true, obligationPersisted }
   }
   const emails = owners.map((o) =>
     o && typeof o === "object" ? (o as { email?: unknown }).email : undefined)
@@ -271,7 +338,7 @@ export async function notifyOwnerOfSignupFlow(deps: {
   if (owners.length === 0) {
     onFailure("no-active-owner")
     await persist()
-    return { recipients: 0, sent: 0, incomplete: true }
+    return { recipients: 0, sent: 0, incomplete: true, obligationPersisted }
   }
   const results = await Promise.all(classified.recipients.map(async (email) => {
     try {
@@ -286,7 +353,8 @@ export async function notifyOwnerOfSignupFlow(deps: {
   const sent = results.filter(Boolean).length
   if (sent < classified.recipients.length) incomplete = true
   return { recipients: classified.recipients.length, sent,
-    ...(incomplete ? { incomplete: true } : {}) }
+    ...(incomplete ? { incomplete: true } : {}),
+    ...(obligationPersisted !== undefined ? { obligationPersisted } : {}) }
 }
 function normalizeDeadlineMs(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value)
@@ -339,6 +407,8 @@ export async function notifyOwnersAndTargetFlow(
     completeIncompleteObligation?: (eventId: string) => Promise<boolean>
     /** Injectable bounded backoff between owner-query retries. */
     sleep?: (ms: number) => Promise<void>
+    /** WB101 terminal signal when obligation persist fails all retries. */
+    onObligationPersistFailure?: () => void
     /** R571O-3 seam deadline (default 10s, clamped 1ms..60s). */
     timeoutMs?: number
   },
@@ -405,6 +475,7 @@ export async function notifyOwnersAndTargetFlow(
       } catch { /* bounded retry below */ }
     }
     onFailure()
+    try { deps.onObligationPersistFailure?.() } catch { /* signal only */ }
     return false
   }
   let obligationPersisted = false
@@ -552,6 +623,11 @@ export async function recoverOwnerObligationFlow(
     inFlightRecipients?: () => Promise<readonly unknown[]>
     sendToRecipient: (to: string) => Promise<{ sent: boolean }>
     onFailure?: () => void
+    /** WB101 seam deadline (default 10s, clamped). A timed-out
+     * seam is not cancelled (Promise.race cannot cancel DB/mail);
+     * late completion reconciles via covered/in-flight rows and
+     * the obligation stays incomplete/requeued meanwhile. */
+    timeoutMs?: number
   },
 ): Promise<{ complete: boolean; recovered: number }> {
   const onFailure = () => { try { deps.onFailure?.() } catch { /* signal only */ } }
@@ -559,7 +635,7 @@ export async function recoverOwnerObligationFlow(
   let malformedOwners = 0
   let duplicateOwners = 0
   try {
-    const rawOwners = await deps.listOwnerEmails()
+    const rawOwners = await withDeadline(deps.listOwnerEmails(), normalizeDeadlineMs(deps.timeoutMs))
     if (!Array.isArray(rawOwners)) throw new Error("owner query returned non-array")
     const classified = classifyRecipients(rawOwners)
     owners = classified.recipients
@@ -580,13 +656,13 @@ export async function recoverOwnerObligationFlow(
   let inFlight = new Set<string>()
   if (deps.inFlightRecipients) {
     try {
-      inFlight = new Set(dedupeRecipients(await deps.inFlightRecipients())
+      inFlight = new Set(dedupeRecipients(await withDeadline(deps.inFlightRecipients(), normalizeDeadlineMs(deps.timeoutMs)))
         .map((e) => e.toLowerCase()))
     } catch { onFailure(); return { complete: false, recovered: 0 } }
   }
   let covered: Set<string>
   try {
-    covered = new Set(dedupeRecipients(await deps.coveredRecipients())
+    covered = new Set(dedupeRecipients(await withDeadline(deps.coveredRecipients(), normalizeDeadlineMs(deps.timeoutMs)))
       .map((e) => e.toLowerCase()))
   } catch { onFailure(); return { complete: false, recovered: 0 } }
   const uncovered = owners.filter((e) => !covered.has(e.toLowerCase()))
@@ -594,7 +670,7 @@ export async function recoverOwnerObligationFlow(
     (e) => inFlight.has(e.toLowerCase()))
   const missing = uncovered.filter((e) => !inFlight.has(e.toLowerCase()))
   const results = await Promise.all(missing.map(async (to) => {
-    try { return (await deps.sendToRecipient(to)).sent === true }
+    try { return (await withDeadline(deps.sendToRecipient(to), normalizeDeadlineMs(deps.timeoutMs))).sent === true }
     catch { onFailure(); return false }
   }))
   const sent = results.filter(Boolean).length
@@ -1102,7 +1178,13 @@ export async function verifyStepUpFlow(
       // treat as unavailable (held, fail closed), never release.
       const faultWindowMs = fault.windowStart
         ? Date.parse(fault.windowStart) : Number.NaN
+      // WB101: fault window must canonically EQUAL the main
+      // reservation window, not merely be fresh -- a mismatched
+      // (e.g. prior-window) budget proves nothing about this
+      // reservation, so it is unavailable and the slot is held.
       if (!Number.isInteger(fault.count) || fault.count < 1 ||
+          canonicalWindowStart(fault.windowStart) !==
+            canonicalWindowStart(reservation.windowStart) ||
           !Number.isFinite(faultWindowMs) ||
           faultWindowMs > Date.now() + 60_000 ||
           Date.now() - faultWindowMs >= STEP_UP_WINDOW_SECONDS * 1000 + 60_000)
