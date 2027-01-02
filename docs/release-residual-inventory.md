@@ -122,6 +122,8 @@ WB122 requires an exact provider hostname allowlist
 (`WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS`, no
 wildcards; WB123 canonical endpoint: default port only, no
 query/fragment/trailing-dot host; WB124 no bare ?/#;
+WB125 raw URL already canonical (no whitespace/control/backslash,
+dot/empty path segments, or encoded/double-encoded delimiters);
 connection-time DNS
 enforcement still owed);
 `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_*` env names in the
