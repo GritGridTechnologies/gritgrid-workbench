@@ -2126,6 +2126,62 @@ export async function resolveExistingOutboxRowFlow(deps: {
   }
   return unknown
 }
+/** WB109 production-path orchestration for one outbox row, shared
+ * by the initial send and the retry worker so the provider
+ * idempotency key is derived centrally from the durable row id in
+ * exactly one place per path and can never drift between them
+ * (Astra #104 residual: fuller initial+retry behavioural proof).
+ * The send dep receives the derived key; it must forward it as the
+ * provider Idempotency-Key unchanged. */
+export type OutboxSendResult = { sent: boolean; reason?: string }
+export async function sendViaOutboxFlow(deps: {
+  id: string; kind: string; recipient: string; boundEventId: string | null
+  insert: () => Promise<readonly unknown[]>
+  readExisting: () => Promise<readonly unknown[]>
+  resurrectDead: () => Promise<boolean>
+  send: (idempotencyKey: string) => Promise<OutboxSendResult>
+  mark: (status: "sent" | "failed", reason: string | null) =>
+    Promise<readonly unknown[]>
+  onUnknown?: (reason: string) => void
+  onMarkFenced?: () => void
+}): Promise<OutboxSendResult> {
+  const inserted = await deps.insert()
+  if (!Array.isArray(inserted) || inserted.length === 0) {
+    const existing = await resolveExistingOutboxRowFlow({
+      expected: { kind: deps.kind, recipient: deps.recipient,
+        eventId: deps.boundEventId },
+      readExisting: deps.readExisting,
+      resurrectDead: deps.resurrectDead,
+    })
+    if (existing.action === "sent")
+      return { sent: true, reason: existing.reason }
+    if (existing.action !== "resend") {
+      if (existing.action === "unknown") deps.onUnknown?.(existing.reason)
+      return { sent: false, reason: existing.reason }
+    }
+  }
+  const result = await deps.send(providerIdempotencyKeyForOutboxRow(deps.id))
+  const marked = await deps.mark(result.sent ? "sent" : "failed",
+    result.reason ?? null)
+  if (!Array.isArray(marked) || marked.length === 0) deps.onMarkFenced?.()
+  return result
+}
+/** WB109 retry-worker single-row orchestration: same central key
+ * derivation as the initial send, fenced finalize by claim token. */
+export async function retryOutboxRowFlow(deps: {
+  id: string
+  send: (idempotencyKey: string) => Promise<OutboxSendResult>
+  finalize: (status: "sent" | "failed", reason: string | null) =>
+    Promise<readonly unknown[]>
+  onFinalizeFenced?: () => void
+}): Promise<{ result: OutboxSendResult; finalized: readonly unknown[] }> {
+  const result = await deps.send(providerIdempotencyKeyForOutboxRow(deps.id))
+  const finalized = await deps.finalize(result.sent ? "sent" : "failed",
+    result.reason ?? null)
+  if (!Array.isArray(finalized) || finalized.length === 0)
+    deps.onFinalizeFenced?.()
+  return { result, finalized: Array.isArray(finalized) ? finalized : [] }
+}
 /** Initial-send mark, fenced to the still-pending unclaimed row so
  * a late/duplicate mark cannot recount or resurrect a finalized
  * row. Params: id,status ('sent'|'failed'),reason (nullable). */

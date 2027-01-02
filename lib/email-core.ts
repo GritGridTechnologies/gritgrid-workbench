@@ -10,7 +10,9 @@
  * Failure semantics (M5): one bounded retry on provider 5xx/network error.
  * Every attempt has a hard timeout (default 10s) so a hung provider
  * cannot hang a governance action or outbox worker; outbox mail
- * carries a stable Idempotency-Key (the outbox row id) across
+ * carries a stable Idempotency-Key (providerIdempotencyKeyForOutboxRow:
+ * a bounded SHA-256 digest of the durable outbox row id, never the
+ * raw row id) across
  * retries so a delivered-but-unacknowledged send is not duplicated.
  * Secret-bearing mail (OTP, reset links) is deliberately NOT queued in a
  * DB outbox (that would store live secrets at rest); non-secret mail goes
@@ -45,7 +47,8 @@ export type SendDeps = {
   sleep?: (ms: number) => Promise<void>
   /** Hard per-attempt timeout; a hung provider fails, never hangs. */
   timeoutMs?: number
-  /** Stable provider idempotency key (outbox row id); same key on
+  /** Stable provider idempotency key (bounded digest of the outbox
+   * row id, derived centrally in lib/auth-flow.ts); same key on
    * the bounded retry so an unacknowledged delivery dedupes. */
   idempotencyKey?: string
   /** WB103 external cancellation: aborting stops the in-flight

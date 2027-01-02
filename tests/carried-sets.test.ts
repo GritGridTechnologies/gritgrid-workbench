@@ -723,8 +723,10 @@ test("WB104 provider idempotency key identical initial and retry, bounded digest
   // Both production paths must use the central derivation.
   const { readFileSync } = await import("node:fs")
   const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
-  assert.equal((server.match(/providerIdempotencyKeyForOutboxRow\(/g) ?? []).length, 2,
-    "initial sendViaOutbox and retry worker both derive provider key centrally")
+  // WB109: both production paths derive centrally inside the
+  // shared flows (proven end to end in the WB109 test below).
+  assert.match(server, /sendViaOutboxFlow\(/)
+  assert.match(server, /retryOutboxRowFlow\(/)
   assert.doesNotMatch(server, /id\.replace\(\/\[\^A-Za-z0-9_-\]/)
   assert.doesNotMatch(server, /idempotencyKey: row\.id/)
 })
@@ -808,7 +810,7 @@ test("WB107 existing outbox row sent/pending/failed/dead semantics", async () =>
   // the seam instead of blanket sent:false.
   const { readFileSync } = await import("node:fs")
   const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
-  assert.match(server, /resolveExistingOutboxRowFlow\(/)
+  assert.match(server, /sendViaOutboxFlow\(/)
   assert.doesNotMatch(server, /reason: "outbox-row-exists"/)
 })
 
@@ -924,5 +926,101 @@ test("WB108 resurrected outbox row claimable only after retry delay", async () =
     assert.deepEqual(due.rows.map((r: any) => r.id), ["dead1"])
     const again = await db.query(flow.NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-again"])
     assert.equal(again.rows.length, 0, "claimed row not re-claimable inside lease")
+  } finally { await db.close() }
+})
+
+test("WB109 production-path initial+retry+resurrect emit same provider key", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  assert.equal(typeof flow.sendViaOutboxFlow, "function")
+  assert.equal(typeof flow.retryOutboxRowFlow, "function")
+  const { PGlite } = await import("@electric-sql/pglite")
+  const { readFileSync } = await import("node:fs")
+  const db = new PGlite()
+  try {
+    await db.exec(`CREATE TABLE workbench_notification_outbox (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, recipient TEXT NOT NULL,
+      subject TEXT NOT NULL, body TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INT NOT NULL DEFAULT 0,
+      claim_token TEXT, claimed_at TIMESTAMPTZ, last_reason TEXT,
+      event_id TEXT, sent_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      next_attempt_at TIMESTAMPTZ)`)
+    process.env.RESEND_API_KEY = "test-key"
+    process.env.WORKBENCH_EMAIL_FROM = "wb@example.test"
+    const eventId = crypto.randomUUID()
+    const to = `${"a".repeat(120)}@example.test`
+    const id = flow.outboxRowIdForEventRecipient(eventId, to)
+    const keys: string[] = []
+    let providerOk = false
+    const send = (idempotencyKey: string) => sendEmail(
+      "owner-change", to, "s", "b", { idempotencyKey,
+        sleep: async () => {},
+        fetchFn: (async (_u: string, init: any) => {
+          keys.push(init.headers["Idempotency-Key"])
+          return providerOk ? { ok: true, status: 200 }
+            : { ok: false, status: 500 }
+        }) as never })
+    const deps = {
+      id, kind: "owner-change", recipient: to, boundEventId: eventId, send,
+      insert: async () => (await db.query(
+        flow.NOTIFICATION_OUTBOX_INSERT_SQL,
+        [id, "owner-change", to, "s", "b", eventId])).rows,
+      readExisting: async () => (await db.query(
+        flow.NOTIFICATION_OUTBOX_EXISTING_SQL, [id])).rows,
+      resurrectDead: async () => (await db.query(
+        flow.NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, [id])).rows.length === 1,
+      mark: async (status: string, reason: string | null) => (await db.query(
+        flow.NOTIFICATION_OUTBOX_MARK_SQL, [id, status, reason])).rows,
+    }
+    // Initial production path: provider 500 (bounded retry inside
+    // sendEmail, same key), row marked failed, not sent.
+    const initial = await flow.sendViaOutboxFlow(deps)
+    assert.equal(initial.sent, false)
+    assert.ok(keys.length >= 1)
+    assert.ok(keys.every((k) => k === keys[0]))
+    assert.equal(keys[0], flow.providerIdempotencyKeyForOutboxRow(id))
+    assert.match(keys[0], /^[A-Za-z0-9_-]{1,128}$/)
+    // Retry worker path: claim due row, resend, finalize sent --
+    // identical provider key to the initial attempt.
+    await db.query(`UPDATE workbench_notification_outbox
+      SET next_attempt_at = NOW() - interval '1 second' WHERE id = $1`, [id])
+    const claimed = (await db.query(
+      flow.NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-109"])).rows as any[]
+    assert.deepEqual(claimed.map((r) => r.id), [id])
+    providerOk = true
+    const before = keys.length
+    const retry = await flow.retryOutboxRowFlow({
+      id: claimed[0].id, send,
+      finalize: async (status: string, reason: string | null) =>
+        (await db.query(flow.NOTIFICATION_OUTBOX_FINALIZE_SQL,
+          [id, "claim-109", status, reason])).rows,
+    })
+    assert.equal(retry.result.sent, true)
+    assert.equal(keys.length, before + 1)
+    assert.equal(keys[keys.length - 1], keys[0],
+      "retry emits identical provider key as initial")
+    // Dead-row resurrection resend: same row, same key again.
+    await db.query(`UPDATE workbench_notification_outbox
+      SET status='dead', attempts=5, claim_token=NULL WHERE id=$1`, [id])
+    const resurrect = await flow.sendViaOutboxFlow(deps)
+    assert.equal(resurrect.sent, true)
+    assert.equal(keys[keys.length - 1], keys[0],
+      "resurrected resend emits identical provider key")
+    const row = (await db.query(
+      "SELECT status FROM workbench_notification_outbox WHERE id=$1",
+      [id])).rows as any[]
+    assert.equal(row[0].status, "sent")
+    // Wiring: production server uses both flows, no raw-key path;
+    // email-core docs no longer claim the raw row id is the key.
+    const server = readFileSync(
+      new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+    assert.match(server, /sendViaOutboxFlow\(/)
+    assert.match(server, /retryOutboxRowFlow\(/)
+    assert.doesNotMatch(server, /idempotencyKey: row\.id/)
+    const emailCore = readFileSync(
+      new URL("../lib/email-core.ts", import.meta.url), "utf8")
+    assert.doesNotMatch(emailCore, /Idempotency-Key \(the outbox row id\)/)
+    assert.match(emailCore, /providerIdempotencyKeyForOutboxRow/)
   } finally { await db.close() }
 })
