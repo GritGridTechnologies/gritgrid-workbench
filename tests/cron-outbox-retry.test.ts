@@ -201,3 +201,52 @@ test("WB117 alert count validation + suppression", async () => {
   assert.deepEqual(r, { status: 200,
     body: { ok: true, claimed: 1, sent: 0, dead: 1, alerted: false } })
 })
+
+test("WB118 rate-limit/lockout: failures lock, uniform denial, recovery", async () => {
+  const { createOutboxRetryCronRateLimiter } = await import("../lib/cron-outbox-retry.ts")
+  let calls = 0
+  const retry = async () => { calls++; return { claimed: 0, sent: 0, dead: 0 } }
+  const limiter = createOutboxRetryCronRateLimiter()
+  const t0 = 1_000_000
+  const wrong = { authorization: "Bearer wrong-secret-value-0123456789", secret: SECRET, enabled: "true", retry, limiter }
+  const right = { authorization: `Bearer ${SECRET}`, secret: SECRET, enabled: "true", retry, limiter }
+  // 9 failures: not yet locked, correct secret still runs.
+  for (let i = 0; i < 9; i++)
+    assert.equal((await handleOutboxRetryCron({ ...wrong, nowMs: t0 + i })).status, 401)
+  assert.equal((await handleOutboxRetryCron({ ...right, nowMs: t0 + 100 })).status, 200)
+  assert.equal(calls, 1)
+  // Success reset the failure count: 9 more failures do not lock.
+  for (let i = 0; i < 9; i++)
+    await handleOutboxRetryCron({ ...wrong, nowMs: t0 + 40_000 + i })
+  // 10th failure inside the window locks for 5 minutes.
+  await handleOutboxRetryCron({ ...wrong, nowMs: t0 + 40_100 })
+  // During lockout even the correct secret gets the identical 401
+  // (no secret-validity oracle) and retry never runs.
+  const lockedRight = await handleOutboxRetryCron({ ...right, nowMs: t0 + 41_000 })
+  const lockedWrong = await handleOutboxRetryCron({ ...wrong, nowMs: t0 + 41_000 })
+  assert.deepEqual(lockedRight, { status: 401, body: { ok: false, reason: "unauthorized" } })
+  assert.deepEqual(lockedWrong, lockedRight)
+  assert.equal(calls, 1)
+  // After lockout expiry the correct secret runs again.
+  assert.equal((await handleOutboxRetryCron({ ...right, nowMs: t0 + 40_100 + 5 * 60_000 + 1 })).status, 200)
+  assert.equal(calls, 2)
+})
+
+test("WB118 authorized runs are rate-limited to one per 30s", async () => {
+  const { createOutboxRetryCronRateLimiter } = await import("../lib/cron-outbox-retry.ts")
+  let calls = 0
+  const retry = async () => { calls++; return { claimed: 1, sent: 1, dead: 0 } }
+  const limiter = createOutboxRetryCronRateLimiter()
+  const right = { authorization: `Bearer ${SECRET}`, secret: SECRET, enabled: "true", retry, limiter }
+  const t0 = 5_000_000
+  assert.equal((await handleOutboxRetryCron({ ...right, nowMs: t0 })).status, 200)
+  const tooSoon = await handleOutboxRetryCron({ ...right, nowMs: t0 + 29_999 })
+  assert.deepEqual(tooSoon, { status: 429, body: { ok: false, reason: "rate-limited" } })
+  assert.equal(calls, 1, "rate-limited run must not invoke retry")
+  assert.equal((await handleOutboxRetryCron({ ...right, nowMs: t0 + 30_000 })).status, 200)
+  assert.equal(calls, 2)
+  // Route wires a module-level limiter; still unscheduled/disabled.
+  const route = read("app/api/cron/outbox-retry/route.ts")
+  assert.match(route, /createOutboxRetryCronRateLimiter/)
+  assert.match(route, /limiter: cronRateLimiter/)
+})
