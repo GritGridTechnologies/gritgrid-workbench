@@ -525,14 +525,15 @@ test("R546-1 notify flow: owner-query and per-recipient failures counted, both o
       },
       onFailure: () => { failures += 1 },
     }, null)
-    assert.deepEqual([partial.recipients, partial.sent, partial.incomplete], [2, 1, undefined], id)
+    // R571O-1: partial send is incomplete + obligation-backed
+    assert.deepEqual([partial.recipients, partial.sent, partial.incomplete], [2, 1, true], id)
     assert.equal(notifyDeliveryIncomplete(partial), true)
     // Provider-reported unsent (no throw) is also partial.
     const unsent = await notifyOwnersAndTargetFlow({
       listOwnerEmails: async () => emails,
       sendToRecipient: async (to) => ({ sent: !to.startsWith(id.toLowerCase()) }),
     }, null)
-    assert.deepEqual([unsent.recipients, unsent.sent, unsent.incomplete], [2, 1, undefined], id)
+    assert.deepEqual([unsent.recipients, unsent.sent, unsent.incomplete], [2, 1, true], id)
     // Full delivery is complete.
     const full = await notifyOwnersAndTargetFlow({
       listOwnerEmails: async () => emails,

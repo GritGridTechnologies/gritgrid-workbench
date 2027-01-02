@@ -84,7 +84,11 @@ export function evaluateAuthSchema(state: AuthSchemaState): AuthSchemaVerdict {
         `changes are made at runtime.`,
     }
   }
-  if (state.appliedVersion === null || state.appliedVersion < EXPECTED_AUTH_SCHEMA_VERSION) {
+  // R571W-1: NaN/fractional/string applied version must fail
+  // closed -- NaN < expected is false and previously read ok.
+  if (typeof state.appliedVersion !== "number" ||
+      !Number.isInteger(state.appliedVersion) ||
+      state.appliedVersion < EXPECTED_AUTH_SCHEMA_VERSION) {
     return {
       ok: false,
       error:
