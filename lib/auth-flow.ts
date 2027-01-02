@@ -233,6 +233,11 @@ export function ownerAuditNextCursor(
 export async function sendResetMailOrKillFlow(deps: {
   send: () => Promise<{ sent: boolean }>
   killToken: () => Promise<boolean>
+  /** WB102: prove the minted token is already used/expired when
+   * the exact kill returns false (already-dead is killed). */
+  verifyTokenDead?: () => Promise<boolean>
+  /** WB102: broader user-scoped kill when exact kill fails. */
+  killTokenFallback?: () => Promise<boolean>
   onFailure?: (reason: string) => void
   sleep?: (ms: number) => Promise<void>
 }): Promise<{ sent: boolean; tokenKilled: boolean }> {
@@ -246,6 +251,22 @@ export async function sendResetMailOrKillFlow(deps: {
       catch { /* best-effort backoff */ }
     }
     try { if (await deps.killToken() === true)
+      return { sent: false, tokenKilled: true } } catch { /* retry */ }
+    try { if (await deps.verifyTokenDead?.() === true)
+      return { sent: false, tokenKilled: true } } catch { /* retry */ }
+  }
+  // WB102: exact kill terminally failed and token not proven
+  // dead -- broader kill (all unused resets for the user) is
+  // retried boundedly, exact true required, before terminal.
+  for (let attempt = 0; attempt < 3 && deps.killTokenFallback; attempt++) {
+    if (attempt > 0) {
+      try { await (deps.sleep ?? ((ms: number) =>
+        new Promise<void>((r) => setTimeout(r, ms))))(attempt * 100) }
+      catch { /* best-effort backoff */ }
+    }
+    try { if (await deps.killTokenFallback() === true)
+      return { sent: false, tokenKilled: true } } catch { /* retry */ }
+    try { if (await deps.verifyTokenDead?.() === true)
       return { sent: false, tokenKilled: true } } catch { /* retry */ }
   }
   try { deps.onFailure?.("reset-token-kill-failed-terminal") }
@@ -282,11 +303,15 @@ export async function withDeadline<T>(
 export async function notifyOwnerOfSignupFlow(deps: {
   queryOwners: () => Promise<unknown>
   persistObligation: () => Promise<unknown>
+  /** WB102 fallback obligation (e.g. legacy NULL-event row) when
+   * the primary insert terminally fails; exact true required. */
+  persistFallbackObligation?: () => Promise<unknown>
   sendToOwner: (email: string) => Promise<{ sent: boolean }>
   onFailure?: (reason: string) => void
   sleep?: (ms: number) => Promise<void>
 }): Promise<{ recipients: number; sent: number; incomplete?: boolean;
-              obligationPersisted?: boolean }> {
+              obligationPersisted?: boolean;
+              obligationFallbackUsed?: boolean }> {
   const onFailure = (reason: string) => {
     try { deps.onFailure?.(reason) } catch { /* signal only */ }
   }
@@ -299,6 +324,7 @@ export async function notifyOwnerOfSignupFlow(deps: {
   // insert itself fails, so terminal signal + incomplete is the
   // honest terminal state (operator alerting on that event).
   let obligationPersisted: boolean | undefined
+  let obligationFallbackUsed = false
   const persist = async () => {
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) {
@@ -309,6 +335,20 @@ export async function notifyOwnerOfSignupFlow(deps: {
       try {
         if (await deps.persistObligation() === true) {
           obligationPersisted = true; return
+        }
+      } catch { /* bounded retry */ }
+    }
+    // WB102: primary terminally failed -- try the fallback
+    // obligation shape boundedly before declaring terminal.
+    for (let attempt = 0; attempt < 3 && deps.persistFallbackObligation; attempt++) {
+      if (attempt > 0) {
+        try { await (deps.sleep ?? ((ms: number) =>
+          new Promise<void>((r) => setTimeout(r, ms))))(attempt * 100) }
+        catch { /* best-effort backoff */ }
+      }
+      try {
+        if (await deps.persistFallbackObligation() === true) {
+          obligationPersisted = true; obligationFallbackUsed = true; return
         }
       } catch { /* bounded retry */ }
     }
@@ -323,7 +363,8 @@ export async function notifyOwnerOfSignupFlow(deps: {
   } catch {
     onFailure("owner-query-failed")
     await persist()
-    return { recipients: 0, sent: 0, incomplete: true, obligationPersisted }
+    return { recipients: 0, sent: 0, incomplete: true, obligationPersisted,
+      ...(obligationFallbackUsed ? { obligationFallbackUsed: true } : {}) }
   }
   const emails = owners.map((o) =>
     o && typeof o === "object" ? (o as { email?: unknown }).email : undefined)
@@ -338,7 +379,8 @@ export async function notifyOwnerOfSignupFlow(deps: {
   if (owners.length === 0) {
     onFailure("no-active-owner")
     await persist()
-    return { recipients: 0, sent: 0, incomplete: true, obligationPersisted }
+    return { recipients: 0, sent: 0, incomplete: true, obligationPersisted,
+      ...(obligationFallbackUsed ? { obligationFallbackUsed: true } : {}) }
   }
   const results = await Promise.all(classified.recipients.map(async (email) => {
     try {
@@ -354,8 +396,30 @@ export async function notifyOwnerOfSignupFlow(deps: {
   if (sent < classified.recipients.length) incomplete = true
   return { recipients: classified.recipients.length, sent,
     ...(incomplete ? { incomplete: true } : {}),
-    ...(obligationPersisted !== undefined ? { obligationPersisted } : {}) }
+    ...(obligationPersisted !== undefined ? { obligationPersisted } : {}),
+    ...(obligationFallbackUsed ? { obligationFallbackUsed: true } : {}) }
 }
+/** WB102: deadline with cooperative cancellation -- the seam
+ * receives an AbortSignal aborted at the deadline, so seams
+ * that support cancellation stop instead of running orphaned. */
+export async function withDeadlineSignal<T>(
+  run: (signal: AbortSignal) => Promise<T>, timeoutMs: number,
+): Promise<T> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([run(controller.signal),
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort()
+          reject(new Error("seam deadline exceeded"))
+        }, timeoutMs)
+      })])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 function normalizeDeadlineMs(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value)
     ? Math.min(60_000, Math.max(1, Math.floor(value))) : 10_000
@@ -398,6 +462,8 @@ export async function notifyOwnersAndTargetFlow(
      * enqueues any owner the fallback missed. Returns false/throws
      * when the obligation itself could not be persisted. */
     persistIncompleteObligation?: (eventId: string) => Promise<boolean>
+    /** WB102 fallback obligation shape when primary terminally fails. */
+    persistFallbackObligation?: (eventId: string) => Promise<boolean>
     /** Release the obligation fence once the initial sends have
      * settled (R571P-4): until this runs the obligation is not
      * claimable, so a retry worker cannot race a slow initial
@@ -474,6 +540,12 @@ export async function notifyOwnersAndTargetFlow(
         if (await withDeadline(deps.persistIncompleteObligation(eventId), deadlineMs) === true) return true
       } catch { /* bounded retry below */ }
     }
+    for (let attempt = 0; attempt < 3 && deps.persistFallbackObligation; attempt++) {
+      if (attempt > 0) await sleep(attempt * 100)
+      try {
+        if (await withDeadline(deps.persistFallbackObligation(eventId), deadlineMs) === true) return true
+      } catch { /* bounded retry below */ }
+    }
     onFailure()
     try { deps.onObligationPersistFailure?.() } catch { /* signal only */ }
     return false
@@ -535,6 +607,16 @@ export const NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL = `
 INSERT INTO workbench_notification_outbox
   (id, kind, recipient, subject, body, event_id, next_attempt_at)
 VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, $4,
+        NOW() + interval '15 minutes')
+RETURNING id`
+/** WB102 fallback obligation: legacy NULL-event shape, used only
+ * when the primary event-bound insert terminally fails (e.g.
+ * event CHECK/constraint fault). Recovery assigns a durable
+ * event identity on claim (R571P-2). Params: id,subject,body. */
+export const NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL = `
+INSERT INTO workbench_notification_outbox
+  (id, kind, recipient, subject, body, event_id, next_attempt_at)
+VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, NULL,
         NOW() + interval '15 minutes')
 RETURNING id`
 /** Release the initial-flow fence (R571P-4): make the obligation
@@ -621,7 +703,7 @@ export async function recoverOwnerObligationFlow(
      * skipped this pass (no duplicate) but the obligation
      * remains incomplete until that row sends or dead-letters. */
     inFlightRecipients?: () => Promise<readonly unknown[]>
-    sendToRecipient: (to: string) => Promise<{ sent: boolean }>
+    sendToRecipient: (to: string, signal?: AbortSignal) => Promise<{ sent: boolean }>
     onFailure?: () => void
     /** WB101 seam deadline (default 10s, clamped). A timed-out
      * seam is not cancelled (Promise.race cannot cancel DB/mail);
@@ -670,9 +752,25 @@ export async function recoverOwnerObligationFlow(
     (e) => inFlight.has(e.toLowerCase()))
   const missing = uncovered.filter((e) => !inFlight.has(e.toLowerCase()))
   const results = await Promise.all(missing.map(async (to) => {
-    try { return (await withDeadline(deps.sendToRecipient(to), normalizeDeadlineMs(deps.timeoutMs))).sent === true }
+    try { return (await withDeadlineSignal(
+      (signal) => deps.sendToRecipient(to, signal),
+      normalizeDeadlineMs(deps.timeoutMs))).sent === true }
     catch { onFailure(); return false }
   }))
+  // WB102 reconcile: a timed-out/aborted send may still have
+  // landed its durable row late; re-read covered once and count
+  // any missing owner now covered as recovered, instead of
+  // requeueing/duplicating on a stale snapshot.
+  if (results.some((ok) => !ok)) {
+    try {
+      const nowCovered = new Set(dedupeRecipients(await withDeadline(
+        deps.coveredRecipients(), normalizeDeadlineMs(deps.timeoutMs)))
+        .map((e) => e.toLowerCase()))
+      missing.forEach((to, i) => {
+        if (!results[i] && nowCovered.has(to.toLowerCase())) results[i] = true
+      })
+    } catch { onFailure() }
+  }
   const sent = results.filter(Boolean).length
   if (sent < missing.length) onFailure()
   return { complete: owners.length <= 2 && malformedOwners === 0 && duplicateOwners === 0 &&

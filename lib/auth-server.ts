@@ -22,6 +22,7 @@ import {
   NOTIFICATION_OUTBOX_INSERT_SQL, NOTIFICATION_OUTBOX_MARK_SQL,
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
   OWNER_OBLIGATION_RECIPIENT, NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+  NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
   NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL, NOTIFICATION_OWNER_COVERED_SQL,
   NOTIFICATION_OWNER_INFLIGHT_SQL, NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
   NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL, isCanonicalEventId,
@@ -552,6 +553,15 @@ async function notifyOwnerOfSignup(user: { id: string; name: string; email: stri
         WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`
     },
     persistObligation: () => persistSignupNotifyObligation(msg.subject, msg.text),
+    persistFallbackObligation: async () => {
+      try {
+        const sql = database()
+        const rows = (await sql.query(
+          NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
+          [randomUUID(), msg.subject, msg.text])) as unknown[]
+        return rows.length === 1
+      } catch { return false }
+    },
     sendToOwner: (email) =>
       sendViaOutbox("approval-request", email, msg.subject, msg.text),
     onFailure: (reason) => {
@@ -786,6 +796,13 @@ async function notifyOwnersAndTarget(
       const sql = database()
       const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
         [randomUUID(), subject, body, eventId])) as unknown[]
+      return rows.length === 1
+    },
+    persistFallbackObligation: async () => {
+      const sql = database()
+      const rows = (await sql.query(
+        NOTIFICATION_OWNER_OBLIGATION_FALLBACK_INSERT_SQL,
+        [randomUUID(), subject, body])) as unknown[]
       return rows.length === 1
     },
     // Release the initial-flow fence once sends settle (R571P-4).
@@ -1222,6 +1239,18 @@ export async function requestPasswordReset(email: string) {
     killToken: async () => {
       const killed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL RETURNING id`) as unknown[]
       return killed.length === 1
+    },
+    verifyTokenDead: async () => {
+      const rows = (await sql`SELECT used_at, expires_at FROM workbench_password_resets WHERE id = ${resetId}`) as Array<{ used_at: unknown; expires_at: unknown }>
+      if (rows.length !== 1) return true
+      const exp = rows[0].expires_at instanceof Date
+        ? rows[0].expires_at.getTime() : Date.parse(String(rows[0].expires_at))
+      return rows[0].used_at !== null && rows[0].used_at !== undefined ||
+        (Number.isFinite(exp) && exp <= Date.now())
+    },
+    killTokenFallback: async () => {
+      const killed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE user_id = ${row.id} AND used_at IS NULL RETURNING id`) as unknown[]
+      return killed.length >= 1
     },
     onFailure: (reason) => console.error(JSON.stringify(
       { event: "workbench-notify-failed-terminal", kind: "password-reset", reason })),
