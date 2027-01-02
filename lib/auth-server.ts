@@ -35,7 +35,7 @@ import {
   RATE_LIMIT_STATE_SQL, parseRateLimitReserveRow, parseRateLimitStateRow,
   verifyRateLimitRelease, notifyOwnersAndTargetFlow, notifyDeliveryIncomplete,
   validId, dedupeRecipients, classifyRecipients, safeIsoTimestamp,
-  notifyOwnerOfSignupFlow,
+  notifyOwnerOfSignupFlow, ownerAuditNextCursor, sendResetMailOrKillFlow,
   isNotificationOutboxKind, normalizeRetryLimit,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
@@ -519,13 +519,17 @@ async function sendViaOutbox(
  * retry worker, which re-derives current owners and sends the
  * same subject/body to anyone uncovered. Best-effort: failure
  * is logged, never misreports the committed signup. */
-async function persistSignupNotifyObligation(subject: string, text: string) {
+async function persistSignupNotifyObligation(
+  subject: string, text: string,
+): Promise<boolean> {
   try {
     const sql = database()
-    await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
-      [randomUUID(), subject, text, randomUUID()])
+    const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+      [randomUUID(), subject, text, randomUUID()])) as unknown[]
+    return rows.length === 1
   } catch {
     console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "approval-request", reason: "obligation-persist-failed" }))
+    return false
   }
 }
 
@@ -702,7 +706,10 @@ async function verifyStepUp(actor: AuthUser, stepUpPassword: unknown, rawContext
       const key = stepUpFaultBudgetKey(actorId, mainWindowStart)
       const reserved = await dbRateLimitReserve(key, STEP_UP_WINDOW_SECONDS)
       await cleanupExpiredRateLimits()
-      return reserved
+      // WB101: report the MAIN window identity this budget is
+      // bound to (the fault row's own window_start is its first
+      // fault instant); the flow canonically equality-checks it.
+      return { count: reserved.count, windowStart: mainWindowStart }
     },
     attemptEvidence: (actorId, attemptId) =>
       dbRateLimitAttemptEvidence(actorId, attemptId),
@@ -792,6 +799,9 @@ async function notifyOwnersAndTarget(
       sendViaOutbox("owner-change", to, subject, body, eventId),
     onFailure: () => console.error(JSON.stringify(
       { event: "workbench-notify-failed", kind: "owner-change" })),
+    onObligationPersistFailure: () => console.error(JSON.stringify(
+      { event: "workbench-notify-failed-terminal", kind: "owner-change",
+        reason: "obligation-persist-failed-terminal" })),
   }, targetEmail)
 }
 
@@ -1056,11 +1066,10 @@ export async function listOwnerGovernance(
   const page = (await sql.query(OWNER_AUDIT_QUERY_SQL,
     [actor.id, 51, cursor?.createdAt ?? null, cursor?.id ?? null])) as Array<{ id: string; created_at: string }>
   const audit = page.slice(0, 50)
-  const last = audit[audit.length - 1]
-  const nextCursor = page.length > 50 && last
-    ? { createdAt: safeIsoTimestamp(last.created_at) ?? last.created_at, id: last.id }
-    : null
-  return { requests, audit, nextCursor }
+  const { nextCursor, cursorInvalid } = ownerAuditNextCursor(page, 50)
+  if (cursorInvalid) console.error(JSON.stringify(
+    { event: "workbench-audit-cursor-invalid" }))
+  return { requests, audit, nextCursor, auditCursorInvalid: cursorInvalid }
 }
 
 export async function getSession(): Promise<AuthSession | null> {
@@ -1208,16 +1217,14 @@ export async function requestPasswordReset(email: string) {
   // token (enumeration oracle / usable secret nobody received);
   // kill exactly the minted token on failure OR throw, and
   // resolve generically either way.
-  let sent = false
-  try {
-    sent = (await sendEmail("password-reset", row.email, msg.subject, msg.text)).sent === true
-  } catch { sent = false }
-  if (!sent) {
-    try {
-      await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL`
-    } catch {
-      console.error(JSON.stringify({ event: "workbench-notify-failed", kind: "password-reset", reason: "token-kill-failed" }))
-    }
-  }
+  await sendResetMailOrKillFlow({
+    send: () => sendEmail("password-reset", row.email, msg.subject, msg.text),
+    killToken: async () => {
+      const killed = (await sql`UPDATE workbench_password_resets SET used_at = NOW() WHERE id = ${resetId} AND used_at IS NULL RETURNING id`) as unknown[]
+      return killed.length === 1
+    },
+    onFailure: (reason) => console.error(JSON.stringify(
+      { event: "workbench-notify-failed-terminal", kind: "password-reset", reason })),
+  })
 }
 
