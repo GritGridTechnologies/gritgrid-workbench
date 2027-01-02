@@ -220,7 +220,9 @@ export async function handleOutboxRetryCron(input: {
  * no wildcards/subdomains/ports/paths); no allowlist = no sink.
  * This narrows DNS-rebinding exposure to the operator-approved
  * provider hostname only; connection-time resolved-address
- * enforcement remains owed before enabling.
+ * enforcement remains owed before enabling. WB123: canonical
+ * endpoint only -- default https port, no query/fragment,
+ * no trailing-dot hostname.
  * Non-2xx/network failure throws so the handler reports
  * alerted:false without masking the retry. Enabling this in any
  * environment is a provider change needing owner approval; no
@@ -238,7 +240,13 @@ export function createDeadLetterWebhookSink(input: {
   if (input.enabled !== "true" || !input.url) return undefined
   let parsed: URL
   try { parsed = new URL(input.url) } catch { return undefined }
+  // WB123 canonical endpoint: default https port only (URL
+  // normalises :443 to ""), no query/fragment (no token-in-URL
+  // leakage into logs; use the bearer header), no trailing-dot
+  // host alias bypassing the exact allowlist spelling.
   if (parsed.protocol !== "https:" || parsed.username || parsed.password ||
+      parsed.port || parsed.search || parsed.hash ||
+      parsed.hostname.endsWith(".") ||
       isPrivateBackendHostname(parsed.hostname)) return undefined
   // WB122 exact provider hostname allowlist (fail closed).
   const host = parsed.hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1")

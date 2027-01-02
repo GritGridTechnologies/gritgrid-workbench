@@ -80,7 +80,10 @@ and `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_URL` is a safe https URL
 (no embedded credentials, no loopback/private/special-use literal
 host) whose hostname exactly matches an entry in
 `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS` (comma list,
-no wildcards, subdomains, ports or paths; unset = no webhook);
+no wildcards, subdomains, ports or paths; unset = no webhook).
+WB123: the URL must also be canonical -- default https port
+only, no query string or fragment (never put a token in the
+URL; use the bearer header), no trailing-dot hostname;
 optional `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN` is sent as a
 bearer header. Redirects are refused and the call times out at
 5s; failure reports `alerted:false` and never masks the retry.
