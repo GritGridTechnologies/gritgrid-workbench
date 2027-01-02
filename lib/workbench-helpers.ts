@@ -545,6 +545,11 @@ export function isPrivateBackendHostname(hostname: string): boolean {
     || (a === 198 && (b === 18 || b === 19)) // benchmarking
     || (a === 198 && b === 51 && c === 100) // TEST-NET-2
     || (a === 203 && b === 0 && c === 113) // TEST-NET-3
+    || (a === 192 && b === 88 && c === 99) // 6to4 relay anycast (deprecated)
+    || (a === 192 && b === 31 && c === 196) // AS112
+    || (a === 192 && b === 52 && c === 193) // AMT
+    || (a === 192 && b === 12 && c === 109) // AS112-v4
+    || (a === 192 && b === 175 && c === 48) // direct delegation AS112
     || a >= 224 // multicast + reserved
   const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host)
   if (v4) return v4Private(Number(v4[1]), Number(v4[2]), Number(v4[3]))
@@ -557,7 +562,7 @@ export function isPrivateBackendHostname(hostname: string): boolean {
     if (g0 === 0 && g1 === 0 && g2 === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff) return true // IPv4-mapped
     if (g0 === 0x0064 && g1 === 0xff9b) return true // NAT64 64:ff9b::/96 + local-use 64:ff9b:1::/48 (embedded IPv4)
     if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g[3] === 0) return true // 100::/64 discard-only
-    if (g0 === 0x2001 && g1 === 0x0000) return true // Teredo 2001::/32 (embedded IPv4)
+    if (g0 === 0x2001 && (g1 & 0xfe00) === 0) return true // 2001::/23 IETF special-purpose (Teredo/benchmark/AMT/AS112/ORCHID/Drone)
     if (g0 === 0x2001 && g1 === 0x0002) return true // benchmarking 2001:2::/48
     if (g0 === 0x2001 && (g1 & 0xfff0) === 0x0010) return true // ORCHID 2001:10::/28 + ORCHIDv2 2001:20::/28
     if (g0 === 0x2001 && g1 === 0x0db8) return true // documentation 2001:db8::/32
