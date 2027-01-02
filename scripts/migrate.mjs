@@ -5,7 +5,9 @@ import {
   AUTH_SCHEMA_MIGRATION,
   AUTH_SCHEMA_MIGRATIONS,
   EXPECTED_AUTH_SCHEMA_VERSION,
+  checksumLedgerStatement,
   evaluateAuthSchema,
+  migrationLedgerError,
   readAuthSchemaState,
   splitSqlStatements,
 } from "./migration-lib.mjs"
@@ -60,21 +62,24 @@ function reportState(state) {
   )
 }
 
-/** Refuse if any already-applied migration file was edited since. */
-function checksumDrift(state) {
-  for (const migration of migrations) {
-    const applied = state.appliedMigrations.get(migration.version)
-    if (applied && applied !== migration.checksum) return migration
-  }
-  return null
+/**
+ * R581-1146-3 apply gate: refuse before any DDL unless the ledger
+ * is contiguous, single-row per version, name-exact, checksum-
+ * consistent with the files, and contains no version this
+ * checkout does not know.
+ */
+function ledgerRefusal(state, forApply) {
+  return migrationLedgerError(state.ledgerRows ?? [], {
+    checksums: new Map(migrations.map((m) => [m.version, m.checksum])),
+    forApply,
+  })
 }
 
-function refuseDrift(migration) {
+function refuseLedger(error) {
   console.error(
-    `Migration ${migration.name} was already applied with a different ` +
-      `file checksum. Applied migration files must never be edited; ` +
-      `ship schema changes as a new versioned migration instead. ` +
-      `No changes were made.`,
+    `Migration ledger invalid: ${error}. No changes were made. ` +
+      `Resolve the ledger manually (docs/auth-schema-migration.md); ` +
+      `applied migration files must never be edited.`,
   )
   process.exit(1)
 }
@@ -141,8 +146,9 @@ async function applyMigration(migration) {
     // write cannot be redirected by a hostile search_path.
     sql.query("SET LOCAL search_path TO public"),
     ...statements.map((statement) => sql.query(statement)),
-    sql`UPDATE public.workbench_schema_migrations SET checksum = ${migration.checksum}
-        WHERE version = ${migration.version}`,
+    // R581-1146-3: exactly-one-row checksum write; raises (rolling
+    // back DDL too) if the ledger row is missing or duplicated.
+    sql.query(checksumLedgerStatement(migration)),
   ])
   console.log(`Migration ${migration.name} applied (version ${migration.version}).`)
 }
@@ -150,8 +156,8 @@ async function applyMigration(migration) {
 async function apply() {
   const before = await readAuthSchemaState(sql)
   reportState(before)
-  const drift = checksumDrift(before)
-  if (drift) refuseDrift(drift)
+  const ledgerError = ledgerRefusal(before, true)
+  if (ledgerError) refuseLedger(ledgerError)
   const pending = migrations.filter((m) => !before.appliedMigrations.has(m.version))
   if (pending.length === 0) {
     if (before.missingObjects.length === 0) {
@@ -185,8 +191,8 @@ async function apply() {
 async function check() {
   const state = await readAuthSchemaState(sql)
   reportState(state)
-  const drift = checksumDrift(state)
-  if (drift) refuseDrift(drift)
+  const ledgerError = ledgerRefusal(state, false)
+  if (ledgerError) refuseLedger(ledgerError)
   const verdict = evaluateAuthSchema(state)
   if (!verdict.ok) {
     console.error(verdict.error)
@@ -214,6 +220,8 @@ async function rollback() {
   }
   const before = await readAuthSchemaState(sql)
   reportState(before)
+  const ledgerError = ledgerRefusal(before, false)
+  if (ledgerError) refuseLedger(ledgerError)
   if (!before.appliedMigrations.has(latest.version)) {
     console.error(`Nothing to roll back: ${latest.name} is not recorded as applied.`)
     process.exit(1)

@@ -19,12 +19,95 @@ export const AUTH_SCHEMA_MIGRATION = authSchemaManifest.migration
 /** Ordered migrations the runner applies to reach the expected version. */
 export const AUTH_SCHEMA_MIGRATIONS = authSchemaManifest.migrations
 
+
+/**
+ * R581-1146-3 ledger guard (migration-apply gate): validate the
+ * recorded migration ledger rows before any DDL. Returns an error
+ * string, or null when the ledger is sound:
+ *  - every version is an integer, exactly one row per version
+ *    (row-count; duplicates never collapse silently);
+ *  - recorded versions form a contiguous prefix 1..k (a hole or a
+ *    lone later version is not a partial apply, it is corruption);
+ *  - a known version's recorded name matches the manifest exactly;
+ *  - with `checksums` (Map version -> file sha256), a recorded
+ *    checksum that differs refuses (missing legacy checksum is
+ *    tolerated; present-but-wrong never is);
+ *  - with `forApply`, a version this checkout does not know
+ *    (future ledger) refuses, so an older checkout never applies
+ *    over a newer schema. Structural reads tolerate it.
+ */
+export function migrationLedgerError(rows, options = {}) {
+  const known = new Map(AUTH_SCHEMA_MIGRATIONS.map((m) => [m.version, m.name]))
+  const seen = new Set()
+  const versions = []
+  for (const row of rows ?? []) {
+    const version = Number(row?.version)
+    if (!Number.isInteger(version) || version < 1)
+      return `migration ledger has a non-integer version row (${row?.version})`
+    if (seen.has(version))
+      return `migration ledger has duplicate rows for version ${version}`
+    seen.add(version); versions.push(version)
+    const expectedName = known.get(version)
+    if (expectedName !== undefined && row.name !== expectedName)
+      return `migration ledger version ${version} recorded as ` +
+        `${row.name}, expected name ${expectedName}`
+    if (expectedName === undefined && options.forApply)
+      return `migration ledger records unknown/newer version ${version} ` +
+        `this checkout does not know; refusing to apply over it`
+    const fileChecksum = options.checksums?.get(version)
+    if (fileChecksum && row.checksum && row.checksum !== fileChecksum)
+      return `migration ledger version ${version} checksum mismatch: ` +
+        `the applied file was edited; ship a new migration instead`
+  }
+  versions.sort((a, b) => a - b)
+  for (let i = 0; i < versions.length; i++)
+    if (versions[i] !== i + 1)
+      return `migration ledger is not contiguous: version ${i + 1} ` +
+        `missing (gap) while version ${versions[i]} is recorded`
+  return null
+}
+
+/**
+ * R581-1146-3: checksum ledger write as ONE statement that raises
+ * unless exactly one row matches version+name, so it rolls back
+ * the whole migration transaction instead of silently updating
+ * zero (or several) ledger rows. Version/name/checksum are
+ * validated before interpolation (integer, manifest-shaped name,
+ * 64-hex sha256), so no untrusted text reaches the SQL.
+ */
+export function checksumLedgerStatement(migration) {
+  const { version, name, checksum } = migration ?? {}
+  if (!Number.isInteger(version) || version < 1 ||
+      !/^[0-9]{4}_[a-z0-9_]+$/.test(name ?? "") ||
+      !/^[0-9a-f]{64}$/.test(checksum ?? ""))
+    throw new Error("invalid migration identity for checksum ledger write")
+  return `DO $ledger$ DECLARE n INT; BEGIN
+    UPDATE public.workbench_schema_migrations
+       SET checksum = '${checksum}'
+     WHERE version = ${version} AND name = '${name}';
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n <> 1 THEN
+      RAISE EXCEPTION 'checksum ledger write for version % affected % rows, expected exactly 1', ${version}, n;
+    END IF;
+  END $ledger$`
+}
+
 /**
  * Mirror of evaluateAuthSchema in lib/auth-schema.ts (same manifest,
  * same verdicts; unit tests pin both to the manifest). A newer applied
  * version is accepted; older/absent/missing-objects fails closed.
  */
-export function evaluateAuthSchema({ appliedVersion, missingObjects }) {
+export function evaluateAuthSchema({ appliedVersion, missingObjects, ledgerError }) {
+  if (ledgerError) {
+    return {
+      ok: false,
+      error:
+        `Workbench auth database migration ledger is invalid: ` +
+        `${ledgerError}. Refusing to continue; resolve the ledger ` +
+        `manually (docs/auth-schema-migration.md) — this script ` +
+        `never creates or alters tables.`,
+    }
+  }
   if (appliedVersion === null || appliedVersion < EXPECTED_AUTH_SCHEMA_VERSION) {
     return {
       ok: false,
@@ -82,10 +165,12 @@ export async function readAuthSchemaState(sql) {
   let appliedVersion = null
   let checksum = null
   const appliedMigrations = new Map()
+  let ledgerRows = []
   if (tables.has("workbench_schema_migrations")) {
     const rows = await sql`
-      SELECT version, checksum FROM public.workbench_schema_migrations
+      SELECT version, name, checksum FROM public.workbench_schema_migrations
       ORDER BY version ASC`
+    ledgerRows = rows
     for (const row of rows) {
       appliedMigrations.set(Number(row.version), row.checksum ?? null)
     }
@@ -99,6 +184,10 @@ export async function readAuthSchemaState(sql) {
     appliedVersion,
     checksum,
     appliedMigrations,
+    ledgerRows,
+    // R581-1146-3: structural ledger validity travels with the
+    // state so every consumer fails closed on a corrupt ledger.
+    ledgerError: migrationLedgerError(ledgerRows),
     tables,
     missingObjects: missingAuthObjects(tables, columns),
   }

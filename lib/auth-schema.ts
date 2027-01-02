@@ -26,6 +26,42 @@ export type AuthSchemaState = {
   appliedVersion: number | null
   /** Required "table" or "table.column" objects absent from the DB. */
   missingObjects: readonly string[]
+  /** R581-1146-3 structural ledger error, or null/undefined. */
+  ledgerError?: string | null
+}
+
+/**
+ * R581-1146-3 structural ledger guard, mirror of
+ * migrationLedgerError in scripts/migration-lib.mjs (checksum and
+ * apply-only rules stay in the runner): integer versions, exactly
+ * one row per version, contiguous prefix 1..k, manifest-exact
+ * names for known versions. A contiguous newer ledger is allowed
+ * here (code rollback); the runner refuses to apply over it.
+ */
+export function migrationLedgerError(
+  rows: ReadonlyArray<{ version: unknown; name: unknown }>,
+): string | null {
+  const known = new Map(manifest.migrations.map((m) => [m.version, m.name]))
+  const seen = new Set<number>()
+  const versions: number[] = []
+  for (const row of rows) {
+    const version = Number(row?.version)
+    if (!Number.isInteger(version) || version < 1)
+      return `migration ledger has a non-integer version row (${row?.version})`
+    if (seen.has(version))
+      return `migration ledger has duplicate rows for version ${version}`
+    seen.add(version); versions.push(version)
+    const expectedName = known.get(version)
+    if (expectedName !== undefined && row.name !== expectedName)
+      return `migration ledger version ${version} recorded as ` +
+        `${row.name}, expected name ${expectedName}`
+  }
+  versions.sort((a, b) => a - b)
+  for (let i = 0; i < versions.length; i++)
+    if (versions[i] !== i + 1)
+      return `migration ledger is not contiguous: version ${i + 1} ` +
+        `missing (gap) while version ${versions[i]} is recorded`
+  return null
 }
 
 export type AuthSchemaVerdict = { ok: true } | { ok: false; error: string }
@@ -38,6 +74,16 @@ export type AuthSchemaVerdict = { ok: true } | { ok: false; error: string }
  * trusted: required tables/columns must actually exist.
  */
 export function evaluateAuthSchema(state: AuthSchemaState): AuthSchemaVerdict {
+  if (state.ledgerError) {
+    return {
+      ok: false,
+      error:
+        `Workbench auth database migration ledger is invalid: ` +
+        `${state.ledgerError}. Failing closed; resolve the ledger ` +
+        `manually (docs/auth-schema-migration.md) — no schema ` +
+        `changes are made at runtime.`,
+    }
+  }
   if (state.appliedVersion === null || state.appliedVersion < EXPECTED_AUTH_SCHEMA_VERSION) {
     return {
       ok: false,
