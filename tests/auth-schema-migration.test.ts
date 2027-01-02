@@ -1,13 +1,14 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import {
   EXPECTED_AUTH_SCHEMA_VERSION,
   evaluateAuthSchema,
   missingAuthObjects,
 } from "../lib/auth-schema.ts"
 // @ts-expect-error plain-JS helpers shared with the operator scripts
-import { evaluateAuthSchema as evaluateForScripts, splitSqlStatements } from "../scripts/migration-lib.mjs"
+import { evaluateAuthSchema as evaluateForScripts, migrationLedgerError, readAuthSchemaState, splitSqlStatements } from "../scripts/migration-lib.mjs"
 
 const read = (rel: string) => readFileSync(new URL(`../${rel}`, import.meta.url), "utf8")
 const manifest = JSON.parse(read("db/auth-schema.json"))
@@ -269,6 +270,81 @@ test("WB105 repair reapply: 0005 reapply on v8 DB with step-up audit rows does n
       ["signup-approved", "step-up-failed", "step-up-rate-limited"])
     await assert.rejects(db.query(
       "INSERT INTO workbench_owner_audit (id, actor_id, target_id, action) VALUES ('A-BAD','a','b','bogus-action')"))
+  } finally {
+    await db.close()
+  }
+})
+
+// WB106 (GPT 8303744346): a disposable DB that applied the pre-WB105
+// 0005 text records its sha256 in the ledger. The runner must
+// checksum-refuse fail-closed against the WB105 file -- before any
+// DDL, without editing the ledger -- rather than silently treating
+// the changed migration as applied. No forward-repair migration is
+// shipped: production has not applied 0004-0008, disposable DBs are
+// recreated, and a non-disposable DB found with the old checksum
+// stops for a separately reviewed forward repair (see
+// docs/auth-schema-migration.md).
+const SUPERSEDED_0005_CHECKSUM =
+  "4ca70ae81a9d509f9c092b30c0e6879d780bf48b2d900a2e4a7385ecc2466dcb"
+test("WB106 disposable DB with superseded 0005 checksum: runner ledger check refuses, ledger untouched", async () => {
+  const { PGlite } = await import("@electric-sql/pglite")
+  const db = new PGlite()
+  try {
+    const files = [migration, migration0002, migration0003, migration0004,
+      migration0005, migration0006, migration0007, migration0008]
+    for (const m of files) await db.exec(m)
+    // Record checksums exactly as the runner does (sha256 of file
+    // text), except version 5 carries the superseded pre-WB105
+    // checksum, as a DB that applied the earlier 0005 would.
+    const fileChecksums = new Map(files.map((text, i) =>
+      [i + 1, createHash("sha256").update(text).digest("hex")]))
+    assert.notEqual(fileChecksums.get(5), SUPERSEDED_0005_CHECKSUM,
+      "WB105 changed 0005, so its checksum must differ from superseded")
+    for (const [version, checksum] of fileChecksums)
+      await db.query(
+        "UPDATE public.workbench_schema_migrations SET checksum = $1 WHERE version = $2",
+        [version === 5 ? SUPERSEDED_0005_CHECKSUM : checksum, version])
+    // Read state through the runner library, then apply the same
+    // checksum gate scripts/migrate.mjs applies before any DDL
+    // (ledgerRefusal with forApply, in both apply and --check).
+    const sql = async (strings: any, ...values: any[]) => {
+      let text = strings[0]
+      values.forEach((_: any, i: number) => { text += `$${i + 1}` + strings[i + 1] })
+      return (await db.query(text, values)).rows
+    }
+    const state = await readAuthSchemaState(sql)
+    assert.equal(state.appliedVersion, 8)
+    assert.deepEqual(state.missingObjects, [])
+    for (const forApply of [true, false])
+      assert.match(
+        migrationLedgerError(state.ledgerRows,
+          { checksums: fileChecksums, forApply }),
+        /version 5 checksum mismatch/,
+        `old 0005 checksum refuses (forApply=${forApply})`)
+    // A DB that stopped at the old 0005 (versions 1-5) likewise
+    // refuses instead of proceeding to apply 0006-0008 over it.
+    assert.match(
+      migrationLedgerError(state.ledgerRows.slice(0, 5),
+        { checksums: fileChecksums, forApply: true }),
+      /version 5 checksum mismatch/)
+    // Control: the same ledger with the current 0005 checksum (in
+    // memory only) passes, proving the refusal is the superseded
+    // checksum specifically, not ledger shape.
+    const currentRows = state.ledgerRows.map((r: any) =>
+      r.version === 5 ? { ...r, checksum: fileChecksums.get(5) } : r)
+    assert.equal(migrationLedgerError(currentRows,
+      { checksums: fileChecksums, forApply: true }), null)
+    // Refusal edited nothing: ledger still records the superseded
+    // checksum, all 8 rows, and the final (0006) audit vocabulary
+    // still governs existing/new rows.
+    const ledger = await db.query(
+      "SELECT version, checksum FROM public.workbench_schema_migrations ORDER BY version")
+    assert.equal(ledger.rows.length, 8)
+    assert.equal((ledger.rows[4] as any).checksum, SUPERSEDED_0005_CHECKSUM)
+    await db.query(
+      "INSERT INTO workbench_owner_audit (id, actor_id, target_id, action) VALUES ('A-SU','o1','o1','step-up-failed')")
+    await assert.rejects(db.query(
+      "INSERT INTO workbench_owner_audit (id, actor_id, target_id, action) VALUES ('A-BAD2','a','b','bogus-action')"))
   } finally {
     await db.close()
   }
