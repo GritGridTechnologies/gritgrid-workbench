@@ -39,7 +39,8 @@ import {
   notifyOwnerOfSignupFlow, ownerAuditNextCursor, sendResetMailOrKillFlow,
   isNotificationOutboxKind, normalizeRetryLimit,
   outboxRowIdForEventRecipient, providerIdempotencyKeyForOutboxRow,
-  RESET_KILL_FALLBACK_SQL,
+  RESET_KILL_FALLBACK_SQL, NOTIFICATION_OUTBOX_EXISTING_SQL,
+  NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, resolveExistingOutboxRowFlow,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
@@ -505,9 +506,29 @@ async function sendViaOutbox(
   const inserted = (await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL,
     [id, kind, to, subject, text, eventId])) as unknown[]
   if (inserted.length === 0) {
-    // Row already exists (initial/late send): the durable row's
-    // retry outcome governs; never send a duplicate copy here.
-    return { sent: false, reason: "outbox-row-exists" }
+    // WB107: row already exists (initial/late/recovery send) --
+    // its status governs, never a blanket sent:false and never a
+    // duplicate copy: sent completes, pending/failed stays with
+    // the retry worker, dead is resurrected once (fenced) and
+    // resent below under the same provider idempotency key, and
+    // unknown/mismatched identity is reported unsent.
+    const existing = await resolveExistingOutboxRowFlow({
+      expected: { kind, recipient: to, eventId },
+      readExisting: async () =>
+        (await sql.query(NOTIFICATION_OUTBOX_EXISTING_SQL, [id])) as unknown[],
+      resurrectDead: async () =>
+        ((await sql.query(NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL,
+          [id])) as unknown[]).length === 1,
+    })
+    if (existing.action === "sent")
+      return { sent: true, reason: existing.reason }
+    if (existing.action !== "resend") {
+      if (existing.action === "unknown")
+        console.error(JSON.stringify({ event: "workbench-notify-failed",
+          kind, reason: existing.reason }))
+      return { sent: false, reason: existing.reason }
+    }
+    // Resurrected dead row: fall through to the single resend.
   }
   const result = await sendEmail(kind, to, subject, text,
     { idempotencyKey: providerIdempotencyKeyForOutboxRow(id), signal })
