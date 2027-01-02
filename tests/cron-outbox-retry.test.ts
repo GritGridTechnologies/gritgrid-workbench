@@ -366,3 +366,20 @@ test("WB122 webhook exact provider hostname allowlist", async () => {
   const route = read("app/api/cron/outbox-retry/route.ts")
   assert.match(route, /WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS/)
 })
+
+test("WB123 webhook canonical endpoint: default port, no query/fragment", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  const fetchOk = async () => ({ ok: true, status: 204 })
+  const mk = (url: string) => createDeadLetterWebhookSink({
+    enabled: "true", url, allowedHosts: "hooks.example.com",
+    fetchImpl: fetchOk as any } as any)
+  for (const url of [
+    "https://hooks.example.com:8443/alerts",
+    "https://hooks.example.com:22/alerts",
+    "https://hooks.example.com/alerts?token=secret",
+    "https://hooks.example.com/alerts#frag",
+    "https://hooks.example.com./alerts",
+  ]) assert.equal(mk(url), undefined, url)
+  assert.ok(mk("https://hooks.example.com/alerts"))
+  assert.ok(mk("https://hooks.example.com:443/alerts"))
+})

@@ -120,7 +120,9 @@ WB119 adds an opt-in external HTTPS webhook alert channel
 no-private-literal-host, redirects refused, 5s timeout;
 WB122 requires an exact provider hostname allowlist
 (`WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS`, no
-wildcards; connection-time DNS enforcement still owed);
+wildcards; WB123 canonical endpoint: default port only, no
+query/fragment/trailing-dot host; connection-time DNS
+enforcement still owed);
 `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_*` env names in the
 runbook). No endpoint/token is configured and enabling it is
 an owner-approved provider change. Still owed before
