@@ -84,6 +84,8 @@ no wildcards, subdomains, ports or paths; unset = no webhook).
 WB123: the URL must also be canonical -- default https port
 only, no query string or fragment (never put a token in the
 URL; use the bearer header), no trailing-dot hostname;
+WB124: no bare trailing `?`/`#` either (the URL parser
+normalises those away, so the raw string is checked);
 optional `WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN` is sent as a
 bearer header. Redirects are refused and the call times out at
 5s; failure reports `alerted:false` and never masks the retry.

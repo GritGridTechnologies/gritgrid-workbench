@@ -222,7 +222,9 @@ export async function handleOutboxRetryCron(input: {
  * provider hostname only; connection-time resolved-address
  * enforcement remains owed before enabling. WB123: canonical
  * endpoint only -- default https port, no query/fragment,
- * no trailing-dot hostname.
+ * no trailing-dot hostname. WB124: no bare ?/# either -- the
+ * URL parser normalises a trailing bare delimiter to empty
+ * search/hash, so the raw string is checked too.
  * Non-2xx/network failure throws so the handler reports
  * alerted:false without masking the retry. Enabling this in any
  * environment is a provider change needing owner approval; no
@@ -238,6 +240,10 @@ export function createDeadLetterWebhookSink(input: {
   fetchImpl?: typeof fetch
 }): ((alert: DeadLetterAlert) => Promise<void>) | undefined {
   if (input.enabled !== "true" || !input.url) return undefined
+  // WB124: a bare trailing ? or # parses to empty search/hash,
+  // invisible to the WB123 check below; refuse any ?/# in the
+  // raw configured string so the endpoint is exactly canonical.
+  if (input.url.includes("?") || input.url.includes("#")) return undefined
   let parsed: URL
   try { parsed = new URL(input.url) } catch { return undefined }
   // WB123 canonical endpoint: default https port only (URL
