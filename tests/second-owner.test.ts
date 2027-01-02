@@ -100,6 +100,7 @@ async function promotionDb() {
   await db.exec(read("db/migrations/0004_owner_promotion_audit.sql"))
   await db.exec(read("db/migrations/0005_decision_audit_outbox.sql"))
   await db.exec(read("db/migrations/0006_outbox_stepup_audit.sql"))
+  await db.exec(read("db/migrations/0007_outbox_event_identity.sql"))
   const seed = async (id: string, role: string, status: string, mustChange = false) => {
     await db.query(
       "INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password) VALUES ($1,$2,$3,'x',$4,$5,$6)",
@@ -585,7 +586,7 @@ test("outbox: insert pending, mark sent/failed, secret kinds rejected by schema"
   const { db } = await promotionDb()
   try {
     await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
-      ["OB-1", "owner-change", "o@example.test", "s", "b"])
+      ["OB-1", "owner-change", "o@example.test", "s", "b", null])
     await db.query(NOTIFICATION_OUTBOX_MARK_SQL, ["OB-1", "failed", "provider-500"])
     let row = (await db.query(
       "SELECT status, attempts, last_reason, sent_at FROM workbench_notification_outbox WHERE id = 'OB-1'")).rows[0] as any
@@ -604,7 +605,7 @@ test("outbox: insert pending, mark sent/failed, secret kinds rejected by schema"
       "SELECT status, attempts, sent_at IS NOT NULL AS sent FROM workbench_notification_outbox WHERE id = 'OB-1'")).rows[0] as any
     assert.deepEqual([row.status, row.attempts, row.sent], ["sent", 2, true])
     await assert.rejects(db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
-      ["OB-2", "otp", "o@example.test", "s", "secret"]))
+      ["OB-2", "otp", "o@example.test", "s", "secret", null]))
   } finally { await db.close() }
 })
 
