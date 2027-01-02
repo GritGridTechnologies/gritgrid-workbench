@@ -165,3 +165,55 @@ test("migration 0008 rollback identity-checked", async () => {
     assert.equal((c.rows[0] as any).n, 1, "constraint retained on refusal")
   } finally { await db2.close() }
 })
+
+// GPT 8300019687 P3: rollback with a wrong-name version-8 ledger
+// row and an otherwise canonical constraint must refuse, leaving
+// both constraint and ledger untouched.
+test("migration 0008 rollback refuses wrong-name ledger, canonical constraint retained", async () => {
+  const db = await migratedDb(true)
+  try {
+    await db.query(
+      "UPDATE public.workbench_schema_migrations SET name='bogus' WHERE version=8")
+    await assert.rejects(
+      db.exec(read("db/migrations/0008_event_identity_check.rollback.sql")),
+      "rollback refuses wrong-name ledger")
+    const c = await db.query(
+      `SELECT count(*)::int AS n FROM pg_constraint
+       WHERE conname='workbench_notification_outbox_event_id_check'
+         AND conrelid='public.workbench_notification_outbox'::regclass`)
+    assert.equal((c.rows[0] as any).n, 1, "constraint retained on refusal")
+    const v = await db.query(
+      "SELECT name FROM public.workbench_schema_migrations WHERE version=8")
+    assert.equal(v.rows.length, 1, "ledger row retained on refusal")
+    assert.equal((v.rows[0] as any).name, "bogus")
+  } finally { await db.close() }
+})
+
+// Astra R585-2: schema-state reads through the runner library must
+// pin public, so a hostile search_path shadow cannot redirect the
+// ledger/state view away from the migrated public schema.
+test("R585-2 readAuthSchemaState pins public under shadow search_path", async () => {
+  // @ts-expect-error plain-JS helpers shared with the operator scripts
+  const { readAuthSchemaState } = await import("../scripts/migration-lib.mjs")
+  const db = await migratedDb(true)
+  try {
+    await db.exec(`CREATE SCHEMA shadow;
+      CREATE TABLE shadow.workbench_schema_migrations
+        (version INT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT);
+      INSERT INTO shadow.workbench_schema_migrations VALUES (99, 'shadow', 'x');
+      SET search_path = shadow, public;`)
+    // Neon-style tagged-template adapter over PGlite.
+    const sql = async (strings: any, ...values: any[]) => {
+      let text = strings[0]
+      values.forEach((_: any, i: number) => { text += `$${i + 1}` + strings[i + 1] })
+      const r = await db.query(text, values)
+      return r.rows
+    }
+    const state = await readAuthSchemaState(sql)
+    assert.equal(state.appliedVersion, 8,
+      "public ledger read, not shadow version 99")
+    assert.ok(state.tables.has("workbench_notification_outbox"),
+      "public tables visible under shadow search_path")
+    assert.deepEqual(state.missingObjects, [])
+  } finally { await db.close() }
+})

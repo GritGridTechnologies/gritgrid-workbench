@@ -64,16 +64,19 @@ export function missingAuthObjects(tables, columns) {
   return missing
 }
 
-/** Read-only snapshot of the recorded version + required objects. */
+/** Read-only snapshot of the recorded version + required objects.
+ * R585-2: pinned to the public schema end-to-end, so a hostile
+ * search_path shadow cannot redirect the ledger/state view away
+ * from the migrated public schema. */
 export async function readAuthSchemaState(sql) {
   const tableRows = await sql`
     SELECT table_name FROM information_schema.tables
-    WHERE table_schema = current_schema()
+    WHERE table_schema = 'public'
       AND table_name = ANY(${authSchemaManifest.requiredTables})`
   const tables = new Set(tableRows.map((r) => r.table_name))
   const columnRows = await sql`
     SELECT table_name, column_name FROM information_schema.columns
-    WHERE table_schema = current_schema()
+    WHERE table_schema = 'public'
       AND table_name = ANY(${Object.keys(authSchemaManifest.requiredColumns)})`
   const columns = new Set(columnRows.map((r) => `${r.table_name}.${r.column_name}`))
   let appliedVersion = null
@@ -81,7 +84,7 @@ export async function readAuthSchemaState(sql) {
   const appliedMigrations = new Map()
   if (tables.has("workbench_schema_migrations")) {
     const rows = await sql`
-      SELECT version, checksum FROM workbench_schema_migrations
+      SELECT version, checksum FROM public.workbench_schema_migrations
       ORDER BY version ASC`
     for (const row of rows) {
       appliedMigrations.set(Number(row.version), row.checksum ?? null)
