@@ -107,8 +107,12 @@ declared (60; provider plan limit to verify before scheduling),
 and the two-connection proof harness refuses PG environment
 fallback. Rate-limit/lockout for the route remains owed before
 scheduling.
-Still owed before release: dead-letter owner alerting, a runbook
-entry, and the schedule itself — scheduling is a provider change
+WB116 adds dead-letter alerting (disabled by default, counts-only
+structured log, `WORKBENCH_DEAD_LETTER_ALERT_ENABLED` exactly
+`true` to enable) and `docs/outbox-dead-letter-runbook.md`.
+External paging/email alerting is not wired. Still owed before
+release: route rate-limit/lockout and the schedule itself —
+scheduling and any external alert channel are provider changes
 needing owner approval; this inventory does not schedule
 anything and no secret value belongs in GitHub or chat.
 
