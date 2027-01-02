@@ -279,3 +279,57 @@ test("R571W-2 invalid timestamps never throw post-commit", () => {
   assert.equal(server.includes("new Date(row.not_before).toISOString()"), false)
   assert.equal(server.includes("new Date(last.created_at).toISOString()"), false)
 })
+
+test("GPT99 P2 signup non-array owner query persists obligation, never throws", async () => {
+  const { notifyOwnerOfSignupFlow } = await import("../lib/auth-flow.ts")
+  for (const bad of [{}, null, "owners", 42, undefined]) {
+    let persisted = 0, sent = 0
+    const result = await notifyOwnerOfSignupFlow({
+      queryOwners: async () => bad,
+      persistObligation: async () => { persisted += 1 },
+      sendToOwner: async () => { sent += 1; return { sent: true } },
+    })
+    assert.equal(result.incomplete, true)
+    assert.equal(result.sent, 0)
+    assert.equal(persisted, 1)
+    assert.equal(sent, 0)
+  }
+  for (const order of [owners, [...owners].reverse()]) {
+    let persisted = 0
+    const to: string[] = []
+    const result = await notifyOwnerOfSignupFlow({
+      queryOwners: async () => order.map((email) => ({ email })),
+      persistObligation: async () => { persisted += 1 },
+      sendToOwner: async (email: string) => { to.push(email); return { sent: true } },
+    })
+    assert.equal(result.sent, 2)
+    assert.equal(result.incomplete, undefined)
+    assert.equal(persisted, 0)
+    assert.deepEqual([...to].sort(), [...owners].sort())
+  }
+})
+
+test("GPT99 P2 withDeadline clears timer on early settle, still times out hung seam", async () => {
+  const { withDeadline } = await import("../lib/auth-flow.ts")
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout
+  const cleared: unknown[] = []
+  let nextId = 0
+  // @ts-expect-error test double for timer identity
+  globalThis.setTimeout = (fn: (...a: unknown[]) => void, ms?: number, ...a: unknown[]) => {
+    const id = { timer: ++nextId }
+    realSet(fn, ms, ...a)
+    return id
+  }
+  globalThis.clearTimeout = (id: unknown) => { cleared.push(id) }
+  try {
+    assert.equal(await withDeadline(Promise.resolve("ok"), 10_000), "ok")
+    assert.equal(cleared.length, 1)
+    await assert.rejects(withDeadline(Promise.reject(new Error("boom")), 10_000), /boom/)
+    assert.equal(cleared.length, 2)
+  } finally {
+    globalThis.setTimeout = realSet
+    globalThis.clearTimeout = realClear
+  }
+  await assert.rejects(
+    withDeadline(new Promise(() => {}), 5), /seam deadline exceeded/)
+})
