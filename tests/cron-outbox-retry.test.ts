@@ -383,3 +383,23 @@ test("WB123 webhook canonical endpoint: default port, no query/fragment", async 
   assert.ok(mk("https://hooks.example.com/alerts"))
   assert.ok(mk("https://hooks.example.com:443/alerts"))
 })
+
+test("WB124 webhook bare ?/# delimiters refused (parser normalises them away)", async () => {
+  const { createDeadLetterWebhookSink } = await import("../lib/cron-outbox-retry.ts")
+  const fetchOk = async () => ({ ok: true, status: 204 })
+  const mk = (url: string) => createDeadLetterWebhookSink({
+    enabled: "true", url, allowedHosts: "hooks.example.com",
+    fetchImpl: fetchOk as any } as any)
+  // new URL() reports search/hash as "" for these, so the WB123
+  // parsed.search/parsed.hash check cannot see them; the raw
+  // configured string must carry no ? or # anywhere.
+  for (const url of [
+    "https://hooks.example.com/alerts?",
+    "https://hooks.example.com/alerts#",
+    "https://hooks.example.com/alerts?#",
+    "https://hooks.example.com/alerts#?",
+    "https://hooks.example.com?",
+    "https://hooks.example.com#",
+  ]) assert.equal(mk(url), undefined, url)
+  assert.ok(mk("https://hooks.example.com/alerts"))
+})
