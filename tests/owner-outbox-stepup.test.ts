@@ -8,9 +8,13 @@ import {
   STEP_UP_FAULT_MAX_ATTEMPTS, RATE_LIMIT_STATE_SQL,
   RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL, STEP_UP_PASSWORD_HASH_SQL,
   RATE_LIMIT_RESERVE_ATTEMPT_SQL, RATE_LIMIT_ATTEMPT_STATE_SQL,
+  RATE_LIMIT_ATTEMPT_EVIDENCE_SQL, parseRateLimitReserveAttemptRow,
+  parseAttemptEvidenceRow, isCanonicalEventId,
   RATE_LIMIT_CLEANUP_SQL, canonicalWindowStart, stepUpFaultBudgetKey,
   OWNER_OBLIGATION_RECIPIENT, NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
   NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL, NOTIFICATION_OWNER_COVERED_SQL,
+  NOTIFICATION_OWNER_INFLIGHT_SQL, NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+  NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL,
   recoverOwnerObligationFlow,
   stepUpAttemptDisposition, verifyStepUpFlow, notifyOwnersAndTargetFlow,
   parseRateLimitReserveRow, parseRateLimitStateRow, verifyRateLimitRelease,
@@ -34,7 +38,7 @@ async function outboxDb() {
   const db = new PGlite()
   for (const m of ["0001_auth_schema", "0002_password_reset_purpose",
     "0003_signup_email_verification", "0004_owner_promotion_audit",
-    "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity"])
+    "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity", "0008_event_identity_check"])
     await db.exec(read(`db/migrations/${m}.sql`))
   const seedUser = (uid: string) => db.query(
     "INSERT INTO workbench_users (id,name,email,password_hash,role,status,must_change_password) VALUES ($1,$2,$3,'x','OWNER','Active',FALSE)",
@@ -257,8 +261,7 @@ async function stepUpHarness() {
       const r = await db.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
         [keyHash(actorId), STEP_UP_WINDOW_SECONDS,
          createHash("sha256").update(`ratelimit-attempt:${actorId}:${attemptId}`).digest("hex")])
-      const row = r.rows[0] as any
-      return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
+      return parseRateLimitReserveAttemptRow(r.rows[0] as any)
     },
     release: async (actorId: string, windowStart: string | null) => {
       if (!windowStart) return false
@@ -295,10 +298,11 @@ async function stepUpHarness() {
       return { count: row.count, windowStart: new Date(row.window_start).toISOString() }
     },
     attemptEvidence: async (actorId: string, attemptId: string) => {
-      const r = await db.query(RATE_LIMIT_ATTEMPT_STATE_SQL,
-        [createHash("sha256").update(`ratelimit-attempt:${actorId}:${attemptId}`).digest("hex")])
+      const r = await db.query(RATE_LIMIT_ATTEMPT_EVIDENCE_SQL,
+        [createHash("sha256").update(`ratelimit-attempt:${actorId}:${attemptId}`).digest("hex"),
+         keyHash(actorId), STEP_UP_WINDOW_SECONDS])
       const row = r.rows[0] as any
-      return row ? { count: row.count, windowStart: new Date(row.window_start).toISOString() } : null
+      return row ? parseAttemptEvidenceRow(row) : null
     },
     dummyHash: "dummy",
     logOperational: (event: string, actorId: string) => { operational.push([event, actorId]) },
@@ -879,6 +883,11 @@ test("R551F-1 incomplete obligation persisted and missing owner recovered, both 
           sentTo.push(to)
           await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
             [`OB-${actor}-${to}`, "owner-change", to, subject, body, eventId])
+          // Production sendViaOutbox marks the row sent (R571P-1:
+          // only sent rows count as coverage).
+          await db.query(
+            "UPDATE workbench_notification_outbox SET status='sent' WHERE id=$1",
+            [`OB-${actor}-${to}`])
           return { sent: true }
         },
         sleep: async () => {},
@@ -1099,25 +1108,25 @@ test("R551J-2/K-1/K-3 event-bound coverage: repeat notice and dead row do not co
     const subject = "governance repeat"; const body = "identical notice"
     // Event A reached owner1; identical event B must not inherit it.
     await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
-      ["OB-evA-owner1", "owner-change", "usr-owner1@example.test", subject, body, "EV-A"])
+      ["OB-evA-owner1", "owner-change", "usr-owner1@example.test", subject, body, "11111111-1111-4111-8111-111111111111"])
     await db.query("UPDATE workbench_notification_outbox SET status='sent' WHERE id='OB-evA-owner1'")
     // Event B row for owner2 dead-lettered: not covered (R551K-1).
     await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
-      ["OB-evB-owner2", "owner-change", "usr-owner2@example.test", subject, body, "EV-B"])
+      ["OB-evB-owner2", "owner-change", "usr-owner2@example.test", subject, body, "22222222-2222-4222-8222-222222222222"])
     await db.query("UPDATE workbench_notification_outbox SET status='dead' WHERE id='OB-evB-owner2'")
-    const coveredB = await db.query(NOTIFICATION_OWNER_COVERED_SQL, ["EV-B"])
+    const coveredB = await db.query(NOTIFICATION_OWNER_COVERED_SQL, ["22222222-2222-4222-8222-222222222222"])
     assert.deepEqual(coveredB.rows, [], "dead/repeat-event rows do not cover event B")
-    const coveredA = await db.query(NOTIFICATION_OWNER_COVERED_SQL, ["EV-A"])
+    const coveredA = await db.query(NOTIFICATION_OWNER_COVERED_SQL, ["11111111-1111-4111-8111-111111111111"])
     assert.deepEqual(coveredA.rows.map((r: any) => r.recipient),
       ["usr-owner1@example.test"], "event A coverage is event-bound")
     // Obligation carries the event id and is leased, not due
     // immediately, so a concurrent retry cannot race initial sends.
     await db.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
-      ["OBL-evB", subject, body, "EV-B"])
+      ["OBL-evB", subject, body, "22222222-2222-4222-8222-222222222222"])
     const obl = (await db.query(
       `SELECT event_id, next_attempt_at > NOW() AS leased
        FROM workbench_notification_outbox WHERE id='OBL-evB'`)).rows[0] as any
-    assert.deepEqual([obl.event_id, obl.leased], ["EV-B", true])
+    assert.deepEqual([obl.event_id, obl.leased], ["22222222-2222-4222-8222-222222222222", true])
     const server = read("lib/auth-server.ts")
     assert.match(server, /row\.event_id/, "recovery joins covered on obligation event id")
   } finally { await db.close() }
@@ -1152,5 +1161,293 @@ test("R551J-4/K-4 attempt evidence shape validated and actor-bound, both owners"
       "attempt marker upsert cannot overwrite/misattribute")
     assert.match(read("lib/auth-server.ts"), /ratelimit-attempt:\$\{actorId\}:\$\{attemptId\}/,
       "production marker key binds actor + attempt")
+  } finally { await h.db.close() }
+})
+
+test("R571P-1 only sent covers; pending/failed in-flight retains obligation, dead re-sends, both directions", async () => {
+  const { db } = await outboxDb()
+  try {
+    for (const [reached, missing] of [
+      ["usr-owner1@example.test", "usr-owner2@example.test"],
+      ["usr-owner2@example.test", "usr-owner1@example.test"],
+    ]) {
+      await db.query("DELETE FROM workbench_notification_outbox")
+      const eventId = "33333333-3333-4333-8333-333333333333"
+      await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+        ["OB-p1-reached", "owner-change", reached, "s", "b", eventId])
+      await db.query("UPDATE workbench_notification_outbox SET status='sent' WHERE id='OB-p1-reached'")
+      for (const status of ["pending", "failed", "dead", "sent"]) {
+        await db.query("DELETE FROM workbench_notification_outbox WHERE id='OB-p1-missing'")
+        await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+          ["OB-p1-missing", "owner-change", missing, "s", "b", eventId])
+        await db.query(
+          "UPDATE workbench_notification_outbox SET status=$1, attempts=$2 WHERE id='OB-p1-missing'",
+          [status, status === "dead" ? 5 : 1])
+        const covered = await db.query(NOTIFICATION_OWNER_COVERED_SQL, [eventId])
+        const inflight = await db.query(NOTIFICATION_OWNER_INFLIGHT_SQL, [eventId])
+        assert.deepEqual(covered.rows.map((r: any) => r.recipient).sort(),
+          status === "sent" ? [missing, reached].sort() : [reached],
+          `${status} must ${status === "sent" ? "" : "not "}count as covered`)
+        assert.deepEqual(inflight.rows.map((r: any) => r.recipient),
+          status === "pending" || status === "failed" ? [missing] : [],
+          `${status} in-flight accounting`)
+        const sentTo: string[] = []
+        const recovery = await recoverOwnerObligationFlow({
+          listOwnerEmails: async () => [reached, missing],
+          coveredRecipients: async () => covered.rows.map((r: any) => r.recipient),
+          inFlightRecipients: async () => inflight.rows.map((r: any) => r.recipient),
+          sendToRecipient: async (to) => { sentTo.push(to); return { sent: true } },
+        })
+        if (status === "pending" || status === "failed") {
+          assert.deepEqual(sentTo, [], `${status} row is retried, not duplicated`)
+          assert.equal(recovery.complete, false,
+            `${status} obligation retained until sent or dead`)
+        } else if (status === "dead") {
+          assert.deepEqual(sentTo, [missing], "dead row re-sent by recovery")
+          assert.equal(recovery.complete, true)
+        } else {
+          assert.deepEqual(sentTo, [], "sent coverage completes without duplicate")
+          assert.equal(recovery.complete, true)
+        }
+      }
+    }
+    const server = read("lib/auth-server.ts")
+    assert.match(server, /NOTIFICATION_OWNER_INFLIGHT_SQL/)
+    assert.match(server, /inFlightRecipients/)
+  } finally { await db.close() }
+})
+
+test("R571P-2 legacy NULL event obligation gets durable UUID on first claim, no indefinite resend, both directions", async () => {
+  const { db } = await outboxDb()
+  try {
+    for (const [reached, missing] of [
+      ["usr-owner1@example.test", "usr-owner2@example.test"],
+      ["usr-owner2@example.test", "usr-owner1@example.test"],
+    ]) {
+      await db.query("DELETE FROM workbench_notification_outbox")
+      // Legacy: reached owner row + obligation both NULL event_id.
+      await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+        ["OB-p2-legacy", "owner-change", reached, "s", "b", null])
+      await db.query("UPDATE workbench_notification_outbox SET status='sent' WHERE id='OB-p2-legacy'")
+      await db.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+        ["OBL-p2", "s", "b", null])
+      await db.query(
+        "UPDATE workbench_notification_outbox SET next_attempt_at=NOW()-interval '1 minute' WHERE id='OBL-p2'")
+      const claimed = await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-p2"])
+      assert.ok(claimed.rows.some((r: any) => r.id === "OBL-p2"), "obligation claimed")
+      const assignedId = "44444444-4444-4444-8444-444444444444"
+      // Wrong claim token cannot assign; holder assigns exactly once.
+      assert.equal((await db.query(NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+        ["OBL-p2", "claim-other", assignedId])).rows.length, 0)
+      const assigned = await db.query(NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+        ["OBL-p2", "claim-p2", assignedId])
+      assert.deepEqual(assigned.rows.map((r: any) => r.event_id), [assignedId])
+      // Re-assigning a now-canonical event is a no-op (stable identity).
+      assert.equal((await db.query(NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+        ["OBL-p2", "claim-p2", "55555555-5555-4555-8555-555555555555"])).rows.length, 0)
+      // First recovery: NULL legacy row covers nobody, both owners
+      // get a UUID-bound row (bounded at-least-once duplicate).
+      const firstSent: string[] = []
+      const first = await recoverOwnerObligationFlow({
+        listOwnerEmails: async () => [reached, missing],
+        coveredRecipients: async () =>
+          (await db.query(NOTIFICATION_OWNER_COVERED_SQL, [assignedId]))
+            .rows.map((r: any) => r.recipient),
+        inFlightRecipients: async () =>
+          (await db.query(NOTIFICATION_OWNER_INFLIGHT_SQL, [assignedId]))
+            .rows.map((r: any) => r.recipient),
+        sendToRecipient: async (to) => {
+          firstSent.push(to)
+          await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+            [`OB-p2-${to}`, "owner-change", to, "s", "b", assignedId])
+          await db.query(
+            "UPDATE workbench_notification_outbox SET status='sent' WHERE id=$1",
+            [`OB-p2-${to}`])
+          return { sent: true }
+        },
+      })
+      assert.deepEqual(firstSent.sort(), [missing, reached].sort())
+      assert.equal(first.complete, true)
+      // Second retry: UUID coverage complete, nobody re-sent.
+      const secondSent: string[] = []
+      const second = await recoverOwnerObligationFlow({
+        listOwnerEmails: async () => [reached, missing],
+        coveredRecipients: async () =>
+          (await db.query(NOTIFICATION_OWNER_COVERED_SQL, [assignedId]))
+            .rows.map((r: any) => r.recipient),
+        inFlightRecipients: async () => [],
+        sendToRecipient: async (to) => { secondSent.push(to); return { sent: true } },
+      })
+      assert.deepEqual(secondSent, [], "no indefinite legacy resend loop")
+      assert.equal(second.complete, true)
+    }
+    const server = read("lib/auth-server.ts")
+    assert.match(server, /NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL/)
+    assert.match(server, /isCanonicalEventId\(eventId\)/)
+  } finally { await db.close() }
+})
+
+test("R571P-3 event id generated internally, caller override ignored, DB check rejects malformed", async () => {
+  const { db } = await outboxDb()
+  try {
+    const deliveries: any[] = []
+    for (const supplied of ["", "not-a-uuid", "66666666-6666-4666-8666-666666666666"]) {
+      const sentEvents: string[] = []
+      const delivery = await notifyOwnersAndTargetFlow({
+        listOwnerEmails: async () => ["usr-owner1@example.test", "usr-owner2@example.test"],
+        sendToRecipient: async (_to: string, eventId: string) => { sentEvents.push(eventId); return { sent: true } },
+        // Caller override must be ignored (removed from the contract).
+        eventId: supplied,
+      } as any, null)
+      assert.ok(isCanonicalEventId(delivery.eventId), `generated UUID, not ${supplied}`)
+      assert.notEqual(delivery.eventId, supplied)
+      assert.ok(sentEvents.every((e) => e === delivery.eventId))
+      deliveries.push(delivery)
+    }
+    // Distinct identical notices never share an event identity.
+    assert.equal(new Set(deliveries.map((d) => d.eventId)).size, deliveries.length)
+    for (const bad of ["", "EV-A", "66666666-6666-1666-8666-666666666666",
+      "66666666666646668666666666666666", "gggggggg-gggg-4ggg-8ggg-gggggggggggg"])
+      assert.equal(isCanonicalEventId(bad), false, JSON.stringify(bad))
+    assert.equal(isCanonicalEventId(null), false)
+    // Database CHECK (migration 0008): empty/malformed rejected,
+    // canonical + NULL (legacy) accepted.
+    await assert.rejects(db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      ["OB-p3-bad", "owner-change", "o@example.test", "s", "b", ""]))
+    await assert.rejects(db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      ["OB-p3-bad2", "owner-change", "o@example.test", "s", "b", "EV-A"]))
+    await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      ["OB-p3-ok", "owner-change", "o@example.test", "s", "b",
+       "66666666-6666-4666-8666-666666666666"])
+    await db.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      ["OB-p3-null", "owner-change", "o@example.test", "s", "b", null])
+    assert.doesNotMatch(read("lib/auth-flow.ts"), /deps\.eventId/,
+      "no caller-overridable event identity remains")
+  } finally { await db.close() }
+})
+
+test("R571P-4 obligation fenced until initial flow completes; slow send cannot be claimed mid-notify", async () => {
+  const { db } = await outboxDb()
+  try {
+    for (const actor of ["usr-owner1@example.test", "usr-owner2@example.test"]) {
+      await db.query("DELETE FROM workbench_notification_outbox")
+      let releaseSend!: () => void
+      const sendGate = new Promise<void>((r) => { releaseSend = r })
+      let persistedEvent = ""
+      const flow = notifyOwnersAndTargetFlow({
+        listOwnerEmails: async () => { throw new Error("owner query down") },
+        sleep: async () => {},
+        fallbackEmails: [actor],
+        persistIncompleteObligation: async (eventId) => {
+          persistedEvent = eventId
+          const r = await db.query(NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
+            [`OBL-p4-${actor}`, "s", "b", eventId])
+          return r.rows.length === 1
+        },
+        completeIncompleteObligation: async (eventId) => {
+          const r = await db.query(NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL, [eventId])
+          return r.rows.length === 1
+        },
+        sendToRecipient: async () => { await sendGate; return { sent: true } },
+      }, null)
+      // Let the flow persist the obligation and enter the slow send.
+      await new Promise((r) => setTimeout(r, 50))
+      assert.ok(persistedEvent, `${actor} obligation persisted before sends`)
+      // Simulate the old 5-minute lease expiring mid-send: still
+      // not claimable (explicit-completion fence + longer fallback).
+      await db.query(
+        `UPDATE workbench_notification_outbox
+         SET created_at = NOW() - interval '6 minutes',
+             next_attempt_at = next_attempt_at - interval '6 minutes'
+         WHERE id=$1`, [`OBL-p4-${actor}`])
+      const midClaim = await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-p4"])
+      assert.ok(!midClaim.rows.some((r: any) => r.id === `OBL-p4-${actor}`),
+        `${actor} obligation not claimed during initial send`)
+      releaseSend()
+      const delivery = await flow
+      assert.equal(delivery.incomplete, true, actor)
+      // Completion released the fence: now due for recovery.
+      const afterClaim = await db.query(NOTIFICATION_OUTBOX_CLAIM_SQL, [10, "claim-p4b"])
+      assert.ok(afterClaim.rows.some((r: any) => r.id === `OBL-p4-${actor}`),
+        `${actor} obligation claimable after initial completion`)
+    }
+    const server = read("lib/auth-server.ts")
+    assert.match(server, /completeIncompleteObligation/)
+    assert.match(server, /NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL/)
+    // Initial email send is hard-bounded far below the fallback lease.
+    assert.match(read("lib/email-core.ts"), /EMAIL_SEND_TIMEOUT_MS = 10_000/)
+  } finally { await db.close() }
+})
+
+test("R571P-5 marker collision detectable, stale evidence rejected, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    const { createHash } = await import("node:crypto")
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      // Pre-existing (stale/reused) marker for a known attempt id.
+      const staleHash = createHash("sha256")
+        .update(`ratelimit-attempt:${id}:reused-attempt`).digest("hex")
+      await h.db.query(
+        `INSERT INTO workbench_rate_limits (key_hash, window_start, count)
+         VALUES ($1, NOW() - interval '2 hours', 20)`, [staleHash])
+      const r = await h.db.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
+        [h.keyHash(id), STEP_UP_WINDOW_SECONDS, staleHash])
+      const parsed = parseRateLimitReserveAttemptRow(r.rows[0] as any)
+      assert.equal(parsed.count, 1, `${id} exact reserved count returned`)
+      assert.equal(parsed.markerCollision, true,
+        `${id} collision detectable, stale marker not silently reused`)
+      const marker = await h.db.query(
+        "SELECT count FROM workbench_rate_limits WHERE key_hash=$1", [staleHash])
+      assert.equal((marker.rows[0] as any).count, 20, "stale marker untouched")
+      // Fresh marker: no collision.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      const freshHash = createHash("sha256")
+        .update(`ratelimit-attempt:${id}:fresh-attempt`).digest("hex")
+      const r2 = await h.db.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
+        [h.keyHash(id), STEP_UP_WINDOW_SECONDS, freshHash])
+      assert.equal(parseRateLimitReserveAttemptRow(r2.rows[0] as any).markerCollision,
+        false, id)
+      // Flow: collision at the cap notifies from the EXACT count,
+      // signals operationally, and never reads stale evidence.
+      await h.db.query("DELETE FROM workbench_rate_limits")
+      for (let i = 0; i < 19; i++) await h.attempt(id, "wrong-password")
+      h.notifications.length = 0; h.operational.length = 0
+      let evidenceReads = 0
+      const collisionDeps: any = { ...h.deps,
+        reserve: async (actorId: string, attemptId: string) => {
+          const res = await h.deps.reserve(actorId, attemptId)
+          return { ...res, markerCollision: true }
+        },
+        attemptEvidence: async () => { evidenceReads += 1; return null } }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r571p-5", collisionDeps)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} cap crossing notified from exact count despite collision`)
+      assert.ok(h.operational.some(
+        ([e]) => e === "workbench-stepup-attempt-marker-collision"), id)
+      assert.equal(evidenceReads, 0, "stale evidence never consulted on collision")
+      // Ambiguous reserve + stale evidence (old window, high or low):
+      // signalled, never a false/masked threshold alert.
+      for (const stale of [
+        { count: 20, windowStart: new Date(Date.now() - 2 * 3600_000).toISOString(),
+          currentCount: 1, currentWindowStart: new Date().toISOString() },
+        { count: 3, windowStart: new Date(Date.now() - 2 * 3600_000).toISOString(),
+          currentCount: 20, currentWindowStart: new Date().toISOString() },
+        { count: 20, windowStart: new Date().toISOString(),
+          currentCount: 20,
+          currentWindowStart: new Date(Date.now() - 3600_000).toISOString() },
+      ]) {
+        h.notifications.length = 0; h.operational.length = 0
+        const deps: any = { ...h.deps,
+          reserve: async () => { throw new Error("response lost") },
+          attemptEvidence: async () => stale }
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r571p-5b", deps)
+        assert.equal(h.notifications.length, 0,
+          `${id} stale evidence ${JSON.stringify(stale)} sends no alert`)
+        assert.ok(h.operational.some(
+          ([e]) => e === "workbench-stepup-reserve-reconcile-failed"),
+          `${id} stale evidence signalled`)
+      }
+    }
   } finally { await h.db.close() }
 })
