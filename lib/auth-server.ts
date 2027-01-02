@@ -38,9 +38,10 @@ import {
   validId, dedupeRecipients, classifyRecipients, safeIsoTimestamp,
   notifyOwnerOfSignupFlow, ownerAuditNextCursor, sendResetMailOrKillFlow,
   isNotificationOutboxKind, normalizeRetryLimit,
-  outboxRowIdForEventRecipient, providerIdempotencyKeyForOutboxRow,
+  outboxRowIdForEventRecipient,
   RESET_KILL_FALLBACK_SQL, NOTIFICATION_OUTBOX_EXISTING_SQL,
-  NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, resolveExistingOutboxRowFlow,
+  NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL, sendViaOutboxFlow,
+  retryOutboxRowFlow,
 } from "./auth-flow"
 import { baseUrl, emailConfigured, emailMessages, sendEmail, tryBaseUrl, type EmailKind } from "./email"
 import {
@@ -503,44 +504,30 @@ async function sendViaOutbox(
   // row id, so a late landing / recovery re-send cannot duplicate.
   const id = eventId ? outboxRowIdForEventRecipient(eventId, to) : randomUUID()
   if (signal?.aborted) return { sent: false, reason: "provider-aborted" }
-  const inserted = (await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL,
-    [id, kind, to, subject, text, eventId])) as unknown[]
-  if (inserted.length === 0) {
-    // WB107: row already exists (initial/late/recovery send) --
-    // its status governs, never a blanket sent:false and never a
-    // duplicate copy: sent completes, pending/failed stays with
-    // the retry worker, dead is resurrected once (fenced) and
-    // resent below under the same provider idempotency key, and
-    // unknown/mismatched identity is reported unsent.
-    const existing = await resolveExistingOutboxRowFlow({
-      expected: { kind, recipient: to, eventId },
-      readExisting: async () =>
-        (await sql.query(NOTIFICATION_OUTBOX_EXISTING_SQL, [id])) as unknown[],
-      resurrectDead: async () =>
-        ((await sql.query(NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL,
-          [id])) as unknown[]).length === 1,
-    })
-    if (existing.action === "sent")
-      return { sent: true, reason: existing.reason }
-    if (existing.action !== "resend") {
-      if (existing.action === "unknown")
-        console.error(JSON.stringify({ event: "workbench-notify-failed",
-          kind, reason: existing.reason }))
-      return { sent: false, reason: existing.reason }
-    }
-    // Resurrected dead row: fall through to the single resend.
-  }
-  const result = await sendEmail(kind, to, subject, text,
-    { idempotencyKey: providerIdempotencyKeyForOutboxRow(id), signal })
-  const marked = (await sql.query(NOTIFICATION_OUTBOX_MARK_SQL,
-    [id, result.sent ? "sent" : "failed", result.reason ?? null])) as unknown[]
-  if (marked.length === 0) {
-    // A retry worker finalized first; its fenced outcome stands.
-    console.error(JSON.stringify({ event: "workbench-notify-failed", kind, reason: "outbox-mark-fenced" }))
-  }
-  return result
+  // WB109: orchestration (insert / existing-row resolution /
+  // central provider-key derivation / fenced mark) lives in
+  // sendViaOutboxFlow so initial and retry paths are proven to
+  // emit the identical provider key end to end.
+  return sendViaOutboxFlow({
+    id, kind, recipient: to, boundEventId: eventId,
+    insert: async () => (await sql.query(NOTIFICATION_OUTBOX_INSERT_SQL,
+      [id, kind, to, subject, text, eventId])) as unknown[],
+    readExisting: async () =>
+      (await sql.query(NOTIFICATION_OUTBOX_EXISTING_SQL, [id])) as unknown[],
+    resurrectDead: async () =>
+      ((await sql.query(NOTIFICATION_OUTBOX_RESURRECT_DEAD_SQL,
+        [id])) as unknown[]).length === 1,
+    send: (idempotencyKey) =>
+      sendEmail(kind, to, subject, text, { idempotencyKey, signal }),
+    mark: async (status, reason) => (await sql.query(
+      NOTIFICATION_OUTBOX_MARK_SQL, [id, status, reason])) as unknown[],
+    onUnknown: (reason) => console.error(JSON.stringify({
+      event: "workbench-notify-failed", kind, reason })),
+    onMarkFenced: () => console.error(JSON.stringify({
+      event: "workbench-notify-failed", kind,
+      reason: "outbox-mark-fenced" })),
+  })
 }
-
 /**
  * Notify EVERY Active OWNER row of a pending signup (equal-owner
  * parity: recipients come from the DB, never a singular env
@@ -940,14 +927,20 @@ export async function retryNotificationOutbox(limit = 20) {
         if (done.length > 0) dead += 1
         return
       }
-      const result = await sendEmail(row.kind, row.recipient, row.subject, row.body,
-        { idempotencyKey: providerIdempotencyKeyForOutboxRow(row.id) })
-      const done = (await sql.query(NOTIFICATION_OUTBOX_FINALIZE_SQL,
-        [row.id, claimToken, result.sent ? "sent" : "failed",
-         result.reason ?? null])) as Array<{ status: string }>
+      const { result, finalized } = await retryOutboxRowFlow({
+        id: row.id,
+        send: (idempotencyKey) => sendEmail(row.kind as EmailKind, row.recipient,
+          row.subject, row.body, { idempotencyKey }),
+        finalize: async (status, reason) => (await sql.query(
+          NOTIFICATION_OUTBOX_FINALIZE_SQL,
+          [row.id, claimToken, status, reason])) as unknown[],
+        onFinalizeFenced: () => console.error(JSON.stringify({
+          event: "workbench-notify-failed", kind: row.kind,
+          reason: "outbox-finalize-fenced" })),
+      })
+      const done = finalized as Array<{ status: string }>
       if (done.length === 0) {
-        console.error(JSON.stringify({
-          event: "workbench-notify-failed", kind: row.kind, reason: "outbox-finalize-fenced" }))
+        // fenced outcome already logged by the flow callback
       } else if (result.sent) sent += 1
       else if (done[0].status === "dead") dead += 1
     } catch {
