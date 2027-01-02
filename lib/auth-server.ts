@@ -23,8 +23,11 @@ import {
   NOTIFICATION_OUTBOX_CLAIM_SQL, NOTIFICATION_OUTBOX_FINALIZE_SQL,
   OWNER_OBLIGATION_RECIPIENT, NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL,
   NOTIFICATION_OWNER_OBLIGATION_REQUEUE_SQL, NOTIFICATION_OWNER_COVERED_SQL,
+  NOTIFICATION_OWNER_INFLIGHT_SQL, NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+  NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL, isCanonicalEventId,
   recoverOwnerObligationFlow, RATE_LIMIT_RESERVE_ATTEMPT_SQL,
-  RATE_LIMIT_ATTEMPT_STATE_SQL, RATE_LIMIT_CLEANUP_SQL,
+  RATE_LIMIT_ATTEMPT_EVIDENCE_SQL, RATE_LIMIT_CLEANUP_SQL,
+  parseRateLimitReserveAttemptRow, parseAttemptEvidenceRow,
   stepUpFaultBudgetKey,
   STEP_UP_WINDOW_SECONDS,
   STEP_UP_AUDIT_SQL, RATE_LIMIT_RESERVE_SQL, RATE_LIMIT_RELEASE_SQL,
@@ -180,16 +183,19 @@ async function dbRateLimitReserveAttempt(
   const sql = database()
   const rows = (await sql.query(RATE_LIMIT_RESERVE_ATTEMPT_SQL,
     [hashToken(`ratelimit:${key}`), windowSeconds,
-     hashToken(`ratelimit-attempt:${actorId}:${attemptId}`)])) as Array<{ count: number; window_start: string }>
-  return parseRateLimitReserveRow(rows[0])
+     hashToken(`ratelimit-attempt:${actorId}:${attemptId}`)])) as Array<{ count: number; window_start: string; marker_written: boolean }>
+  // Exact count + marker-collision outcome (R571P-5).
+  return parseRateLimitReserveAttemptRow(rows[0])
 }
 
 async function dbRateLimitAttemptEvidence(actorId: string, attemptId: string) {
   const sql = database()
-  const rows = (await sql.query(RATE_LIMIT_ATTEMPT_STATE_SQL,
-    [hashToken(`ratelimit-attempt:${actorId}:${attemptId}`)])) as Array<{ count: number; window_start: string }>
+  const rows = (await sql.query(RATE_LIMIT_ATTEMPT_EVIDENCE_SQL,
+    [hashToken(`ratelimit-attempt:${actorId}:${attemptId}`),
+     hashToken(`ratelimit:stepup:${actorId}`),
+     STEP_UP_WINDOW_SECONDS])) as Array<{ count: number; window_start: string; current_count: number | null; current_window_start: string | null }>
   if (rows.length === 0) return null
-  return parseRateLimitStateRow(rows[0])
+  return parseAttemptEvidenceRow(rows[0])
 }
 
 /** Bounded expired rate-limit cleanup (R551F-3), best-effort: a
@@ -754,6 +760,13 @@ async function notifyOwnersAndTarget(
         [randomUUID(), subject, body, eventId])) as unknown[]
       return rows.length === 1
     },
+    // Release the initial-flow fence once sends settle (R571P-4).
+    completeIncompleteObligation: async (eventId) => {
+      const sql = database()
+      const rows = (await sql.query(NOTIFICATION_OWNER_OBLIGATION_RELEASE_SQL,
+        [eventId])) as unknown[]
+      return rows.length === 1
+    },
     sendToRecipient: (to, eventId) =>
       sendViaOutbox("owner-change", to, subject, body, eventId),
     onFailure: () => console.error(JSON.stringify(
@@ -791,6 +804,22 @@ export async function retryNotificationOutbox(limit = 20) {
         // current owner set and enqueue/send to every owner the
         // fallback missed; requeue (no dead-letter) while the
         // owner set still cannot be derived.
+        // Legacy NULL/malformed event identity (R571P-2): assign
+        // a durable UUID under the claim fence on first claim so
+        // coverage and recovery rows bind to one stable event.
+        let eventId = row.event_id
+        if (!isCanonicalEventId(eventId)) {
+          const assigned = (await sql.query(
+            NOTIFICATION_OWNER_OBLIGATION_ASSIGN_EVENT_SQL,
+            [row.id, claimToken, randomUUID()])) as Array<{ event_id: string }>
+          if (assigned.length !== 1 || !isCanonicalEventId(assigned[0].event_id)) {
+            console.error(JSON.stringify({
+              event: "workbench-notify-failed", kind: "owner-obligation",
+              reason: "event-assign-fenced" }))
+            return
+          }
+          eventId = assigned[0].event_id
+        }
         const recovery = await recoverOwnerObligationFlow({
           listOwnerEmails: async () => {
             const owners = (await sql`SELECT email FROM workbench_users WHERE role = 'OWNER' AND status = 'Active' ORDER BY created_at ASC`) as Array<{ email: unknown }>
@@ -798,11 +827,16 @@ export async function retryNotificationOutbox(limit = 20) {
           },
           coveredRecipients: async () => {
             const covered = (await sql.query(NOTIFICATION_OWNER_COVERED_SQL,
-              [row.event_id])) as Array<{ recipient: unknown }>
+              [eventId])) as Array<{ recipient: unknown }>
             return covered.map((c) => c.recipient)
           },
+          inFlightRecipients: async () => {
+            const inFlight = (await sql.query(NOTIFICATION_OWNER_INFLIGHT_SQL,
+              [eventId])) as Array<{ recipient: unknown }>
+            return inFlight.map((c) => c.recipient)
+          },
           sendToRecipient: (to) =>
-            sendViaOutbox("owner-change", to, row.subject, row.body, row.event_id),
+            sendViaOutbox("owner-change", to, row.subject, row.body, eventId),
           onFailure: () => console.error(JSON.stringify(
             { event: "workbench-notify-failed", kind: "owner-obligation" })),
         })

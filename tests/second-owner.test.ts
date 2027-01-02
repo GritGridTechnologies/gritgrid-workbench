@@ -101,6 +101,7 @@ async function promotionDb() {
   await db.exec(read("db/migrations/0005_decision_audit_outbox.sql"))
   await db.exec(read("db/migrations/0006_outbox_stepup_audit.sql"))
   await db.exec(read("db/migrations/0007_outbox_event_identity.sql"))
+  await db.exec(read("db/migrations/0008_event_identity_check.sql"))
   const seed = async (id: string, role: string, status: string, mustChange = false) => {
     await db.query(
       "INSERT INTO workbench_users (id, name, email, password_hash, role, status, must_change_password) VALUES ($1,$2,$3,'x',$4,$5,$6)",

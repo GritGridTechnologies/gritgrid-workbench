@@ -1,6 +1,6 @@
 {
-  "version": 7,
-  "migration": "0007_outbox_event_identity",
+  "version": 8,
+  "migration": "0008_event_identity_check",
   "migrations": [
     {
       "version": 1,
@@ -29,6 +29,10 @@
     {
       "version": 7,
       "name": "0007_outbox_event_identity"
+    },
+    {
+      "version": 8,
+      "name": "0008_event_identity_check"
     }
   ],
   "requiredTables": [

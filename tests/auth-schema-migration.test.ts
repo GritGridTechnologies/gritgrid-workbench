@@ -18,11 +18,12 @@ const migration0004 = read("db/migrations/0004_owner_promotion_audit.sql")
 const migration0005 = read("db/migrations/0005_decision_audit_outbox.sql")
 const migration0006 = read("db/migrations/0006_outbox_stepup_audit.sql")
 const migration0007 = read("db/migrations/0007_outbox_event_identity.sql")
+const migration0008 = read("db/migrations/0008_event_identity_check.sql")
 
 test("manifest is the single version source for app and scripts", () => {
   assert.equal(EXPECTED_AUTH_SCHEMA_VERSION, manifest.version)
-  assert.equal(manifest.version, 7)
-  assert.equal(manifest.migration, "0007_outbox_event_identity")
+  assert.equal(manifest.version, 8)
+  assert.equal(manifest.migration, "0008_event_identity_check")
   assert.deepEqual(manifest.migrations, [
     { version: 1, name: "0001_auth_schema" },
     { version: 2, name: "0002_password_reset_purpose" },
@@ -31,6 +32,7 @@ test("manifest is the single version source for app and scripts", () => {
     { version: 5, name: "0005_decision_audit_outbox" },
     { version: 6, name: "0006_outbox_stepup_audit" },
     { version: 7, name: "0007_outbox_event_identity" },
+    { version: 8, name: "0008_event_identity_check" },
   ])
   // Each migration records exactly its manifest version.
   assert.match(migration, /VALUES \(1, '0001_auth_schema'\)/)
@@ -41,11 +43,14 @@ test("manifest is the single version source for app and scripts", () => {
   assert.match(migration0006, /VALUES \(6, '0006_outbox_stepup_audit'\)/)
   assert.match(migration0007, /VALUES \(7, '0007_outbox_event_identity'\)/)
   assert.match(migration0007, /ADD COLUMN IF NOT EXISTS event_id TEXT/)
+  assert.match(migration0008, /VALUES \(8, '0008_event_identity_check'\)/)
+  assert.match(migration0008, /workbench_notification_outbox_event_id_check/)
+  assert.match(migration0008, /SET event_id = NULL/)
   assert.ok(manifest.requiredColumns.workbench_notification_outbox.includes("event_id"))
 })
 
 test("canonical migration defines every required table and column", () => {
-  const allMigrations = migration + migration0002 + migration0003 + migration0004 + migration0005 + migration0006 + migration0007
+  const allMigrations = migration + migration0002 + migration0003 + migration0004 + migration0005 + migration0006 + migration0007 + migration0008
   for (const table of manifest.requiredTables) {
     assert.match(allMigrations, new RegExp(`CREATE TABLE IF NOT EXISTS ${table} \\(`), table)
   }
