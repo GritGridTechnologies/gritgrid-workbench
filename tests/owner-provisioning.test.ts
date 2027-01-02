@@ -54,7 +54,7 @@ test("bootstrap insert: initial pair only, authority then expires (PGlite, exact
   try {
     for (const m of ["0001_auth_schema", "0002_password_reset_purpose",
       "0003_signup_email_verification", "0004_owner_promotion_audit",
-      "0005_decision_audit_outbox", "0006_outbox_stepup_audit"])
+      "0005_decision_audit_outbox", "0006_outbox_stepup_audit", "0007_outbox_event_identity"])
       await db.exec(read(`db/migrations/${m}.sql`))
     assert.equal(OWNER_CAP, 2)
     const boot = (owners: [string, string][]) => db.transaction(async (tx: any) => {
