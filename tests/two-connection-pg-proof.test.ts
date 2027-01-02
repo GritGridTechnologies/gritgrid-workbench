@@ -100,6 +100,10 @@ test("WB113 guard rejects pg query/fragment target overrides (GPT #112 P1)", () 
     port: 55432,
     database: "wb_disposable_proof",
     user: "postgres",
+    password: "",
+    ssl: false,
+    application_name: "wb-two-connection-proof",
+    options: "",
   })
   const harness = read("scripts/two-connection-pg-proof.mjs")
   assert.doesNotMatch(harness, /connectionString/,
@@ -132,4 +136,26 @@ test("WB112 harness runs production SQL over two connections", () => {
   )
   assert.ok(pkg.devDependencies.pg, "pg must be a devDependency only")
   assert.equal(pkg.dependencies.pg, undefined)
+})
+
+test("WB115 guard refuses PG environment fallback", () => {
+  for (const key of [
+    "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGUSER",
+    "PGPASSWORD", "PGPASSFILE", "PGSERVICE", "PGSSLMODE",
+    "PGOPTIONS", "PGCONNECT_TIMEOUT", "PGAPPNAME",
+  ]) {
+    assert.match(
+      disposableTargetError({ ...good, [key]: "evil.example.com" }),
+      /environment fallback is refused/,
+      key,
+    )
+  }
+  // No user in URL: never fall back to OS user / PGUSER.
+  assert.match(
+    disposableTargetError({
+      ...good,
+      WB_DISPOSABLE_PG_URL: "postgres://127.0.0.1:55432/wb_disposable_proof",
+    }),
+    /must name a user/,
+  )
 })
