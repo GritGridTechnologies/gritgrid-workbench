@@ -168,7 +168,7 @@ export const STEP_UP_FAULT_MAX_ATTEMPTS = 5
 /** Owner-notification delivery outcome. `sent < recipients` (or zero
  * recipients) is a delivery failure that must be signalled, never
  * silently discarded (R546-1). */
-export type NotifyDelivery = { recipients: number; sent: number; incomplete?: boolean }
+export type NotifyDelivery = { recipients: number; sent: number; incomplete?: boolean; eventId?: string }
 export function notifyDeliveryIncomplete(delivery: NotifyDelivery): boolean {
   return delivery.incomplete === true ||
     !Number.isInteger(delivery.recipients) || !Number.isInteger(delivery.sent) ||
@@ -189,7 +189,11 @@ export function notifyDeliveryIncomplete(delivery: NotifyDelivery): boolean {
 export async function notifyOwnersAndTargetFlow(
   deps: {
     listOwnerEmails: () => Promise<readonly unknown[]>
-    sendToRecipient: (to: string) => Promise<{ sent: boolean }>
+    sendToRecipient: (to: string, eventId: string) => Promise<{ sent: boolean }>
+    /** Shared event identity (R551J-2) bound to the obligation and
+     * every recipient row, so coverage joins on the event, never
+     * subject/body/time. Generated when not supplied. */
+    eventId?: string
     onFailure?: () => void
     /** Known addresses (acting owner) used only if the owner query
      * fails after bounded retries, so durable outbox rows still
@@ -199,14 +203,22 @@ export async function notifyOwnersAndTargetFlow(
      * the retry worker re-derives the current owner set from it and
      * enqueues any owner the fallback missed. Returns false/throws
      * when the obligation itself could not be persisted. */
-    persistIncompleteObligation?: () => Promise<boolean>
+    persistIncompleteObligation?: (eventId: string) => Promise<boolean>
     /** Injectable bounded backoff between owner-query retries. */
     sleep?: (ms: number) => Promise<void>
   },
   targetEmail: string | null,
 ): Promise<NotifyDelivery> {
+  const eventId = deps.eventId ?? crypto.randomUUID()
   let recipients: string[] | null = null
   let incomplete = false
+  // Malformed non-null target (R551J-3): dropped but flagged
+  // incomplete, never silently read as complete. A target that
+  // duplicates an owner is dedupe, not malformed.
+  const target = targetEmail === null || targetEmail === undefined
+    ? { recipients: [] as string[], malformed: 0, duplicates: 0 }
+    : classifyRecipients([targetEmail])
+  if (target.malformed > 0) { incomplete = true; deps.onFailure?.() }
   let queryFailed = false
   const sleep = deps.sleep ??
     ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
@@ -218,11 +230,14 @@ export async function notifyOwnersAndTargetFlow(
       // owner row is dropped individually; it can never throw the
       // whole query and suppress the healthy owner. Dropped rows
       // flag incomplete delivery (that owner may be missed).
-      const valid = dedupeRecipients(owners)
-      if (valid.length < owners.length) incomplete = true
-      if (valid.length === 0) throw new Error("no valid owner recipients")
+      const classified = classifyRecipients(owners)
+      // Only malformed rows flag incomplete (R551J-3); duplicate /
+      // case-variant rows are ordinary dedupe.
+      if (classified.malformed > 0) incomplete = true
+      if (classified.recipients.length === 0)
+        throw new Error("no valid owner recipients")
       recipients = dedupeRecipients(
-        [...valid, ...(targetEmail ? [targetEmail] : [])])
+        [...classified.recipients, ...target.recipients])
     } catch { queryFailed = true }
   }
   // One aggregate failure signal for the owner query, not one per
@@ -234,19 +249,19 @@ export async function notifyOwnersAndTargetFlow(
     // may be missed, which callers must signal, never hide.
     incomplete = true
     recipients = dedupeRecipients(
-      [...(deps.fallbackEmails ?? []), ...(targetEmail ? [targetEmail] : [])])
+      [...(deps.fallbackEmails ?? []), ...target.recipients])
   }
   if (incomplete && deps.persistIncompleteObligation) {
     // Durable obligation so the missing owner is recovered by the
     // retry worker after the owner query heals (R551F-1), instead
     // of the incomplete marker dying with this caller.
     try {
-      if (!(await deps.persistIncompleteObligation())) deps.onFailure?.()
+      if (!(await deps.persistIncompleteObligation(eventId))) deps.onFailure?.()
     } catch { deps.onFailure?.() }
   }
   const results = await Promise.all(recipients.map(async (to) => {
     try {
-      const result = await deps.sendToRecipient(to)
+      const result = await deps.sendToRecipient(to, eventId)
       return result.sent === true
     } catch {
       deps.onFailure?.()
@@ -254,7 +269,7 @@ export async function notifyOwnersAndTargetFlow(
     }
   }))
   return { recipients: recipients.length,
-    sent: results.filter(Boolean).length,
+    sent: results.filter(Boolean).length, eventId,
     ...(incomplete ? { incomplete: true } : {}) }
 }
 
@@ -264,11 +279,14 @@ export async function notifyOwnersAndTargetFlow(
  * and enqueues/sends the same subject/body to every owner who does
  * not already have a durable row for it. */
 export const OWNER_OBLIGATION_RECIPIENT = "__owners-incomplete__"
-/** Params: id,subject,body. Due immediately for the retry worker. */
+/** Params: id,subject,body,eventId. Leased five minutes like a
+ * recipient row (R551K-3) so a concurrent retry worker cannot
+ * race the initial sends or finalise mid-notify. */
 export const NOTIFICATION_OWNER_OBLIGATION_INSERT_SQL = `
 INSERT INTO workbench_notification_outbox
-  (id, kind, recipient, subject, body, next_attempt_at)
-VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, NOW())
+  (id, kind, recipient, subject, body, event_id, next_attempt_at)
+VALUES ($1, 'owner-change', '${OWNER_OBLIGATION_RECIPIENT}', $2, $3, $4,
+        NOW() + interval '5 minutes')
 RETURNING id`
 /** Requeue an obligation whose owner set still cannot be derived:
  * fenced by claim token, attempts reset so it cannot dead-letter
@@ -281,24 +299,29 @@ SET status = 'failed', attempts = 0, last_reason = $3,
     claim_token = NULL, claimed_at = NULL, updated_at = NOW()
 WHERE id = $1 AND claim_token = $2 AND recipient = '${OWNER_OBLIGATION_RECIPIENT}'
 RETURNING id, status`
-/** Owners already holding a durable row for this exact notice
- * (params: subject,body,since): recovery must not duplicate mail
- * to owners the fallback already reached. */
+/** Owners already holding a durable row for this exact EVENT
+ * (param: eventId; R551J-2): a repeat identical notice is a
+ * different event and covers nobody. Dead-lettered rows do not
+ * cover (R551K-1) -- that owner must be re-sent. Legacy rows with
+ * NULL event_id cover nobody, so recovery re-sends (at-least-once)
+ * rather than missing an owner. */
 export const NOTIFICATION_OWNER_COVERED_SQL = `
 SELECT DISTINCT LOWER(recipient) AS recipient
 FROM workbench_notification_outbox
-WHERE kind = 'owner-change' AND subject = $1 AND body = $2
+WHERE kind = 'owner-change' AND event_id = $1
   AND recipient <> '${OWNER_OBLIGATION_RECIPIENT}'
-  AND created_at >= $3`
+  AND status <> 'dead'`
 
 /**
  * Recover one incomplete-owner obligation (R551F-1 seam): re-derive
  * the current owner set (per-element sanitised), send the notice to
  * every owner not already covered by a durable row, and report
  * whether the obligation is complete. Query failure / zero valid
- * owners = not complete (caller requeues with backoff); a send
- * failure still leaves that owner's durable outbox row for the
- * normal retry path, so the obligation itself completes.
+ * owners / any malformed owner row (R551J-1) / any send that
+ * throws or reports unsent (R551K-2) = not complete (caller
+ * requeues with backoff); on requeue, owners whose durable row
+ * now exists read as covered and are not duplicated, while an
+ * owner whose row never landed is re-sent.
  */
 export async function recoverOwnerObligationFlow(
   deps: {
@@ -309,23 +332,30 @@ export async function recoverOwnerObligationFlow(
   },
 ): Promise<{ complete: boolean; recovered: number }> {
   let owners: string[]
+  let malformedOwners = 0
   try {
-    owners = dedupeRecipients(await deps.listOwnerEmails())
+    const classified = classifyRecipients(await deps.listOwnerEmails())
+    owners = classified.recipients
+    malformedOwners = classified.malformed
   } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
   if (owners.length === 0) {
     deps.onFailure?.(); return { complete: false, recovered: 0 }
   }
+  if (malformedOwners > 0) deps.onFailure?.()
   let covered: Set<string>
   try {
     covered = new Set(dedupeRecipients(await deps.coveredRecipients())
       .map((e) => e.toLowerCase()))
   } catch { deps.onFailure?.(); return { complete: false, recovered: 0 } }
   const missing = owners.filter((e) => !covered.has(e.toLowerCase()))
-  await Promise.all(missing.map(async (to) => {
-    try { await deps.sendToRecipient(to) }
-    catch { deps.onFailure?.() }
+  const results = await Promise.all(missing.map(async (to) => {
+    try { return (await deps.sendToRecipient(to)).sent === true }
+    catch { deps.onFailure?.(); return false }
   }))
-  return { complete: true, recovered: missing.length }
+  const sent = results.filter(Boolean).length
+  if (sent < missing.length) deps.onFailure?.()
+  return { complete: malformedOwners === 0 && sent === missing.length,
+    recovered: sent }
 }
 
 /** Validate a rate-limit reserve RETURNING row (R546-3): an empty or
@@ -492,7 +522,9 @@ RETURNING key_hash`
  * same atomic statement as the reservation and records the exact
  * reserved count, so a reserve whose response is lost can be
  * reconciled unambiguously: marker count = this attempt committed
- * at that count; no marker = it never committed. Params:
+ * at that count; no marker = it never committed. The marker key
+ * binds actor + attempt and is never overwritten (R551K-4), so a
+ * later attempt cannot misattribute an earlier crossing. Params:
  * keyHash,windowSeconds,attemptKeyHash. */
 export const RATE_LIMIT_RESERVE_ATTEMPT_SQL = `
 WITH reserved AS (
@@ -507,8 +539,7 @@ WITH reserved AS (
 ), marker AS (
   INSERT INTO workbench_rate_limits (key_hash, window_start, count)
   SELECT $3, window_start, count FROM reserved
-  ON CONFLICT (key_hash) DO UPDATE SET
-    count = EXCLUDED.count, window_start = EXCLUDED.window_start
+  ON CONFLICT (key_hash) DO NOTHING
   RETURNING count
 )
 SELECT count, window_start FROM reserved`
@@ -635,6 +666,14 @@ export async function verifyStepUpFlow(
     await audit("step-up-failed", `${context} fault:reserve-ambiguous`.trim())
     try {
       const evidence = await deps.attemptEvidence(actor.id, attemptId)
+      // Shape-validate evidence (R551J-4): a string/NaN/fractional
+      // count or missing/unparseable window is a reconcile failure
+      // to signal, never silently read as not-at-cap.
+      if (evidence !== null &&
+          (!Number.isInteger(evidence.count) || evidence.count < 1 ||
+           !evidence.windowStart ||
+           !Number.isFinite(Date.parse(evidence.windowStart))))
+        throw new Error("attempt evidence shape invalid")
       if (evidence && evidence.count === STEP_UP_MAX_ATTEMPTS)
         await notifyThreshold()
     } catch { logOperational("workbench-stepup-reserve-reconcile-failed") }
@@ -1317,7 +1356,7 @@ WHERE EXISTS (SELECT 1 FROM workbench_users u
 ORDER BY a.created_at DESC, a.id DESC
 LIMIT $2`
 
-/** Durable notification outbox (migrations 0005+0006). Non-secret
+/** Durable notification outbox (migrations 0005+0006+0007). Non-secret
  * mail only (owner-change, approval-request, acceptance,
  * rejection): OTP/reset/secret mail is never queued at rest. The
  * row is written before the send attempt (with a five-minute
@@ -1327,7 +1366,8 @@ LIMIT $2`
  * Retry claims are fenced by claim_token and do NOT burn an
  * attempt; only a fenced finalize counts one, schedules
  * exponential backoff, and dead-letters at the attempt cap.
- * Params: id,kind,recipient,subject,body. */
+ * Params: id,kind,recipient,subject,body,eventId (nullable;
+ * owner-change rows carry the shared event identity, R551J-2). */
 export const NOTIFICATION_OUTBOX_KINDS = [
   "approval-request", "acceptance", "rejection", "owner-change",
 ] as const
@@ -1336,27 +1376,38 @@ export function isNotificationOutboxKind(v: unknown): v is NotificationOutboxKin
   return typeof v === "string" &&
     (NOTIFICATION_OUTBOX_KINDS as readonly string[]).includes(v)
 }
+/** Recipient accounting (R551J-3): malformed/control-bearing rows
+ * are counted separately from duplicate/case-variant dedupe, so
+ * callers flag incomplete only for genuinely dropped addresses. */
+export function classifyRecipients(emails: readonly unknown[]):
+  { recipients: string[]; malformed: number; duplicates: number } {
+  const seen = new Set<string>()
+  const recipients: string[] = []
+  let malformed = 0
+  let duplicates = 0
+  for (const raw of emails) {
+    if (typeof raw !== "string") { malformed += 1; continue }
+    const email = raw.trim()
+    if (!/^[^\s@\u0000-\u001f\u007f]+@[^\s@\u0000-\u001f\u007f]+$/.test(email)) {
+      malformed += 1; continue
+    }
+    const key = email.toLowerCase()
+    if (seen.has(key)) { duplicates += 1; continue }
+    seen.add(key)
+    recipients.push(email)
+  }
+  return { recipients, malformed, duplicates }
+}
 /** Case-insensitive recipient dedup; malformed/control-bearing
  * addresses are dropped rather than emailed. */
 export function dedupeRecipients(emails: readonly unknown[]): string[] {
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const raw of emails) {
-    if (typeof raw !== "string") continue
-    const email = raw.trim()
-    if (!/^[^\s@\u0000-\u001f\u007f]+@[^\s@\u0000-\u001f\u007f]+$/.test(email)) continue
-    const key = email.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push(email)
-  }
-  return out
+  return classifyRecipients(emails).recipients
 }
 export const NOTIFICATION_OUTBOX_MAX_ATTEMPTS = 5
 export const NOTIFICATION_OUTBOX_INSERT_SQL = `
 INSERT INTO workbench_notification_outbox
-  (id, kind, recipient, subject, body, next_attempt_at)
-VALUES ($1, $2, $3, $4, $5, NOW() + interval '5 minutes') RETURNING id`
+  (id, kind, recipient, subject, body, event_id, next_attempt_at)
+VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '5 minutes') RETURNING id`
 /** Initial-send mark, fenced to the still-pending unclaimed row so
  * a late/duplicate mark cannot recount or resurrect a finalized
  * row. Params: id,status ('sent'|'failed'),reason (nullable). */
@@ -1395,7 +1446,7 @@ WHERE o.id IN (
                       WHEN 'rejection' THEN 3 ELSE 4 END,
            created_at ASC LIMIT $1
   FOR UPDATE SKIP LOCKED)
-RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts, o.claim_token, o.created_at`
+RETURNING o.id, o.kind, o.recipient, o.subject, o.body, o.attempts, o.claim_token, o.created_at, o.event_id`
 /** Finalize a claimed retry, fenced by claim token: a stale worker
  * whose lease expired cannot overwrite the new owner's outcome.
  * Counts exactly one attempt, backs off, dead-letters at the cap
