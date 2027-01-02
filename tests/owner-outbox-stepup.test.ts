@@ -1513,3 +1513,51 @@ test("R576F-3 covered/in-flight snapshot order cannot duplicate-send, both direc
     assert.equal(result.complete, true)
   }
 })
+
+test("R585-1 boundary grace requires successor/null current window, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      const windowStart = Date.now() - 905_000
+      const base = {
+        count: 20,
+        windowStart: new Date(windowStart).toISOString(),
+        currentCount: 1,
+      }
+      const rejected: any[] = [
+        // Overlapping current window (1ms after marker start):
+        // not a rollover successor.
+        { ...base, currentWindowStart: new Date(windowStart + 1).toISOString() },
+        // Future-dated current window beyond clock skew.
+        { ...base, currentWindowStart: new Date(Date.now() + 3600_000).toISOString() },
+        // Undefined current window: shape-invalid in grace.
+        { ...base, currentWindowStart: undefined },
+      ]
+      for (const evidence of rejected) {
+        h.notifications.length = 0; h.operational.length = 0
+        const deps: any = { ...h.deps,
+          reserve: async () => { throw new Error("response lost") },
+          attemptEvidence: async () => evidence }
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r585-1", deps)
+        assert.equal(h.notifications.length, 0,
+          `${id} non-successor evidence ${JSON.stringify(evidence)} no alert`)
+        assert.ok(h.operational.some(
+          ([e]) => e === "workbench-stepup-reserve-reconcile-failed"),
+          `${id} non-successor evidence signalled`)
+      }
+      // Null current (no live successor row yet) within grace and
+      // genuine successor both still notify.
+      for (const currentWindowStart of [
+        null, new Date(windowStart + 900_000).toISOString(),
+      ]) {
+        h.notifications.length = 0; h.operational.length = 0
+        const deps: any = { ...h.deps,
+          reserve: async () => { throw new Error("response lost") },
+          attemptEvidence: async () => ({ ...base, currentWindowStart }) }
+        await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r585-1b", deps)
+        assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+          `${id} genuine boundary evidence current=${currentWindowStart} notifies`)
+      }
+    }
+  } finally { await h.db.close() }
+})

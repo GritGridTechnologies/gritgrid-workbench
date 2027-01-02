@@ -161,6 +161,18 @@ test("migration runner: preflight, one transaction, checksum, guarded rollback",
   assert.match(rollback0002, /DROP COLUMN IF EXISTS purpose/)
   assert.match(rollback0002, /DELETE FROM workbench_schema_migrations WHERE version = 2/)
   assert.match(runner, /outstanding password-reset/)
+  // R585-2: runner pinned to public end-to-end (transaction
+  // search_path, checksum ledger, preflight/state reads).
+  assert.match(runner, /SET LOCAL search_path TO public/)
+  assert.match(runner, /UPDATE public\.workbench_schema_migrations SET checksum/)
+  assert.doesNotMatch(runner, /FROM workbench_|UPDATE workbench_/)
+  const lib2 = read("scripts/migration-lib.mjs")
+  assert.match(lib2, /table_schema = 'public'/)
+  assert.match(lib2, /FROM public\.workbench_schema_migrations/)
+  assert.doesNotMatch(lib2, /current_schema\(\)/)
+  const server = read("lib/auth-server.ts")
+  assert.match(server, /table_schema = 'public'/)
+  assert.match(server, /FROM public\.workbench_schema_migrations/)
   // Users/sessions survive a schema rollback.
   assert.doesNotMatch(rollback, /DROP TABLE IF EXISTS workbench_users/)
   assert.doesNotMatch(rollback, /DROP TABLE IF EXISTS workbench_sessions/)
