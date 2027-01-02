@@ -105,6 +105,44 @@ outstanding reset tokens of either purpose.
 Never put the real `DATABASE_URL` in GitHub, chat, tickets, or logs;
 pass it through the shell environment of the operator machine only.
 
+## Superseded 0005 checksum (WB105/WB106)
+
+WB105 changed the text of `0005_decision_audit_outbox.sql` before it
+was ever applied in production (0004–0008 remain draft/unapplied
+there), widening its audit-action vocabulary to the final 0006 set
+so the runner repair path never narrows the constraint below
+existing step-up rows. The file checksum therefore changed:
+
+- superseded (pre-WB105) 0005 sha256:
+  `4ca70ae81a9d509f9c092b30c0e6879d780bf48b2d900a2e4a7385ecc2466dcb`
+- current (WB105) 0005 sha256:
+  `6ae8ae5287c94f697a489b5e0872d63d17389987f5dcd43f76562b76d6ffbea0`
+
+Before migrating any environment, inventory its recorded ledger
+(read-only; checksums are not secrets):
+
+```sql
+SELECT version, name, checksum
+FROM public.workbench_schema_migrations ORDER BY version;
+```
+
+- **No version-5 row, or version 5 with the current checksum:**
+  proceed with the normal deploy order above.
+- **Version 5 with the superseded checksum in a disposable/preview
+  database:** the runner checksum-refuses fail-closed before any
+  DDL (proven on a disposable database by the WB106 regression in
+  `tests/auth-schema-migration.test.ts`). Recreate the disposable
+  database and apply from scratch; do not edit its ledger.
+- **Version 5 with the superseded checksum in any non-disposable
+  database:** stop. Do not edit the ledger, do not apply the
+  changed 0005 blindly, and do not apply later migrations over it.
+  No forward-repair migration ships in WB106, because production
+  never applied the superseded text and a guard exception would
+  weaken checksum refusal for every database. A separately
+  reviewed forward repair (new versioned migration, exact-head
+  review, disposable-database proof first) must be prepared for
+  that specific database before anything is applied to it.
+
 ## Backup
 
 Take one before applying, even though the migration is additive:
