@@ -845,13 +845,20 @@ export async function verifyStepUpFlow(
         // older evidence, a current window that PREDATES the
         // marker, or non-cap mismatch remains stale/rejected.
         const GRACE_MS = 300_000
+        // R585-1: grace only for a genuine rollover -- current
+        // window absent (null, no live successor row yet) or a
+        // successor starting at/after the marker window's end and
+        // not future-dated beyond clock skew. An overlapping
+        // current window, a future current window, or an
+        // undefined current window is mismatched/stale evidence.
         const boundaryGrace =
           evidence.count === STEP_UP_MAX_ATTEMPTS &&
           ageMs >= STEP_UP_WINDOW_SECONDS * 1000 &&
           ageMs < STEP_UP_WINDOW_SECONDS * 1000 + GRACE_MS &&
-          (evidence.currentWindowStart === undefined ||
-           evidence.currentWindowStart === null ||
-           (Number.isFinite(currentMs) && currentMs > windowMs))
+          (evidence.currentWindowStart === null ||
+           (Number.isFinite(currentMs) &&
+            currentMs >= windowMs + STEP_UP_WINDOW_SECONDS * 1000 &&
+            currentMs <= Date.now() + 60_000))
         if (!Number.isInteger(evidence.count) || evidence.count < 1 ||
             !Number.isFinite(windowMs) || ageMs < -60_000 ||
             (!boundaryGrace &&
