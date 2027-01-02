@@ -683,3 +683,45 @@ test("WB103 reset fallback kill preserves newer token", async () => {
       { failed: true, forced: false, newer: false, old: true })
   } finally { await db.close() }
 })
+
+test("WB104 provider idempotency key identical initial and retry, bounded digest", async () => {
+  const flow = await import("../lib/auth-flow.ts") as any
+  assert.equal(typeof flow.providerIdempotencyKeyForOutboxRow, "function")
+  process.env.RESEND_API_KEY = "test-key"; process.env.WORKBENCH_EMAIL_FROM = "w@example.test"
+  const eventId = crypto.randomUUID()
+  const longRecipient = `${"a".repeat(180)}+tag@${"sub.".repeat(20)}example.test`
+  const rowId = flow.outboxRowIdForEventRecipient(eventId, longRecipient)
+  assert.ok(rowId.length > 128)
+  const initialKey = flow.providerIdempotencyKeyForOutboxRow(rowId)
+  const retryKey = flow.providerIdempotencyKeyForOutboxRow(rowId)
+  assert.equal(initialKey, retryKey)
+  assert.match(initialKey, /^[A-Za-z0-9_-]{1,128}$/)
+  // Collision-resistant, not lossy sanitisation: ids differing only
+  // in punctuation that '-' replacement would erase must differ.
+  assert.notEqual(flow.providerIdempotencyKeyForOutboxRow("evt:a@b.test"),
+    flow.providerIdempotencyKeyForOutboxRow("evt-a-b-test"))
+  assert.notEqual(flow.providerIdempotencyKeyForOutboxRow(rowId),
+    flow.providerIdempotencyKeyForOutboxRow(
+      flow.outboxRowIdForEventRecipient(eventId, owners[1])))
+  // Behavioural: exact same valid header reaches provider on the
+  // initial attempt and on the retry-worker attempt.
+  const headers: any[] = []
+  const fetchFn = async (_url: string, init: any) => {
+    headers.push(init.headers); return { ok: true, status: 200 }
+  }
+  for (const key of [initialKey, retryKey]) {
+    const r = await sendEmail("owner-change", owners[0], "s", "b",
+      { idempotencyKey: key, fetchFn: fetchFn as never, sleep: async () => {} })
+    assert.equal(r.sent, true)
+  }
+  assert.equal(headers.length, 2)
+  assert.equal(headers[0]["Idempotency-Key"], initialKey)
+  assert.equal(headers[1]["Idempotency-Key"], initialKey)
+  // Both production paths must use the central derivation.
+  const { readFileSync } = await import("node:fs")
+  const server = readFileSync(new URL("../lib/auth-server.ts", import.meta.url), "utf8")
+  assert.equal((server.match(/providerIdempotencyKeyForOutboxRow\(/g) ?? []).length, 2,
+    "initial sendViaOutbox and retry worker both derive provider key centrally")
+  assert.doesNotMatch(server, /id\.replace\(\/\[\^A-Za-z0-9_-\]/)
+  assert.doesNotMatch(server, /idempotencyKey: row\.id/)
+})
