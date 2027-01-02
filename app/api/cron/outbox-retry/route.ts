@@ -42,11 +42,13 @@ export async function GET(request: Request) {
       const webhook = createDeadLetterWebhookSink({
         enabled: process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED,
         url: process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_URL,
+        allowedHosts:
+          process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ALLOWED_HOSTS,
         token: process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_TOKEN,
       })
       if (process.env.WORKBENCH_DEAD_LETTER_ALERT_WEBHOOK_ENABLED === "true" &&
           !webhook)
-        throw new Error("dead-letter webhook enabled but URL unsafe/unconfigured")
+        throw new Error("dead-letter webhook enabled but URL unsafe/unconfigured/not allowlisted")
       if (webhook) await webhook(alert)
     },
   })
