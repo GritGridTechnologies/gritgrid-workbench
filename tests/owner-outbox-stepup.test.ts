@@ -1451,3 +1451,65 @@ test("R571P-5 marker collision detectable, stale evidence rejected, both owners"
     }
   } finally { await h.db.close() }
 })
+
+test("R576F-1 boundary cap evidence within grace still notifies, both owners", async () => {
+  const h = await stepUpHarness()
+  try {
+    for (const id of ["USR-owner1", "USR-owner2"]) {
+      // Reserve committed at count 20 in last seconds of a window;
+      // response lost; evidence read after rollover (window age just
+      // over 900s, current window is the next one).
+      const evidence = {
+        count: 20,
+        windowStart: new Date(Date.now() - 905_000).toISOString(),
+        currentCount: 1,
+        currentWindowStart: new Date(Date.now() - 5_000).toISOString(),
+      }
+      h.notifications.length = 0; h.operational.length = 0
+      const deps: any = { ...h.deps,
+        reserve: async () => { throw new Error("response lost") },
+        attemptEvidence: async () => evidence }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r576f-1", deps)
+      assert.equal(h.notifications.filter(([a]) => a === id).length, 1,
+        `${id} genuine boundary crossing notifies`)
+      // Beyond grace: still rejected, no alert.
+      const old = { ...evidence,
+        windowStart: new Date(Date.now() - 3600_000).toISOString() }
+      h.notifications.length = 0; h.operational.length = 0
+      const deps2: any = { ...h.deps,
+        reserve: async () => { throw new Error("response lost") },
+        attemptEvidence: async () => old }
+      await verifyStepUpFlow(h.actor(id), "wrong-password", "ctx:r576f-1b", deps2)
+      assert.equal(h.notifications.length, 0, `${id} old evidence no alert`)
+      assert.ok(h.operational.some(
+        ([e]) => e === "workbench-stepup-reserve-reconcile-failed"), id)
+    }
+  } finally { await h.db.close() }
+})
+
+test("R576F-3 covered/in-flight snapshot order cannot duplicate-send, both directions", async () => {
+  for (const [reached, other] of [
+    ["usr-owner1@example.test", "usr-owner2@example.test"],
+    ["usr-owner2@example.test", "usr-owner1@example.test"],
+  ]) {
+    // Recipient row is pending, transitions to sent between the two
+    // snapshot reads (whichever runs first observes pending, then
+    // the transition lands).
+    let status = "pending"
+    const read = (want: string) => async () => {
+      const seen = status === want ? [reached] : []
+      status = "sent"
+      return seen
+    }
+    const sentTo: string[] = []
+    const result = await recoverOwnerObligationFlow({
+      listOwnerEmails: async () => [reached, other],
+      coveredRecipients: read("sent"),
+      inFlightRecipients: read("pending"),
+      sendToRecipient: async (to: string) => { sentTo.push(to); return { sent: true } },
+    })
+    assert.deepEqual(sentTo, [other],
+      `${reached} not duplicate-sent after pending->sent transition`)
+    assert.equal(result.complete, true)
+  }
+})
